@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -27,6 +29,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
 #include "ros2_medkit_gateway/core/faults/freeze_frame_capture.hpp"
+#include "ros2_medkit_gateway/ros2/fault_event_replay_filter.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_slot.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 
@@ -40,10 +43,16 @@ namespace ros2_capture_detail {
 /// Volatile on purpose: a transient_local reader does not match the fault
 /// manager's volatile publisher, so upgrading the QoS would break matching
 /// against older fault managers. The startup catch-up covers the pre-match window.
+/// Pre-subscription replays delivered to this volatile reader alongside a
+/// sibling transient_local reader in the same process (CycloneDDS 0.10.x) are
+/// filtered out by publish timestamp.
 /// The slot is created on the first subscribe() and kept for the source's life.
 class SlotFaultEvents : public FaultEventSource {
  public:
-  SlotFaultEvents(rclcpp::Node * node, ros2_common::Ros2SubscriptionExecutor & exec);
+  using WallClockFn = std::function<int64_t()>;
+
+  SlotFaultEvents(rclcpp::Node * node, ros2_common::Ros2SubscriptionExecutor & exec,
+                  WallClockFn now_ns = ros2::system_wall_clock_now_ns);
   ~SlotFaultEvents() override;
   SlotFaultEvents(const SlotFaultEvents &) = delete;
   SlotFaultEvents & operator=(const SlotFaultEvents &) = delete;
@@ -68,12 +77,14 @@ class SlotFaultEvents : public FaultEventSource {
     Callback callback;  ///< Null once removed. Guarded by `mutex`.
   };
 
-  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg);
+  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info);
   void remove(const std::shared_ptr<Subscriber> & subscriber);
 
   ros2_common::Ros2SubscriptionExecutor & exec_;
   rclcpp::Logger logger_;
   std::string topic_;
+  WallClockFn now_ns_;
+  std::atomic<int64_t> subscribed_at_ns_{0};
   /// Guards subscribers_. Never held while a callback runs.
   std::mutex subscribers_mutex_;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

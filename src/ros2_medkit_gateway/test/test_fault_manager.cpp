@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <future>
 #include <memory>
@@ -33,6 +35,8 @@
 #include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
 #include "ros2_medkit_gateway/core/trigger_host.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
+#include "ros2_medkit_gateway/ros2/fault_event_replay_filter.hpp"
+#include "ros2_medkit_gateway/ros2/ros2_fault_event_source.hpp"
 #include "ros2_medkit_gateway/ros2/transports/ros2_fault_service_transport.hpp"
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
@@ -984,6 +988,240 @@ TEST_F(FaultManagerTest, ClusterEntriesNameTheirRecords) {
   EXPECT_EQ(entry["fault_codes"], nlohmann::json::array({"CLP_STORM", "CLP_STORM"}));
   EXPECT_EQ(entry["fault_owners"], nlohmann::json::array({"/a", "/b"}));
   EXPECT_EQ(entry["representative_owner"], "/b");
+}
+
+// ============================================================================
+// Pre-subscription replay filter (CycloneDDS same-process transient_local leak)
+// ============================================================================
+
+namespace {
+
+rclcpp::MessageInfo make_message_info_with_source_ts(int64_t source_timestamp_ns) {
+  rmw_message_info_t rmw_info{};
+  rmw_info.source_timestamp = source_timestamp_ns;
+  return rclcpp::MessageInfo(rmw_info);
+}
+
+ros2_medkit_msgs::msg::FaultEvent make_timestamped_fault_event(const std::string & code, int32_t sec,
+                                                               uint32_t nanosec = 0) {
+  ros2_medkit_msgs::msg::FaultEvent event;
+  event.event_type = ros2_medkit_msgs::msg::FaultEvent::EVENT_CONFIRMED;
+  event.timestamp.sec = sec;
+  event.timestamp.nanosec = nanosec;
+  event.fault.fault_code = code;
+  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  event.fault.status = ros2_medkit_msgs::msg::Fault::STATUS_CONFIRMED;
+  event.fault.reporting_sources = {"/sensors/node"};
+  return event;
+}
+
+}  // namespace
+
+TEST(FaultEventReplayFilterTest, PrefersPositiveSourceTimestampAndComparesAgainstCutoff) {
+  using ros2_medkit_gateway::ros2::event_publish_time_ns;
+  using ros2_medkit_gateway::ros2::is_pre_subscription_event;
+
+  constexpr int64_t kCutoffNs = 1'700'000'010'000'000'000LL;
+  // Message carries an older payload timestamp (e.g. late-published live event).
+  const auto msg = make_timestamped_fault_event("LATE_LIVE", 1'700'000'000, 0);
+
+  const auto older_info = make_message_info_with_source_ts(kCutoffNs - 1);
+  EXPECT_EQ(event_publish_time_ns(msg, older_info), kCutoffNs - 1);
+  EXPECT_TRUE(is_pre_subscription_event(kCutoffNs, msg, older_info));
+
+  const auto equal_info = make_message_info_with_source_ts(kCutoffNs);
+  EXPECT_EQ(event_publish_time_ns(msg, equal_info), kCutoffNs);
+  EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, msg, equal_info));
+
+  const auto newer_info = make_message_info_with_source_ts(kCutoffNs + 1);
+  EXPECT_EQ(event_publish_time_ns(msg, newer_info), kCutoffNs + 1);
+  EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, msg, newer_info));
+}
+
+TEST(FaultEventReplayFilterTest, FallsBackToMessageTimestampOnNonPositiveSourceTimestamp) {
+  using ros2_medkit_gateway::ros2::event_publish_time_ns;
+  using ros2_medkit_gateway::ros2::is_pre_subscription_event;
+
+  constexpr int64_t kCutoffNs = 1'700'000'010'000'000'000LL;
+  const auto stale_msg = make_timestamped_fault_event("STALE", 1'700'000'009, 999'999'999u);
+  const auto boundary_msg = make_timestamped_fault_event("BOUNDARY", 1'700'000'010, 0u);
+  const auto live_msg = make_timestamped_fault_event("LIVE", 1'700'000'010, 1u);
+
+  // 0 (unset), -1 (FastDDS infinite sentinel), -2 (FastDDS invalid sentinel)
+  for (const int64_t sentinel : {int64_t{0}, int64_t{-1}, int64_t{-2}}) {
+    const auto info = make_message_info_with_source_ts(sentinel);
+    EXPECT_EQ(event_publish_time_ns(stale_msg, info), kCutoffNs - 1);
+    EXPECT_TRUE(is_pre_subscription_event(kCutoffNs, stale_msg, info));
+
+    EXPECT_EQ(event_publish_time_ns(boundary_msg, info), kCutoffNs);
+    EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, boundary_msg, info));
+
+    EXPECT_EQ(event_publish_time_ns(live_msg, info), kCutoffNs + 1);
+    EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, live_msg, info));
+  }
+}
+
+TEST(FaultEventReplayFilterTest, FailsOpenWhenTimestampsMissingOrCutoffDisabled) {
+  using ros2_medkit_gateway::ros2::event_publish_time_ns;
+  using ros2_medkit_gateway::ros2::is_pre_subscription_event;
+  using ros2_medkit_gateway::ros2::system_wall_clock_now_ns;
+
+  EXPECT_GT(system_wall_clock_now_ns(), 0);
+
+  constexpr int64_t kCutoffNs = 1'700'000'010'000'000'000LL;
+  const auto zero_msg = make_timestamped_fault_event("ZERO", 0, 0u);
+  const auto negative_msg = make_timestamped_fault_event("NEG", -5, 0u);
+  const auto zero_info = make_message_info_with_source_ts(0);
+  const auto invalid_info = make_message_info_with_source_ts(-2);
+
+  EXPECT_EQ(event_publish_time_ns(zero_msg, zero_info), 0);
+  EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, zero_msg, zero_info));
+  EXPECT_EQ(event_publish_time_ns(negative_msg, invalid_info), 0);
+  EXPECT_FALSE(is_pre_subscription_event(kCutoffNs, negative_msg, invalid_info));
+
+  // Cutoff <= 0 (transient_local / disabled) never drops even old timestamps.
+  const auto old_info = make_message_info_with_source_ts(1'000'000'000LL);
+  EXPECT_FALSE(is_pre_subscription_event(0, zero_msg, old_info));
+  EXPECT_FALSE(is_pre_subscription_event(-1, zero_msg, old_info));
+}
+
+TEST_F(FaultManagerTest, Ros2FaultEventSourceVolatileDropsPreSubscriptionEventsWhileTransientLocalDelivers) {
+  using ros2_medkit_gateway::Ros2FaultEventSource;
+  using ros2_medkit_gateway::ros2::system_wall_clock_now_ns;
+
+  const std::string topic = "/test_replay_filter_cutoff_" + std::to_string(test_counter_++) + "/events";
+  auto publisher =
+      node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(topic, rclcpp::QoS(100).reliable().transient_local());
+
+  constexpr int64_t kTenSecondsNs = 10'000'000'000LL;
+  Ros2FaultEventSource volatile_future_cutoff(*node_, topic, rclcpp::QoS(100).reliable(), []() {
+    return system_wall_clock_now_ns() + kTenSecondsNs;
+  });
+  Ros2FaultEventSource volatile_past_cutoff(*node_, topic, rclcpp::QoS(100).reliable(), []() {
+    return system_wall_clock_now_ns() - kTenSecondsNs;
+  });
+  Ros2FaultEventSource transient_local_future_cutoff(*node_, topic, rclcpp::QoS(100).reliable().transient_local(),
+                                                     []() {
+                                                       return system_wall_clock_now_ns() + kTenSecondsNs;
+                                                     });
+
+  std::mutex rx_mutex;
+  std::vector<std::string> volatile_future_codes;
+  std::vector<std::string> volatile_past_codes;
+  std::vector<std::string> transient_local_codes;
+
+  auto sub_vf = volatile_future_cutoff.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
+    std::lock_guard<std::mutex> lock(rx_mutex);
+    volatile_future_codes.push_back(ev.fault.fault_code);
+  });
+  auto sub_vp = volatile_past_cutoff.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
+    std::lock_guard<std::mutex> lock(rx_mutex);
+    volatile_past_codes.push_back(ev.fault.fault_code);
+  });
+  auto sub_tl = transient_local_future_cutoff.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
+    std::lock_guard<std::mutex> lock(rx_mutex);
+    transient_local_codes.push_back(ev.fault.fault_code);
+  });
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        return publisher->get_subscription_count() == 3u;
+      },
+      5s));
+
+  publisher->publish(make_timestamped_fault_event("LIVE_ONE", 0));
+  publisher->publish(make_timestamped_fault_event("LIVE_TWO", 0));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        std::lock_guard<std::mutex> lock(rx_mutex);
+        return volatile_past_codes.size() >= 2u && transient_local_codes.size() >= 2u;
+      },
+      5s));
+
+  std::lock_guard<std::mutex> lock(rx_mutex);
+  EXPECT_EQ(volatile_past_codes, (std::vector<std::string>{"LIVE_ONE", "LIVE_TWO"}));
+  EXPECT_EQ(transient_local_codes, (std::vector<std::string>{"LIVE_ONE", "LIVE_TWO"}));
+  EXPECT_TRUE(volatile_future_codes.empty()) << "volatile reader with future cutoff must drop pre-cutoff publishes";
+}
+
+TEST_F(FaultManagerTest, TriggerFaultSubscriberSkipsStaleReplayAlongsideTransientLocalReader) {
+  using ros2_medkit_gateway::Ros2FaultEventSource;
+
+  const std::string ns = "trigger_sibling_replay_" + std::to_string(test_counter_++);
+  const std::string topic = "/" + ns + "/fault_manager/events";
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_trigger_sibling_replay_" + std::to_string(test_counter_++),
+      rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true).parameter_overrides({
+          {"fault_manager.namespace", ns},
+      }));
+  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
+  auto publisher =
+      node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(topic, rclcpp::QoS(100).reliable().transient_local());
+
+  // Publish stale event before either subscriber exists.
+  publisher->publish(make_timestamped_fault_event("STALE_BEFORE_TRIGGER_SUB", 0));
+
+  // Sibling transient_local reader on the same node (matches GatewayNode's SSE source).
+  Ros2FaultEventSource sibling_tl(*node_, topic, rclcpp::QoS(100).reliable().transient_local());
+  std::mutex tl_mutex;
+  std::vector<std::string> tl_codes;
+  auto tl_sub = sibling_tl.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
+    std::lock_guard<std::mutex> lock(tl_mutex);
+    tl_codes.push_back(ev.fault.fault_code);
+  });
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        std::lock_guard<std::mutex> lock(tl_mutex);
+        return !tl_codes.empty();
+      },
+      5s));
+
+  // Now start TriggerFaultSubscriber on the same node: even if the RMW replays
+  // the transient_local writer's history to this volatile reader, it must drop it.
+  std::mutex trig_mutex;
+  std::vector<std::string> trigger_paths;
+  ResourceChangeNotifier notifier;
+  auto notifier_sub = notifier.subscribe({"faults", "", ""}, [&](const ResourceChange & change) {
+    std::lock_guard<std::mutex> lock(trig_mutex);
+    trigger_paths.push_back(change.resource_path);
+  });
+  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        return publisher->get_subscription_count() == 2u;
+      },
+      5s));
+
+  publisher->publish(make_timestamped_fault_event("LIVE_AFTER_TRIGGER_SUB", 0));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        std::lock_guard<std::mutex> tl_lock(tl_mutex);
+        std::lock_guard<std::mutex> trig_lock(trig_mutex);
+        return tl_codes.size() >= 2u && !trigger_paths.empty();
+      },
+      5s));
+
+  {
+    std::lock_guard<std::mutex> lock(tl_mutex);
+    EXPECT_EQ(tl_codes, (std::vector<std::string>{"STALE_BEFORE_TRIGGER_SUB", "LIVE_AFTER_TRIGGER_SUB"}));
+  }
+  {
+    std::lock_guard<std::mutex> lock(trig_mutex);
+    EXPECT_EQ(trigger_paths, (std::vector<std::string>{"/LIVE_AFTER_TRIGGER_SUB"}));
+  }
+
+  notifier.unsubscribe(notifier_sub);
 }
 
 int main(int argc, char ** argv) {

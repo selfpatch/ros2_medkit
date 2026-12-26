@@ -34,8 +34,11 @@ constexpr std::chrono::seconds kEventsMatchTimeout{10};
 
 namespace ros2_capture_detail {
 
-SlotFaultEvents::SlotFaultEvents(rclcpp::Node * node, ros2_common::Ros2SubscriptionExecutor & exec)
-  : exec_(exec), logger_(node->get_logger()), topic_(build_fault_manager_events_topic(node)) {
+SlotFaultEvents::SlotFaultEvents(rclcpp::Node * node, ros2_common::Ros2SubscriptionExecutor & exec, WallClockFn now_ns)
+  : exec_(exec)
+  , logger_(node->get_logger())
+  , topic_(build_fault_manager_events_topic(node))
+  , now_ns_(now_ns ? std::move(now_ns) : ros2::system_wall_clock_now_ns) {
 }
 
 SlotFaultEvents::~SlotFaultEvents() {
@@ -64,10 +67,12 @@ FaultEventSubscription SlotFaultEvents::subscribe(Callback callback) {
       // The topic comes from the gateway node (it owns fault_manager.namespace);
       // the subscription itself is created on the executor's dedicated _sub node so
       // it never races rcl's hash-map on the main node (issue #375).
+      subscribed_at_ns_.store(now_ns_(), std::memory_order_release);
       auto slot = ros2_common::Ros2SubscriptionSlot::create_typed<ros2_medkit_msgs::msg::FaultEvent>(
           exec_, topic_, rclcpp::QoS(100).reliable(),
-          [this](const std::shared_ptr<const ros2_medkit_msgs::msg::FaultEvent> & msg) {
-            on_message(*msg);
+          [this](const std::shared_ptr<const ros2_medkit_msgs::msg::FaultEvent> & msg,
+                 const rclcpp::MessageInfo & info) {
+            on_message(*msg, info);
           });
       if (!slot) {
         RCLCPP_ERROR(logger_, "EntityFreezeFrameCapture: failed to subscribe to %s: %s", topic_.c_str(),
@@ -99,7 +104,13 @@ void SlotFaultEvents::remove(const std::shared_ptr<Subscriber> & subscriber) {
   subscriber->callback = nullptr;
 }
 
-void SlotFaultEvents::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg) {
+void SlotFaultEvents::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info) {
+  const int64_t cutoff_ns = subscribed_at_ns_.load(std::memory_order_acquire);
+  if (ros2::is_pre_subscription_event(cutoff_ns, msg, info)) {
+    RCLCPP_DEBUG(logger_, "EntityFreezeFrameCapture: dropping pre-subscription fault event '%s' on %s",
+                 msg.fault.fault_code.c_str(), topic_.c_str());
+    return;
+  }
   std::vector<std::shared_ptr<Subscriber>> targets;
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);

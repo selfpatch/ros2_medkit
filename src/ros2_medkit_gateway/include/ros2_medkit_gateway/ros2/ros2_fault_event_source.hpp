@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,6 +24,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
+#include "ros2_medkit_gateway/ros2/fault_event_replay_filter.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 
 namespace ros2_medkit_gateway {
@@ -29,13 +33,21 @@ namespace ros2_medkit_gateway {
 /// created on the first subscribe() and kept for the source's life.
 class Ros2FaultEventSource final : public FaultEventSource {
  public:
+  using WallClockFn = std::function<int64_t()>;
+
   /// @param node Node the subscription lives on; must outlive this object.
   /// @param topic Fully qualified events topic.
   /// @param qos Subscription QoS. Defaults to reliable and volatile so callers
   ///   such as trigger feeds do not replay events published before startup; the
   ///   fault SSE stream passes transient_local to recover events across gateway
-  ///   and fault manager restarts.
-  Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos = rclcpp::QoS(100).reliable());
+  ///   and fault manager restarts. Volatile subscriptions also drop samples
+  ///   published before subscribe() (CycloneDDS 0.10.x replays transient_local
+  ///   history to volatile readers sharing a process with a transient_local
+  ///   reader).
+  /// @param now_ns System wall-clock nanoseconds source used to record the
+  ///   volatile subscription cutoff.
+  Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos = rclcpp::QoS(100).reliable(),
+                       WallClockFn now_ns = ros2::system_wall_clock_now_ns);
   ~Ros2FaultEventSource() override;
   Ros2FaultEventSource(const Ros2FaultEventSource &) = delete;
   Ros2FaultEventSource & operator=(const Ros2FaultEventSource &) = delete;
@@ -51,12 +63,14 @@ class Ros2FaultEventSource final : public FaultEventSource {
     Callback callback;  ///< Null once removed. Guarded by `mutex`.
   };
 
-  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg);
+  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info);
   void remove(const std::shared_ptr<Subscriber> & subscriber);
 
   rclcpp::Node & node_;
   std::string topic_;
   rclcpp::QoS qos_;
+  WallClockFn now_ns_;
+  std::atomic<int64_t> subscribed_at_ns_{0};
   /// Guards subscribers_ and subscription_. Never held while a callback runs.
   std::mutex subscribers_mutex_;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

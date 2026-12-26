@@ -21,8 +21,11 @@
 
 namespace ros2_medkit_gateway {
 
-Ros2FaultEventSource::Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos)
-  : node_(node), topic_(std::move(topic)), qos_(std::move(qos)) {
+Ros2FaultEventSource::Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos, WallClockFn now_ns)
+  : node_(node)
+  , topic_(std::move(topic))
+  , qos_(qos)
+  , now_ns_(now_ns ? std::move(now_ns) : ros2::system_wall_clock_now_ns) {
 }
 
 Ros2FaultEventSource::~Ros2FaultEventSource() {
@@ -42,9 +45,13 @@ FaultEventSubscription Ros2FaultEventSource::subscribe(Callback callback) {
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);
     if (!subscription_) {
+      if (qos_.durability() == rclcpp::DurabilityPolicy::Volatile) {
+        subscribed_at_ns_.store(now_ns_(), std::memory_order_release);
+      }
       subscription_ = node_.create_subscription<ros2_medkit_msgs::msg::FaultEvent>(
-          topic_, qos_, [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg) {
-            on_message(*msg);
+          topic_, qos_,
+          [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg, const rclcpp::MessageInfo & info) {
+            on_message(*msg, info);
           });
     }
     // Registered after the ROS subscription exists, so a failed create leaves no callback behind.
@@ -66,7 +73,13 @@ void Ros2FaultEventSource::remove(const std::shared_ptr<Subscriber> & subscriber
   subscriber->callback = nullptr;
 }
 
-void Ros2FaultEventSource::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg) {
+void Ros2FaultEventSource::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info) {
+  const int64_t cutoff_ns = subscribed_at_ns_.load(std::memory_order_acquire);
+  if (ros2::is_pre_subscription_event(cutoff_ns, msg, info)) {
+    RCLCPP_DEBUG(node_.get_logger(), "Dropping pre-subscription fault event '%s' on %s", msg.fault.fault_code.c_str(),
+                 topic_.c_str());
+    return;
+  }
   std::vector<std::shared_ptr<Subscriber>> targets;
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);

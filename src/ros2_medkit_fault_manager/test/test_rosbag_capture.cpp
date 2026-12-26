@@ -1977,20 +1977,25 @@ TEST_F(RosbagCaptureIntegrationTest, FaultEventsSubscriptionStaysVolatileAndSkip
     capture.start();
   }
 
+  std::vector<rclcpp::TopicEndpointInfo> event_subs;
+  std::vector<rclcpp::TopicEndpointInfo> latched_subs;
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         spin_some_once(node_);
-        return events_pub->get_subscription_count() > 0 && latched_pub->get_subscription_count() > 0;
+        if (events_pub->get_subscription_count() == 0 || latched_pub->get_subscription_count() == 0) {
+          return false;
+        }
+        event_subs = node_->get_subscriptions_info_by_topic(events_topic);
+        latched_subs = node_->get_subscriptions_info_by_topic(latched_topic);
+        return event_subs.size() == 1u && latched_subs.size() == 1u;
       },
       std::chrono::milliseconds(10000)));
 
-  const auto event_subs = node_->get_subscriptions_info_by_topic(events_topic);
   ASSERT_EQ(event_subs.size(), 1u);
   EXPECT_EQ(event_subs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
   EXPECT_EQ(event_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::Volatile);
 
   // Regular transient_local topics must keep TransientLocal durability.
-  const auto latched_subs = node_->get_subscriptions_info_by_topic(latched_topic);
   ASSERT_EQ(latched_subs.size(), 1u);
   EXPECT_EQ(latched_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::TransientLocal);
 

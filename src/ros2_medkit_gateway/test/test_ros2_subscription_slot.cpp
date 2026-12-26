@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
@@ -103,6 +105,43 @@ TEST_F(Ros2SubscriptionSlotTest, CreateTypedSucceedsAndCallbackFires) {
     std::this_thread::sleep_for(50ms);
   }
   EXPECT_EQ(received.load(), 42);
+}
+
+TEST_F(Ros2SubscriptionSlotTest, CreateTypedWithMessageInfoSucceedsAndDeliversInfo) {
+  std::atomic<int> received{0};
+  std::atomic<int64_t> source_ts{0};
+  std::atomic<int64_t> received_ts{0};
+  auto slot = Ros2SubscriptionSlot::create_typed<std_msgs::msg::Int32>(
+      *sub_exec_, "/slot_typed_with_info", rclcpp::QoS(10).reliable(),
+      [&received, &source_ts, &received_ts](const std::shared_ptr<const std_msgs::msg::Int32> & msg,
+                                            const rclcpp::MessageInfo & info) {
+        source_ts.store(info.get_rmw_message_info().source_timestamp);
+        received_ts.store(info.get_rmw_message_info().received_timestamp);
+        received.store(msg->data);
+      });
+  ASSERT_TRUE(slot.has_value()) << slot.error();
+  ASSERT_NE(*slot, nullptr);
+  EXPECT_EQ((*slot)->topic(), "/slot_typed_with_info");
+
+  auto pub =
+      publisher_node_->create_publisher<std_msgs::msg::Int32>("/slot_typed_with_info", rclcpp::QoS(10).reliable());
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return pub->get_subscription_count() > 0;
+      },
+      2s));
+
+  std_msgs::msg::Int32 msg;
+  msg.data = 99;
+  pub->publish(msg);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return received.load() == 99;
+      },
+      2s));
+  EXPECT_EQ(received.load(), 99);
+  EXPECT_TRUE(source_ts.load() > 0 || received_ts.load() > 0);
 }
 
 TEST_F(Ros2SubscriptionSlotTest, CreateGenericSucceedsAndCallbackFires) {

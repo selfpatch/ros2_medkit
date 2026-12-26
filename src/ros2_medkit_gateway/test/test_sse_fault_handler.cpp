@@ -1731,7 +1731,14 @@ TEST_F(SSEFaultHandlerTest, EventsSubscriptionsUseExpectedQoSAndSurviveReplacedP
   // GatewayNode creates two subscriptions on ~/events: the SSE stream source
   // (transient_local) and TriggerFaultSubscriber (volatile, so startup does not
   // replay historical faults into triggers).
-  const auto subs = node_->get_subscriptions_info_by_topic(fault_events_topic_);
+  std::vector<rclcpp::TopicEndpointInfo> subs;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        subs = node_->get_subscriptions_info_by_topic(fault_events_topic_);
+        return subs.size() == 2u;
+      },
+      std::chrono::milliseconds(5000)));
   size_t transient_local_count = 0;
   size_t volatile_count = 0;
   for (const auto & sub : subs) {
