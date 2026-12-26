@@ -100,7 +100,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -298,7 +298,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -453,7 +453,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -603,7 +603,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -894,7 +894,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
