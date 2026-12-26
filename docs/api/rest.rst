@@ -3102,7 +3102,8 @@ Delete Script
 
 ``DELETE /api/v1/{entity_type}/{entity_id}/scripts/{script_id}``
    Delete an uploaded script. Returns **204 No Content**.
-   Returns **409** if the script is manifest-managed or currently executing.
+   Returns **409** if the script is manifest-managed or currently executing, or was stopped and its
+   process has not exited yet.
 
 Start Execution
 ~~~~~~~~~~~~~~~
@@ -3169,14 +3170,14 @@ Terminate Execution
 
       {"action": "stop"}
 
-   Action values: ``stop`` (SIGTERM), ``forced_termination`` (SIGKILL).
+   Action values: ``stop`` (SIGTERM), ``forced_termination`` (SIGKILL, also after a ``stop`` the script ignored).
 
 Delete Execution
 ~~~~~~~~~~~~~~~~
 
 ``DELETE /api/v1/{entity_type}/{entity_id}/scripts/{script_id}/executions/{execution_id}``
    Remove a completed/terminated execution resource. Returns **204 No Content**.
-   Returns **409** if the execution is still running.
+   Returns **409** if the execution is still running, or was stopped and its process has not exited yet.
 
 Triggers
 --------
