@@ -1129,6 +1129,13 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
 void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcua::NodeId & condition_id,
                                         const AlarmEventInput & input, uint16_t severity, const std::string & message,
                                         const opcua::ByteString * event_id, bool require_confirm_for_clear) {
+  // A branch notification describes a past state. It must not touch the live
+  // one: neither its EventId, which Acknowledge and Confirm send back, nor the
+  // fault_code and entity_id pinned at the first observation.
+  if (input.branch_id_present) {
+    return;
+  }
+
   // Key the runtime map on the ConditionId string form so distinct condition
   // instances within the same event source remain separate (Part 9
   // §5.5.2.13). Shared by the live event path and the read-based replay.
@@ -1166,9 +1173,9 @@ void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcu
       // Notification without a readable ActiveState (secondary ack-state
       // notifications on Siemens): keep the instance's previous activity
       // instead of defaulting to inactive - a phantom heal here wipes the
-      // fault the primary notification just confirmed.
-      effective_input.active_state =
-          (prev_status == SovdAlarmStatus::Confirmed || prev_status == SovdAlarmStatus::Healed);
+      // fault the primary notification just confirmed. Healed is inactive too:
+      // it only waits for the operator to acknowledge or confirm.
+      effective_input.active_state = prev_status == SovdAlarmStatus::Confirmed;
     }
 
     if (event_id != nullptr) {
@@ -1179,9 +1186,8 @@ void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcu
     RCLCPP_DEBUG_STREAM(opcua_poller_logger(),
                         "state machine: enabled="
                             << input.enabled_state << " active=" << input.active_state << " acked=" << input.acked_state
-                            << " confirmed=" << input.confirmed_state << " shelved=" << input.shelved
-                            << " branch=" << input.branch_id_present << " prev=" << static_cast<int>(prev_status)
-                            << " action=" << static_cast<int>(outcome.action));
+                            << " confirmed=" << input.confirmed_state << " shelved=" << input.shelved << " prev="
+                            << static_cast<int>(prev_status) << " action=" << static_cast<int>(outcome.action));
     it->second.last_status = outcome.next_status;
 
     if (outcome.action == AlarmAction::NoOp) {
