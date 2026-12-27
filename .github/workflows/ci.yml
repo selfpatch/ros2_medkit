@@ -197,7 +197,12 @@ jobs:
 
       - name: Show test results
         if: always()
-        run: colcon test-result --verbose
+        run: |
+          if [[ -d build ]]; then
+            colcon test-result --verbose
+          else
+            echo "No build directory was created; see the build and test steps above."
+          fi
 
       - name: Upload test results
         if: always()

@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -148,6 +149,28 @@ TEST_F(ActionStatusBridgeTest, NodeCreation) {
   auto node = std::make_shared<ActionStatusBridgeNode>();
   EXPECT_NE(node, nullptr);
   EXPECT_STREQ(node->get_name(), "action_status_bridge");
+}
+
+TEST_F(ActionStatusBridgeTest, InvalidPeriodParametersUseDefaults) {
+  const std::array<double, 6> invalid_periods{
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      0.0,
+      -1.0,
+      1.0e10,
+  };
+
+  for (const auto & [parameter_name, default_value] :
+       std::array<std::pair<const char *, double>, 2>{{{"rescan_period_sec", 2.0}, {"retry_period_sec", 0.05}}}) {
+    for (const double invalid_period : invalid_periods) {
+      SCOPED_TRACE(std::string(parameter_name) + "=" + std::to_string(invalid_period));
+      rclcpp::NodeOptions options;
+      options.parameter_overrides({rclcpp::Parameter(parameter_name, invalid_period)});
+      auto node = std::make_shared<ActionStatusBridgeNode>(options);
+      EXPECT_DOUBLE_EQ(node->get_parameter(parameter_name).as_double(), default_value);
+    }
+  }
 }
 
 // --- derive_state: net state from a whole array ---
