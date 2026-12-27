@@ -225,14 +225,9 @@ ScriptHandlers::upload_script(const http::TypedRequest & req, const http::Multip
     return tl::unexpected(make_error(400, ERR_INVALID_REQUEST, "Expected Content-Type: multipart/form-data"));
   }
 
-  // Locate the `file` part. cpp-httplib parses every named part into
-  // MultipartBody.parts; we walk the vector instead of relying on `req.files`
-  // map ordering so the typed surface does not leak through to the cpp-httplib
-  // shape.
-  // FIXME(#409): httplib::MultipartFormData is unavailable in cpp-httplib
-  // >= 0.20; migrate to the req.form API (tracked with the vendored-header pin).
-  const httplib::MultipartFormData * file_part = nullptr;
-  const httplib::MultipartFormData * metadata_part = nullptr;
+  // Use the first part for each recognized name.
+  const http::MultipartPart * file_part = nullptr;
+  const http::MultipartPart * metadata_part = nullptr;
   for (const auto & part : body.parts) {
     if (part.name == "file" && !file_part) {
       file_part = &part;

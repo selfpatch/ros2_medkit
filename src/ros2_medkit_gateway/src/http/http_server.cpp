@@ -304,6 +304,11 @@ BindResult HttpServerManager::bind(const std::string & host, int port, int64_t w
     errno = 0;
     const int got = port == 0 ? srv->bind_to_any_port(host) : (srv->bind_to_port(host, port) ? port : -1);
     if (got <= 0) {
+      // Newer cpp-httplib decommissions the server after a failed bind.
+      // Reset it before any retry, preserving the socket error for the wait policy.
+      const int saved_errno = errno;
+      srv->stop();
+      errno = saved_errno;
       return false;
     }
     bound_port_ = got;

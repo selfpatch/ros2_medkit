@@ -909,15 +909,10 @@ BulkDataHandlers::upload(const http::TypedRequest & req, const http::MultipartBo
     return tl::unexpected(make_error(400, ERR_INVALID_PARAMETER, "Unknown bulk-data category: " + category));
   }
 
-  // Locate the `file`, `description`, and `metadata` parts. cpp-httplib parses
-  // every named part into MultipartBody.parts; walk the vector instead of
-  // relying on `req.files` map ordering so the typed surface does not leak
-  // through to the cpp-httplib shape.
-  // FIXME(#409): httplib::MultipartFormData is unavailable in cpp-httplib
-  // >= 0.20; migrate to the req.form API (tracked with the vendored-header pin).
-  const httplib::MultipartFormData * file_part = nullptr;
-  const httplib::MultipartFormData * description_part = nullptr;
-  const httplib::MultipartFormData * metadata_part = nullptr;
+  // Use the first part for each recognized name.
+  const http::MultipartPart * file_part = nullptr;
+  const http::MultipartPart * description_part = nullptr;
+  const http::MultipartPart * metadata_part = nullptr;
   for (const auto & part : body.parts) {
     if (part.name == "file" && !file_part) {
       file_part = &part;

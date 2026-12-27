@@ -49,17 +49,17 @@ struct BinaryResponse {
   uint64_t total_size{0};
 };
 
+/// One multipart upload part, including text fields with no filename.
+struct MultipartPart {
+  std::string name;
+  std::string content;
+  std::string filename;
+  std::string content_type;
+};
+
 /// Thin typed view of a `multipart/form-data` request body.
-/// Minimum viable shape - the migration commit that lands a real multipart
-/// route (typically bulk-data upload) will add per-field typed accessors
-/// (typed file part, typed JSON part) on top of `parts`.
 struct MultipartBody {
-  /// Raw parts as parsed by cpp-httplib. Each part carries name, filename,
-  /// content type, and the part bytes.
-  // FIXME(#409): httplib::MultipartFormDataItems is unavailable in cpp-httplib
-  // >= 0.20 (req.form API). Replace with a gateway-owned part type to decouple
-  // handlers from the cpp-httplib struct and lift the vendored-header pin.
-  httplib::MultipartFormDataItems parts;
+  std::vector<MultipartPart> parts;
 };
 
 /// Response shape returned by `RouteRegistry::static_asset` handlers.
