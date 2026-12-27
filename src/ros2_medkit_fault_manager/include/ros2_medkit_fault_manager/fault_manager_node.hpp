@@ -425,8 +425,11 @@ class FaultManagerNode : public rclcpp::Node {
   /// Decides the queued writes a read could not decide yet, once a second while there are any.
   rclcpp::TimerBase::SharedPtr announce_timer_;
 
-  /// Publisher for fault events (SSE streaming via gateway)
+  /// Publisher for live fault events (reliable + volatile)
   rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr event_publisher_;
+
+  /// Publisher for fault event history (reliable + transient_local, depth 100) for SSE restart recovery
+  rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr event_history_publisher_;
 
   /// Snapshot capture for capturing topic data on fault confirmation.
   /// shared_ptr to allow safe capture-by-value in the pool's capture jobs.

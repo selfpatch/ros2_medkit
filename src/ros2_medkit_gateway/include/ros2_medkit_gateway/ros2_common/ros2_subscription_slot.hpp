@@ -20,7 +20,6 @@
 #include <string>
 #include <utility>
 
-#include <rclcpp/message_info.hpp>
 #include <rclcpp/qos.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/serialization.hpp>
@@ -65,11 +64,6 @@ class Ros2SubscriptionSlot final {
   create_typed(Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos,
                std::function<void(std::shared_ptr<const MessageT>)> cb);
 
-  template <typename MessageT>
-  [[nodiscard]] static tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string>
-  create_typed(Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos,
-               std::function<void(std::shared_ptr<const MessageT>, const rclcpp::MessageInfo &)> cb);
-
   [[nodiscard]] static tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string>
   create_generic(Ros2SubscriptionExecutor & exec, const std::string & topic, const std::string & type_name,
                  const rclcpp::QoS & qos, std::function<void(std::shared_ptr<const rclcpp::SerializedMessage>)> cb);
@@ -94,10 +88,6 @@ class Ros2SubscriptionSlot final {
   }
 
  private:
-  template <typename MessageT, typename CallbackT>
-  [[nodiscard]] static tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string>
-  create_typed_impl(Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos, CallbackT cb);
-
   Ros2SubscriptionSlot(Ros2SubscriptionExecutor & exec, std::string topic, std::string type_name,
                        rclcpp::SubscriptionBase::SharedPtr sub);
 
@@ -115,10 +105,10 @@ class Ros2SubscriptionSlot final {
 // ---------------------------------------------------------------------------
 // Template implementation
 
-template <typename MessageT, typename CallbackT>
+template <typename MessageT>
 tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string>
-Ros2SubscriptionSlot::create_typed_impl(Ros2SubscriptionExecutor & exec, const std::string & topic,
-                                        const rclcpp::QoS & qos, CallbackT cb) {
+Ros2SubscriptionSlot::create_typed(Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos,
+                                   std::function<void(std::shared_ptr<const MessageT>)> cb) {
   if (exec.is_shutting_down()) {
     return tl::unexpected(std::string{"executor shutting down"});
   }
@@ -138,20 +128,6 @@ Ros2SubscriptionSlot::create_typed_impl(Ros2SubscriptionExecutor & exec, const s
   // std::make_unique cannot call the private ctor; use new + unique_ptr here.
   return std::unique_ptr<Ros2SubscriptionSlot>(
       new Ros2SubscriptionSlot(exec, topic, std::move(type_name), std::move(*result)));
-}
-
-template <typename MessageT>
-tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string>
-Ros2SubscriptionSlot::create_typed(Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos,
-                                   std::function<void(std::shared_ptr<const MessageT>)> cb) {
-  return create_typed_impl<MessageT>(exec, topic, qos, std::move(cb));
-}
-
-template <typename MessageT>
-tl::expected<std::unique_ptr<Ros2SubscriptionSlot>, std::string> Ros2SubscriptionSlot::create_typed(
-    Ros2SubscriptionExecutor & exec, const std::string & topic, const rclcpp::QoS & qos,
-    std::function<void(std::shared_ptr<const MessageT>, const rclcpp::MessageInfo &)> cb) {
-  return create_typed_impl<MessageT>(exec, topic, qos, std::move(cb));
 }
 
 }  // namespace ros2_medkit_gateway::ros2_common

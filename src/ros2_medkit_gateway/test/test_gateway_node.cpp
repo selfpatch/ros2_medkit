@@ -231,8 +231,10 @@ TEST_F(TestGatewayNode, test_fault_manager_namespace_configures_event_subscriber
   // deterministic path-building functions (no DDS graph discovery dependency).
   auto base_path = ros2_medkit_gateway::build_fault_manager_base_path(node_.get());
   auto events_topic = ros2_medkit_gateway::build_fault_manager_events_topic(node_.get());
+  auto events_history_topic = ros2_medkit_gateway::build_fault_manager_events_history_topic(node_.get());
   EXPECT_EQ(base_path, "/robot5/fault_manager");
   EXPECT_EQ(events_topic, "/robot5/fault_manager/events");
+  EXPECT_EQ(events_history_topic, "/robot5/fault_manager/events_history");
 
   // Verify the REST API is functional with the namespaced fault manager.
   // The health endpoint works regardless of fault manager namespace.

@@ -2058,6 +2058,78 @@ TEST_F(RosbagCaptureIntegrationTest, FaultEventsSubscriptionStaysVolatileAndSkip
   EXPECT_NE(std::find(recorded_latched.begin(), recorded_latched.end(), "LATCHED_STATE"), recorded_latched.end());
 }
 
+TEST_F(RosbagCaptureIntegrationTest, BroadDiscoverySkipsOwnEventsHistoryTopic) {
+  auto events_pub = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
+  auto history_pub = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(
+      "~/events_history", rclcpp::QoS(100).reliable().transient_local());
+  const std::string events_topic = events_pub->get_topic_name();
+  const std::string history_topic = history_pub->get_topic_name();
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "all";
+  rosbag_config.qos_match = true;
+  rosbag_config.duration_sec = 5.0;
+  rosbag_config.duration_after_sec = 0.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  if (!capture.is_running()) {
+    capture.start();
+  }
+
+  std::vector<rclcpp::TopicEndpointInfo> event_subs;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        if (events_pub->get_subscription_count() == 0) {
+          return false;
+        }
+        event_subs = node_->get_subscriptions_info_by_topic(events_topic);
+        return event_subs.size() == 1u;
+      },
+      std::chrono::milliseconds(10000)));
+
+  EXPECT_EQ(history_pub->get_subscription_count(), 0u);
+  EXPECT_TRUE(node_->get_subscriptions_info_by_topic(history_topic).empty());
+
+  ros2_medkit_msgs::msg::FaultEvent live_event;
+  live_event.event_type = ros2_medkit_msgs::msg::FaultEvent::EVENT_CONFIRMED;
+  live_event.fault.fault_code = "SINGLE_RECORD_ONLY";
+  events_pub->publish(live_event);
+  history_pub->publish(live_event);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() >= 1u;
+      },
+      std::chrono::milliseconds(5000)));
+
+  const FaultId id = rec("NO_DUP_HISTORY");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(id);
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+
+  rosbag2_storage::StorageOptions options;
+  options.uri = row->file_path;
+  options.storage_id = row->format;
+  rosbag2_cpp::Reader reader;
+  reader.open(options, rosbag2_cpp::ConverterOptions{});
+  size_t events_count = 0u;
+  size_t history_count = 0u;
+  while (reader.has_next()) {
+    const auto bag_msg = reader.read_next();
+    if (bag_msg->topic_name == events_topic) {
+      ++events_count;
+    } else if (bag_msg->topic_name == history_topic) {
+      ++history_count;
+    }
+  }
+  EXPECT_EQ(events_count, 1u);
+  EXPECT_EQ(history_count, 0u);
+}
+
 TEST_F(RosbagCaptureIntegrationTest, ABackwardWallClockStepStillPrunesByTheSteadyClock) {
   // Steady timeline, window W: "stale" at 0, "held_*" until 0.6 W, wall step back
   // 60 s, "after_*" until 1.3 W. At the flush "stale" is older than W and the

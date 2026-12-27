@@ -32,10 +32,10 @@
 #include <thread>
 #include <vector>
 
+#include "helpers/fault_event_publisher_process.hpp"
 #include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/entity_freeze_frame_capture.hpp"
 #include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
-#include "ros2_medkit_gateway/ros2/fault_event_replay_filter.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 
@@ -823,84 +823,40 @@ TEST_F(EntityFreezeFrameCaptureTest, OldestFaultEvictedPastMaxFaults) {
 }
 
 /// @verifies REQ_INTEROP_088
-TEST_F(EntityFreezeFrameCaptureTest, SlotFaultEventsDropsPreSubscriptionEventsByCutoff) {
-  using ros2_medkit_gateway::ros2::system_wall_clock_now_ns;
-  using ros2_medkit_gateway::ros2_capture_detail::SlotFaultEvents;
-
-  constexpr int64_t kTenSecondsNs = 10'000'000'000LL;
-  SlotFaultEvents future_cutoff(node_.get(), *sub_exec_, []() {
-    return system_wall_clock_now_ns() + kTenSecondsNs;
-  });
-  SlotFaultEvents past_cutoff(node_.get(), *sub_exec_, []() {
-    return system_wall_clock_now_ns() - kTenSecondsNs;
-  });
-
-  std::mutex rx_mutex;
-  std::vector<std::string> future_codes;
-  std::vector<std::string> past_codes;
-
-  auto sub_future = future_cutoff.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
-    std::lock_guard<std::mutex> lock(rx_mutex);
-    future_codes.push_back(ev.fault.fault_code);
-  });
-  auto sub_past = past_cutoff.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
-    std::lock_guard<std::mutex> lock(rx_mutex);
-    past_codes.push_back(ev.fault.fault_code);
-  });
-
-  ASSERT_TRUE(medkit_test::wait_until(
-      [&]() {
-        return publisher_->get_subscription_count() == 2u;
-      },
-      5s));
-
-  publisher_->publish(make_confirmed_event("SLOT_CUTOFF_1", {"plc_app"}));
-  publisher_->publish(make_confirmed_event("SLOT_CUTOFF_2", {"plc_app"}));
-
-  ASSERT_TRUE(medkit_test::wait_until(
-      [&]() {
-        std::lock_guard<std::mutex> lock(rx_mutex);
-        return past_codes.size() >= 2u;
-      },
-      5s));
-
-  std::lock_guard<std::mutex> lock(rx_mutex);
-  EXPECT_EQ(past_codes, (std::vector<std::string>{"SLOT_CUTOFF_1", "SLOT_CUTOFF_2"}));
-  EXPECT_TRUE(future_codes.empty()) << "SlotFaultEvents with future cutoff must drop pre-cutoff publishes";
-}
-
-/// @verifies REQ_INTEROP_088
 TEST_F(EntityFreezeFrameCaptureTest, EntityFreezeFrameCaptureIgnoresStaleReplayAlongsideTransientLocalReader) {
-  // Reproduces the GatewayNode topology: a sibling transient_local reader in
-  // the same process subscribes to ~/events, while EntityFreezeFrameCapture
-  // subscribes volatile through SlotFaultEvents. A pre-start confirm on the
-  // transient_local writer must not replay into overwriting startup_catchup=true,
-  // whereas a subsequent live confirm must set startup_catchup=false.
-  const std::string topic = "/ff_replay_sibling/fault_manager/events";
+  // Reproduces the GatewayNode cross-process topology: a separate publisher
+  // process emits identical events on ~/events (volatile) and ~/events_history
+  // (transient_local). A sibling transient_local reader in this process
+  // subscribes to ~/events_history, while EntityFreezeFrameCapture subscribes
+  // volatile on ~/events through SlotFaultEvents. A pre-start confirm must
+  // reach the transient_local reader without replaying into overwriting
+  // startup_catchup=true, whereas a subsequent live confirm (even with a
+  // far-past timestamp) sets startup_catchup=false.
+  using ros2_medkit_gateway::test_helpers::FaultEventPublisherProcess;
+
+  const std::string events_topic = "/ff_replay_sibling/fault_manager/events";
+  const std::string history_topic = "/ff_replay_sibling/fault_manager/events_history";
   auto topic_node = std::make_shared<rclcpp::Node>(
       "entity_ff_replay_topic_node",
       rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true).parameter_overrides({
           {"fault_manager.namespace", "ff_replay_sibling"},
       }));
 
-  auto tl_pub = publisher_node_->create_publisher<FaultEvent>(topic, rclcpp::QoS(100).reliable().transient_local());
-  tl_pub->publish(make_confirmed_event("STALE_STANDING", {"plc_app"}));
+  FaultEventPublisherProcess pub(TEST_FAULT_EVENT_PUBLISHER_BIN, events_topic, history_topic);
+  ASSERT_TRUE(pub.publish("PLC_STANDING_STALE", "plc_app"));
 
-  // Sibling transient_local reader in the same process (mirrors GatewayNode's SSE source).
+  // Create the sibling transient_local reader (mirrors GatewayNode's SSE source)
+  // and EntityFreezeFrameCapture (volatile via SlotFaultEvents) back-to-back,
+  // matching GatewayNode startup so CycloneDDS sees both readers before history
+  // drains.
   std::atomic<size_t> sibling_received{0};
-  auto sibling_sub = topic_node->create_subscription<FaultEvent>(
-      topic, rclcpp::QoS(100).reliable().transient_local(), [&sibling_received](const FaultEvent::ConstSharedPtr &) {
-        sibling_received.fetch_add(1);
-      });
+  auto sibling_sub =
+      topic_node->create_subscription<FaultEvent>(history_topic, rclcpp::QoS(100).reliable().transient_local(),
+                                                  [&sibling_received](const FaultEvent::ConstSharedPtr &) {
+                                                    sibling_received.fetch_add(1);
+                                                  });
   rclcpp::executors::SingleThreadedExecutor sibling_exec;
   sibling_exec.add_node(topic_node);
-
-  ASSERT_TRUE(medkit_test::wait_until(
-      [&]() {
-        sibling_exec.spin_some();
-        return sibling_received.load() >= 1u;
-      },
-      5s));
 
   EntityFreezeFrameCapture capture(
       topic_node.get(), *sub_exec_,
@@ -909,54 +865,56 @@ TEST_F(EntityFreezeFrameCaptureTest, EntityFreezeFrameCaptureIgnoresStaleReplayA
       },
       nullptr, 256,
       [](const std::function<bool()> &) -> std::vector<EntityFreezeFrameCapture::StandingFault> {
-        return {{"STALE_STANDING", {"plc_app"}}};
+        return {{"PLC_STANDING_STALE", {"plc_app"}}};
       });
 
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         sibling_exec.spin_some();
-        return tl_pub->get_subscription_count() == 2u && !capture.frames_for("STALE_STANDING", "*").empty();
+        const auto [ev_subs, hist_subs] = pub.subscription_counts();
+        return sibling_received.load() >= 1u && ev_subs >= 1u && hist_subs >= 1u &&
+               !capture.frames_for("PLC_STANDING_STALE", "*").empty();
       },
       10s));
 
-  // Publish a distinct live confirm after startup catch-up: once the capture
-  // worker stores it, any replayed STALE_STANDING queued at subscribe time
-  // would already have been drained.
+  // Publish a distinct live confirm after startup catch-up with a far-past
+  // timestamp (sec=10): proves delivery is clock-independent and acts as a
+  // FIFO barrier ensuring any queued stale replay would already have drained.
   provider_->set_temperature(88.0);
-  tl_pub->publish(make_confirmed_event("LIVE_BARRIER", {"plc_app"}));
+  ASSERT_TRUE(pub.publish("PLC_LIVE_AFTER_START", "plc_app", "*", 10));
 
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         sibling_exec.spin_some();
-        return !capture.frames_for("LIVE_BARRIER", "*").empty();
+        return !capture.frames_for("PLC_LIVE_AFTER_START", "*").empty();
       },
-      5s));
+      10s));
 
-  const auto standing_frames = capture.frames_for("STALE_STANDING", "*");
+  const auto standing_frames = capture.frames_for("PLC_STANDING_STALE", "*");
   ASSERT_EQ(standing_frames.size(), 1u);
   EXPECT_TRUE(standing_frames[0].startup_catchup)
       << "stale transient_local replay must not overwrite startup_catchup=true";
   EXPECT_DOUBLE_EQ(standing_frames[0].values.value("temperature", 0.0), 42.5);
 
-  const auto barrier_frames = capture.frames_for("LIVE_BARRIER", "*");
-  ASSERT_EQ(barrier_frames.size(), 1u);
-  EXPECT_FALSE(barrier_frames[0].startup_catchup);
-  EXPECT_DOUBLE_EQ(barrier_frames[0].values.value("temperature", 0.0), 88.0);
+  const auto live_frames = capture.frames_for("PLC_LIVE_AFTER_START", "*");
+  ASSERT_EQ(live_frames.size(), 1u);
+  EXPECT_FALSE(live_frames[0].startup_catchup);
+  EXPECT_DOUBLE_EQ(live_frames[0].values.value("temperature", 0.0), 88.0);
 
-  // A subsequent live confirm of STALE_STANDING must still be delivered and
-  // overwrite startup_catchup with false.
+  // A subsequent live confirm of PLC_STANDING_STALE (even with skewed timestamp)
+  // must still be delivered and overwrite startup_catchup with false.
   provider_->set_temperature(91.0);
-  tl_pub->publish(make_confirmed_event("STALE_STANDING", {"plc_app"}));
+  ASSERT_TRUE(pub.publish("PLC_STANDING_STALE", "plc_app", "*", 10));
 
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         sibling_exec.spin_some();
-        const auto latest = capture.frames_for("STALE_STANDING", "*");
+        const auto latest = capture.frames_for("PLC_STANDING_STALE", "*");
         return !latest.empty() && !latest[0].startup_catchup;
       },
-      5s));
+      10s));
 
-  const auto reconfirmed = capture.frames_for("STALE_STANDING", "*");
+  const auto reconfirmed = capture.frames_for("PLC_STANDING_STALE", "*");
   ASSERT_EQ(reconfirmed.size(), 1u);
   EXPECT_FALSE(reconfirmed[0].startup_catchup);
   EXPECT_DOUBLE_EQ(reconfirmed[0].values.value("temperature", 0.0), 91.0);

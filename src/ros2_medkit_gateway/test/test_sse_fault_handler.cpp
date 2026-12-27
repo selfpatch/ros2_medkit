@@ -185,7 +185,8 @@ class SSEFaultHandlerTest : public ::testing::Test {
 
     publisher_node_ = std::make_shared<rclcpp::Node>("test_sse_fault_handler_publisher_" + std::to_string(test_id));
     fault_events_topic_ = ros2_medkit_gateway::build_fault_manager_events_topic(node_.get());
-    publisher_ = publisher_node_->create_publisher<FaultEvent>(fault_events_topic_,
+    fault_events_history_topic_ = ros2_medkit_gateway::build_fault_manager_events_history_topic(node_.get());
+    publisher_ = publisher_node_->create_publisher<FaultEvent>(fault_events_history_topic_,
                                                                rclcpp::QoS(100).reliable().transient_local());
 
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -243,7 +244,7 @@ class SSEFaultHandlerTest : public ::testing::Test {
       }
       std::this_thread::sleep_for(20ms);
     }
-    FAIL() << "Timed out waiting for SSE fault handler subscription on " << fault_events_topic_;
+    FAIL() << "Timed out waiting for SSE fault handler subscription on " << fault_events_history_topic_;
   }
 
   void expect_idle_socket_disconnect(httplib::Server & server, X509 * trusted_cert = nullptr);
@@ -257,6 +258,7 @@ class SSEFaultHandlerTest : public ::testing::Test {
   rclcpp::Publisher<FaultEvent>::SharedPtr publisher_;
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   std::string fault_events_topic_;
+  std::string fault_events_history_topic_;
 };
 
 TEST_F(SSEFaultHandlerTest, HandleStreamSetsSseHeadersAndChunkedProvider) {
@@ -1674,7 +1676,7 @@ TEST_F(SSEFaultHandlerTest, TwoHandlersShareOneSource) {
 TEST_F(SSEFaultHandlerTest, TransientLocalReplaysEventsPublishedBeforeGatewayStarts) {
   const int late_id = test_counter_++;
   const std::string late_ns = "late_join_sse_" + std::to_string(late_id);
-  const std::string topic = "/" + late_ns + "/fault_manager/events";
+  const std::string topic = "/" + late_ns + "/fault_manager/events_history";
 
   auto pub_node = std::make_shared<rclcpp::Node>("test_sse_late_join_pub_" + std::to_string(late_id));
   auto pub = pub_node->create_publisher<FaultEvent>(topic, rclcpp::QoS(100).reliable().transient_local());
@@ -1728,48 +1730,44 @@ TEST_F(SSEFaultHandlerTest, TransientLocalReplaysEventsPublishedBeforeGatewaySta
 }
 
 TEST_F(SSEFaultHandlerTest, EventsSubscriptionsUseExpectedQoSAndSurviveReplacedPublisher) {
-  // GatewayNode creates two subscriptions on ~/events: the SSE stream source
-  // (transient_local) and TriggerFaultSubscriber (volatile, so startup does not
-  // replay historical faults into triggers).
-  std::vector<rclcpp::TopicEndpointInfo> subs;
+  // GatewayNode separates the two durabilities by topic: the SSE stream source
+  // subscribes reliable + transient_local on ~/events_history, while
+  // TriggerFaultSubscriber subscribes reliable + volatile on ~/events so
+  // startup does not replay historical faults into triggers.
+  std::vector<rclcpp::TopicEndpointInfo> history_subs;
+  std::vector<rclcpp::TopicEndpointInfo> live_subs;
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         executor_->spin_some();
-        subs = node_->get_subscriptions_info_by_topic(fault_events_topic_);
-        return subs.size() == 2u;
+        history_subs = node_->get_subscriptions_info_by_topic(fault_events_history_topic_);
+        live_subs = node_->get_subscriptions_info_by_topic(fault_events_topic_);
+        return history_subs.size() == 1u && live_subs.size() == 1u;
       },
       std::chrono::milliseconds(5000)));
-  size_t transient_local_count = 0;
-  size_t volatile_count = 0;
-  for (const auto & sub : subs) {
-    if (sub.qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable) {
-      if (sub.qos_profile().durability() == rclcpp::DurabilityPolicy::TransientLocal) {
-        ++transient_local_count;
-      } else if (sub.qos_profile().durability() == rclcpp::DurabilityPolicy::Volatile) {
-        ++volatile_count;
-      }
-    }
-  }
-  EXPECT_EQ(transient_local_count, 1u) << "expected SSE fault_event_source_ to subscribe reliable + transient_local";
-  EXPECT_EQ(volatile_count, 1u) << "expected TriggerFaultSubscriber to subscribe reliable + volatile";
+  EXPECT_EQ(history_subs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  EXPECT_EQ(history_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::TransientLocal)
+      << "expected SSE fault_event_source_ to subscribe reliable + transient_local on ~/events_history";
+  EXPECT_EQ(live_subs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  EXPECT_EQ(live_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::Volatile)
+      << "expected TriggerFaultSubscriber to subscribe reliable + volatile on ~/events";
 
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_REPLACE", 10));
   ASSERT_EQ(handler_->events_received(), 1u);
 
-  // Replace the publisher node on the same topic while the gateway handler stays alive.
+  // Replace the publisher node on ~/events_history while the gateway handler stays alive.
   executor_->remove_node(publisher_node_);
   publisher_.reset();
   publisher_node_.reset();
 
   auto restarted_pub_node = std::make_shared<rclcpp::Node>("test_sse_restarted_pub_" + std::to_string(test_counter_++));
-  auto restarted_pub = restarted_pub_node->create_publisher<FaultEvent>(fault_events_topic_,
+  auto restarted_pub = restarted_pub_node->create_publisher<FaultEvent>(fault_events_history_topic_,
                                                                         rclcpp::QoS(100).reliable().transient_local());
   executor_->add_node(restarted_pub_node);
 
   ASSERT_TRUE(medkit_test::wait_until(
       [&]() {
         executor_->spin_some();
-        return restarted_pub->get_subscription_count() >= 2u;
+        return restarted_pub->get_subscription_count() >= 1u;
       },
       std::chrono::milliseconds(5000)));
   restarted_pub->publish(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER_REPLACE", 11));

@@ -20,15 +20,18 @@
 
 namespace ros2_medkit_fault_manager::ros2 {
 
-/// Publishes core events as `FaultEvent` on the given publisher.
+/// Publishes core events as `FaultEvent` on the live publisher and (when set)
+/// the latched history publisher.
 class RosEventSink : public core::EventSink {
  public:
-  explicit RosEventSink(rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr publisher);
+  explicit RosEventSink(rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr publisher,
+                        rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr history_publisher = nullptr);
 
   void publish(const ros2_medkit::fault_detection::FaultEventRecord & event) override;
 
  private:
   rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr publisher_;
+  rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr history_publisher_;
 };
 
 }  // namespace ros2_medkit_fault_manager::ros2

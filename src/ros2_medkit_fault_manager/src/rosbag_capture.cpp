@@ -1352,10 +1352,14 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
     // also subscribes broadly for pre-roll and narrows to the faulting node's topics
     // only at flush time. Skip gracefully if the context is invalidated mid-call.
     try {
+      const std::string own_events_history_topic =
+          node_->get_node_topics_interface()->resolve_topic_name("~/events_history");
       auto topic_names_and_types = node_->get_topic_names_and_types();
       for (const auto & [topic, types] : topic_names_and_types) {
-        // Skip internal ROS topics
-        if (topic.find("/parameter_events") != std::string::npos || topic.find("/rosout") != std::string::npos) {
+        // Skip internal ROS topics and the transient_local mirror of ~/events
+        // so broad discovery does not duplicate FaultEvent recordings.
+        if (topic.find("/parameter_events") != std::string::npos || topic.find("/rosout") != std::string::npos ||
+            topic == own_events_history_topic) {
           continue;
         }
         // Skip high-bandwidth sensor topics in broad modes to bound memory
@@ -1433,7 +1437,7 @@ rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic, const st
     depth = std::max(depth, std::min<size_t>(pq.depth(), 100));
   }
 
-  // ~/events is transient-local for gateway restart recovery, not latched state.
+  // ~/events_history is transient-local for gateway restart recovery, not latched state.
   // Subscribing volatile skips historical replay (which message_callback would
   // stamp with now) while still matching the publisher and recording live events.
   const bool use_transient_local = all_transient_local && msg_type != "ros2_medkit_msgs/msg/FaultEvent";

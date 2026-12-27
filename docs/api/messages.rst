@@ -123,12 +123,19 @@ that record, also when a stored shared record and a per-source record of one sou
 FaultEvent.msg
 ~~~~~~~~~~~~~~
 
-Real-time fault event notifications published on ``/fault_manager/events`` by default.
-When the fault manager runs under an additional namespace, the topic follows the same
-prefix (for example ``/robot1/fault_manager/events``). Published with ``RELIABLE`` and
-``TRANSIENT_LOCAL`` QoS (depth 100) so a late-joining or restarted subscriber such as
-the gateway fault stream receives up to the last 100 events; volatile subscribers remain
-compatible.
+Real-time fault event notifications published on ``/fault_manager/events`` and
+``/fault_manager/events_history`` by default. When the fault manager runs under an
+additional namespace, both topics follow the same prefix (for example
+``/robot1/fault_manager/events`` and ``/robot1/fault_manager/events_history``):
+
+- ``~/events`` uses ``RELIABLE`` + ``VOLATILE`` QoS (depth 100) for live listeners such as
+  trigger feeds, entity freeze-frame capture, and external ROS 2 tools that must not
+  replay historical events on startup.
+- ``~/events_history`` publishes the identical events with ``RELIABLE`` +
+  ``TRANSIENT_LOCAL`` QoS (depth 100) so late-joining or restarted subscribers such as
+  the gateway SSE fault stream recover up to the last 100 events without mixing
+  durabilities on one topic (which causes CycloneDDS 0.10.x to leak transient-local
+  history into volatile readers in the same process).
 
 .. code-block:: text
 

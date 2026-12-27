@@ -16,7 +16,7 @@
 """A fault stream client resuming across gateway and fault manager restarts.
 
 The gateway process is killed and started again while the fault manager
-keeps running. ``~/events`` is ``transient_local``, so faults confirmed during
+keeps running. ``~/events_history`` is ``transient_local``, so faults confirmed during
 the downtime reach the restarted gateway's buffer. A client that reconnects
 with the Last-Event-ID it had still receives ``stream_reset`` (``id_unknown``)
 because event ids start at a random point per gateway run, followed by the
@@ -264,7 +264,8 @@ class TestSseFaultStreamRestart(unittest.TestCase):
         finally:
             first.kill()
 
-        # Confirmed while no gateway runs: no stream will ever carry it.
+        # Confirmed while no gateway runs: ~/events_history (transient_local) replays it
+        # once the gateway restarts.
         self._report(DOWNTIME_CODE)
 
         second = _Gateway()
