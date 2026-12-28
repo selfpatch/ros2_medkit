@@ -14,11 +14,16 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 
+#include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/http/handlers/cyclic_subscription_handlers.hpp"
+#include "typed_test_fixture.hpp"
 
 using namespace ros2_medkit_gateway;
 using namespace ros2_medkit_gateway::handlers;
@@ -326,4 +331,183 @@ TEST(ValidateResourcePathSupportTest, UndeclaredPluginSamplerAcceptsCollectionUr
   auto result = CyclicSubscriptionHandlers::validate_resource_path_support(registry, parsed_uri(resource), resource);
 
   EXPECT_TRUE(result.has_value());
+}
+
+// --- Lock access on the subscription writes ---
+
+namespace {
+
+constexpr const char * kCollectionPath = "/api/v1/apps/planner/cyclic-subscriptions";
+constexpr const char * kCollectionPattern = R"(/api/v1/apps/([^/]+)/cyclic-subscriptions)";
+constexpr const char * kItemPattern = R"(/api/v1/apps/([^/]+)/cyclic-subscriptions/([^/]+))";
+
+/// A gateway that has an entity cache and a lock manager, and nothing else.
+class LockingServices final : public test_support::NullGatewayServices {
+ public:
+  LockingServices() {
+    Component ecu;
+    ecu.id = "ecu";
+    App planner;
+    planner.id = "planner";
+    planner.component_id = "ecu";
+    cache_.update_all({}, {ecu}, {planner}, {});
+  }
+
+  LockManager * lock_manager() override {
+    return &locks_;
+  }
+
+ private:
+  static LockConfig config_with_a_requirement_on_components() {
+    LockConfig config;
+    config.type_defaults["component"].required_scopes = {"cyclic-subscriptions"};
+    return config;
+  }
+
+  LockManager locks_{cache_, config_with_a_requirement_on_components()};
+};
+
+class AcceptingTransport final : public SubscriptionTransportProvider {
+ public:
+  std::string protocol() const override {
+    return "sse";
+  }
+  tl::expected<std::string, std::string> start(const CyclicSubscriptionInfo & info, ResourceSamplerFn /*json_sampler*/,
+                                               GatewayNode * /*node*/) override {
+    return "/events/" + info.id;
+  }
+  void notify_update(const std::string & /*sub_id*/) override {
+  }
+  void stop(const std::string & /*sub_id*/) override {
+  }
+};
+
+class SubscriptionLockTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    samplers_.register_sampler(
+        "x-medkit-metrics",
+        [](SovdEntityType, const std::string &, const std::string &) -> tl::expected<nlohmann::json, std::string> {
+          return nlohmann::json::object();
+        });
+    transports_.register_transport(std::make_unique<AcceptingTransport>());
+  }
+
+  void lock(SovdEntityType type, const std::string & entity_id, const std::vector<std::string> & scopes) {
+    ASSERT_TRUE(services_.lock_manager()->acquire(type, entity_id, "owner", scopes, 300).has_value());
+  }
+
+  auto create(const std::string & client_id, const std::string & entity_path = "/api/v1/apps/planner") {
+    test::TypedTestFixture request;
+    request.with_path(entity_path + "/cyclic-subscriptions")
+        .with_route_pattern(R"(/api/v1/(?:apps|components)/([^/]+)/cyclic-subscriptions)");
+    if (!client_id.empty()) {
+      request.with_header("X-Client-Id", client_id);
+    }
+    dto::CyclicSubscriptionCreateRequest body;
+    body.resource = entity_path + "/x-medkit-metrics";
+    body.interval = "normal";
+    body.duration = 60;
+    return handlers_.post_subscription(request.build(), std::move(body));
+  }
+
+  auto update(const std::string & client_id, const std::string & sub_id) {
+    test::TypedTestFixture request;
+    request.with_path(std::string(kCollectionPath) + "/" + sub_id)
+        .with_route_pattern(kItemPattern)
+        .with_header("X-Client-Id", client_id);
+    dto::CyclicSubscriptionUpdateRequest body;
+    body.interval = "fast";
+    return handlers_.put_subscription(request.build(), std::move(body));
+  }
+
+  auto remove(const std::string & client_id, const std::string & sub_id) {
+    test::TypedTestFixture request;
+    request.with_path(std::string(kCollectionPath) + "/" + sub_id)
+        .with_route_pattern(kItemPattern)
+        .with_header("X-Client-Id", client_id);
+    return handlers_.del_subscription(request.build());
+  }
+
+  size_t listed() {
+    test::TypedTestFixture request;
+    request.with_path(kCollectionPath).with_route_pattern(kCollectionPattern);
+    const auto result = handlers_.get_subscriptions(request.build());
+    return result ? result->items.size() : 0;
+  }
+
+  static void expect_lock_broken(const ErrorInfo & error) {
+    EXPECT_EQ(error.http_status, 409);
+    EXPECT_EQ(error.code, ERR_LOCK_BROKEN);
+    EXPECT_EQ(error.params["collection"], "cyclic-subscriptions");
+  }
+
+  LockingServices services_;
+  CorsConfig cors_;
+  AuthConfig auth_;
+  TlsConfig tls_;
+  HandlerContext ctx_{services_, cors_, auth_, tls_, nullptr};
+  SubscriptionManager subscriptions_;
+  ResourceSamplerRegistry samplers_;
+  TransportRegistry transports_;
+  CyclicSubscriptionHandlers handlers_{ctx_, subscriptions_, samplers_, transports_, 3600};
+};
+
+}  // namespace
+
+TEST_F(SubscriptionLockTest, CreateIsRefusedWhileAnotherClientHoldsTheLock) {
+  lock(SovdEntityType::APP, "planner", {"cyclic-subscriptions"});
+
+  for (const std::string client : {"other", ""}) {
+    const auto result = create(client);
+    ASSERT_FALSE(result.has_value()) << "client '" << client << "'";
+    expect_lock_broken(result.error());
+  }
+  EXPECT_EQ(listed(), 0u);
+  EXPECT_TRUE(create("owner").has_value());
+}
+
+TEST_F(SubscriptionLockTest, UpdateAndDeleteAreRefusedWhileAnotherClientHoldsTheLock) {
+  const auto created = create("other");
+  ASSERT_TRUE(created.has_value());
+  const std::string sub_id = created->first.value.id;
+  lock(SovdEntityType::APP, "planner", {});
+
+  const auto updated = update("other", sub_id);
+  ASSERT_FALSE(updated.has_value());
+  expect_lock_broken(updated.error());
+  const auto removed = remove("other", sub_id);
+  ASSERT_FALSE(removed.has_value());
+  expect_lock_broken(removed.error());
+  EXPECT_EQ(listed(), 1u) << "a refused write leaves the subscription, and reads stay open";
+
+  EXPECT_TRUE(update("owner", sub_id).has_value());
+  EXPECT_TRUE(remove("owner", sub_id).has_value());
+}
+
+TEST_F(SubscriptionLockTest, LockOnAnotherCollectionLeavesSubscriptionsOpen) {
+  lock(SovdEntityType::APP, "planner", {"data", "configurations"});
+
+  const auto created = create("other");
+  ASSERT_TRUE(created.has_value());
+  EXPECT_TRUE(update("other", created->first.value.id).has_value());
+  EXPECT_TRUE(remove("other", created->first.value.id).has_value());
+}
+
+TEST_F(SubscriptionLockTest, LockOnTheParentComponentCoversTheApp) {
+  lock(SovdEntityType::COMPONENT, "ecu", {"cyclic-subscriptions"});
+
+  const auto result = create("other");
+  ASSERT_FALSE(result.has_value());
+  expect_lock_broken(result.error());
+}
+
+TEST_F(SubscriptionLockTest, RequiredScopeAsksForALock) {
+  const auto refused = create("owner", "/api/v1/components/ecu");
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.error().http_status, 409);
+  EXPECT_EQ(refused.error().code, ERR_INVALID_REQUEST);
+
+  lock(SovdEntityType::COMPONENT, "ecu", {"cyclic-subscriptions"});
+  EXPECT_TRUE(create("owner", "/api/v1/components/ecu").has_value());
 }

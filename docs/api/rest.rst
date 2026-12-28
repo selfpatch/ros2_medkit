@@ -2937,6 +2937,8 @@ collection.
    - **400** ``x-medkit-collection-not-supported`` - Entity doesn't support the collection
    - **400** ``x-medkit-collection-not-available`` - No data provider registered for collection
    - **400** ``x-medkit-unsupported-protocol`` - Requested protocol not available
+   - **409** ``lock-broken`` - Another client holds a lock that covers the entity's
+     ``cyclic-subscriptions`` (see :doc:`locking`)
    - **501** ``not-implemented`` - The gateway does not serve the resource subscribed to
    - **503** ``service-unavailable`` - Max subscription capacity reached
 
@@ -2972,8 +2974,12 @@ collection.
         "duration": 600
       }
 
+   Another client's lock on ``cyclic-subscriptions`` answers **409**
+   ``lock-broken``, as on create.
+
 ``DELETE /api/v1/{entity_type}/{entity_id}/cyclic-subscriptions/{id}``
-   Cancel and remove a subscription. Returns 204 No Content.
+   Cancel and remove a subscription. Returns 204 No Content, or **409**
+   ``lock-broken`` while another client's lock covers ``cyclic-subscriptions``.
 
 ``GET /api/v1/{entity_type}/{entity_id}/cyclic-subscriptions/{id}/events``
    SSE event stream. Connect to receive periodic data updates.

@@ -686,7 +686,7 @@ Further ``RouteEntry`` knobs shape the published operation:
 
   Unlike everything else in this section, **this one is declared and not
   derived, and its test only checks half of it.** The header read that decides
-  the 409 lives in ``HandlerContext::validate_lock_access``, which 12 handlers
+  the 409 lives in ``HandlerContext::validate_lock_access``, which 15 handlers
   across 6 files call, and the document is built from the live route table when
   ``/docs`` is served rather than captured at registration time - so a
   registration cannot see through that call, and no accessor on

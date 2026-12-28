@@ -341,7 +341,7 @@ class RouteEntry {
   ///
   /// **Hand-applied, and only half-checked - do not read it as derived.** The
   /// header read that decides the 409 lives in
-  /// `HandlerContext::validate_lock_access`, which 12 handlers call; a
+  /// `HandlerContext::validate_lock_access`, which 15 handlers call; a
   /// registration cannot see through that call, and the document is
   /// regenerated per `/docs` request rather than captured at registration
   /// time. Nothing therefore infers this marker from the handler: omitting the

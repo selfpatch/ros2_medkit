@@ -95,6 +95,15 @@ EXPECTED_LOCK_GUARDED = {
     'uploadComponentBulkData', 'uploadAppBulkData',
     # BulkDataHandlers::remove -> validate_lock_access("bulk-data")
     'deleteComponentBulkData', 'deleteAppBulkData',
+    # CyclicSubscriptionHandlers::post_subscription -> validate_lock_access("cyclic-subscriptions")
+    'createComponentSubscription', 'createAppSubscription',
+    'createFunctionSubscription',
+    # CyclicSubscriptionHandlers::put_subscription -> validate_lock_access("cyclic-subscriptions")
+    'updateComponentSubscription', 'updateAppSubscription',
+    'updateFunctionSubscription',
+    # CyclicSubscriptionHandlers::del_subscription -> validate_lock_access("cyclic-subscriptions")
+    'deleteComponentSubscription', 'deleteAppSubscription',
+    'deleteFunctionSubscription',
 }
 
 # Properties whose meaning a client cannot recover from the property name and

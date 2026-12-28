@@ -281,6 +281,47 @@ class TestLocking(GatewayTestCase):
         )
         self.assertNotEqual(resp.status_code, 409, resp.text)
 
+    # @verifies REQ_INTEROP_100
+    def test_lock_blocks_subscription_writes_of_other_client(self):
+        """A lock on cyclic-subscriptions blocks create, update and delete by client B."""
+        subscriptions = f'{self.BASE_URL}/apps/temp_sensor/cyclic-subscriptions'
+        body = {
+            'resource': f'{API_BASE_PATH}/apps/temp_sensor/configurations',
+            'interval': 'slow',
+            'duration': 60,
+        }
+        client_a = {'X-Client-Id': 'client_a'}
+        client_b = {'X-Client-Id': 'client_b'}
+
+        # Before the lock client B may subscribe.
+        resp = requests.post(subscriptions, json=body, headers=client_b, timeout=10)
+        self.assertEqual(resp.status_code, 201, resp.text)
+        subscription = f'{subscriptions}/{resp.json()["id"]}'
+
+        resp = self._post_lock(
+            'apps', 'temp_sensor', 'client_a',
+            {'lock_expiration': 300, 'scopes': ['cyclic-subscriptions']},
+        )
+        self.assertEqual(resp.status_code, 201, resp.text)
+
+        refused = {
+            'create': requests.post(subscriptions, json=body, headers=client_b, timeout=10),
+            'update': requests.put(
+                subscription, json={'interval': 'fast'}, headers=client_b, timeout=10),
+            'delete': requests.delete(subscription, headers=client_b, timeout=10),
+        }
+        for write, resp in refused.items():
+            with self.subTest(write=write):
+                self.assertEqual(resp.status_code, 409, resp.text)
+                self.assertEqual(resp.json()['error_code'], 'lock-broken')
+
+        # Reads stay open, and the owner of the lock may write.
+        resp = requests.get(subscriptions, headers=client_b, timeout=10)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(resp.json()['items']), 1)
+        resp = requests.delete(subscription, headers=client_a, timeout=10)
+        self.assertEqual(resp.status_code, 204, resp.text)
+
     # =================================================================
     # Lock breaking
     # =================================================================

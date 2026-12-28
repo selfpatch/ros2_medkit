@@ -170,7 +170,7 @@ the header is optional on these routes, not required.
 
 Each row applies to all four entity types (``areas``, ``components``, ``apps``,
 ``functions``) except bulk-data, which only exists for ``components`` and
-``apps``.
+``apps``, and cyclic subscriptions, which do not exist for ``areas``.
 
 Bulk data and log configuration are stored by entity id alone, so entities of
 different types that share an id (a component and an app both named ``x``) share
@@ -232,6 +232,15 @@ on ``/apps/x`` writes the log configuration through ``/apps/x`` and
    * - ``DELETE /{entity}/bulk-data/{category_id}/{file_id}``
      - ``bulk-data``
      - ``delete{Component,App}BulkData``
+   * - ``POST /{entity}/cyclic-subscriptions``
+     - ``cyclic-subscriptions``
+     - ``create{Component,App,Function}Subscription``
+   * - ``PUT /{entity}/cyclic-subscriptions/{subscription_id}``
+     - ``cyclic-subscriptions``
+     - ``update{Component,App,Function}Subscription``
+   * - ``DELETE /{entity}/cyclic-subscriptions/{subscription_id}``
+     - ``cyclic-subscriptions``
+     - ``delete{Component,App,Function}Subscription``
 
 Every one of these operations carries ``x-medkit-lock-guarded: true`` in the
 generated OpenAPI document, alongside the ``X-Client-Id`` parameter and the
