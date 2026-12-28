@@ -126,6 +126,7 @@ from harness import (  # noqa: E402, I100
     create_watchdog_test_launch,
     poll_detector_status,
     poll_every_visible_node_tracked,
+    poll_fault_describing,
     poll_faults,
     prove_never_names_proof_catches_a_wrongly_scoped_absence,
     wait_for_watchdog_ticks,
@@ -825,19 +826,18 @@ class TestSuppressionLifecycleCleanShutdownUnsuppressed(unittest.TestCase):
                 _poll_apps_absent(PORT, node_id, timeout=DEPARTURE_TIMEOUT_SEC),
                 f'{node_id} never left GET /apps after SIGTERM')
 
-        fault = poll_faults(PORT, FAULT_CODE, timeout=RAISE_TIMEOUT_SEC)
-        if fault is None:
-            self.fail(f'{FAULT_CODE} never raised after both fixtures exited')
-
+        # The two nodes can leave the graph one refresh apart, so the fault can name one of them
+        # a tick before it names both.
         # BOTH, sustained. The clean one being named here is the whole point: it proves the key
         # was in the tracked set all along, which is what the suppressed row's silence cannot
         # distinguish from a key that was never there.
-        description = fault.get('description', '')
-        self.assertIn(
-            CLEAN_NODE, description,
-            f'{CLEAN_NODE} shut down cleanly and departed, and with no suppressor configured it '
-            f'was still not named (description: {description!r}) - node_death never admitted '
-            'that key, so the suppressed row proves nothing about self-suppression',
+        both_named, description = poll_fault_describing(
+            PORT, FAULT_CODE, [CLEAN_NODE, KILLED_NODE], timeout=RAISE_TIMEOUT_SEC)
+        self.assertTrue(
+            both_named,
+            f'both fixtures exited and no suppressor is configured, but {FAULT_CODE} never named '
+            f'both (description: {description!r}) - a node that is not named was never admitted '
+            'by node_death, so the suppressed row proves nothing about self-suppression',
         )
         assert_fault_describes_only(
             self, PORT, FAULT_CODE,
