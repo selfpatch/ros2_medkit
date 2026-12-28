@@ -70,6 +70,11 @@ namespace handlers {
  *   the first replayed frame, or the newest id when the buffer is empty. A
  *   client that then sees only keepalives still has a cursor, so after a
  *   restart its reconnect gets the reset instead of a silent empty replay.
+ * - A connected client that falls behind the replay buffer gets a
+ *   `stream_reset` too, before the next frame it is sent, with the number of
+ *   events it lost in `dropped`. Its id is the client's own cursor, so what is
+ *   still buffered for the client follows it. A coalesced update is no loss and
+ *   sends none.
  * - A `stream_reset` a peer sends is relayed like its fault events, so it is
  *   buffered and can reach a client mid-stream or in a later replay. A client
  *   that reconnects after it still learns that peer lost events; a stale one
@@ -106,8 +111,9 @@ class SSEFaultHandler {
    */
   SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker);
 
-  /// SSE `event:` of the frame sent to a client whose Last-Event-ID cannot be
-  /// resumed from. It carries no fault; the client re-reads GET /faults.
+  /// SSE `event:` of the frame sent to a client that lost events: its
+  /// Last-Event-ID cannot be resumed from, or it fell behind the buffer while
+  /// connected. It carries no fault; the client re-reads GET /faults.
   static constexpr const char * kStreamResetEvent = "stream_reset";
   /**
    * @brief Test-only constructor that overrides the keepalive interval.
@@ -297,6 +303,14 @@ class SSEFaultHandler {
   /// is no longer reported as client backpressure.
   struct ClientCursor {
     uint64_t last_delivered{0};
+    /// Newest id taken out of the buffer for this client. Ahead of
+    /// last_delivered while a batch is being written: evicting an event of that
+    /// batch loses nothing, since the client still gets it.
+    uint64_t last_collected{0};
+    /// False when the client asked for the local graph only (see has_pending_locked).
+    bool relay_peers{true};
+    /// Events evicted before this client was sent them, not yet reported to it.
+    std::size_t unreported_drops{0};
   };
 
   /// Outcome of one eviction pass, reported outside the queue lock.
@@ -339,11 +353,13 @@ class SSEFaultHandler {
   /// Format a fault event as SSE message
   static std::string format_sse_event(const QueuedEvent & queued);
 
-  /// The stream_reset frame: `id:` is resume_id, a cursor this run can honour:
-  /// max(oldest buffered - 1, newest lost id), which is above the oldest
-  /// buffered event when a victim was dropped from the middle. `reason` is
-  /// `id_unknown` or `events_evicted`.
-  static std::string format_reset_frame(uint64_t resume_id, const std::string & reason);
+  /// The stream_reset frame. For a client that cannot resume, `id:` is a cursor
+  /// this run can honour: max(oldest buffered - 1, newest lost id), which is
+  /// above the oldest buffered event when a victim was dropped from the middle.
+  /// For a connected client it is the client's own cursor. `reason` is
+  /// `id_unknown` or `events_evicted`. `dropped` is how many events the client
+  /// lost, left out when 0 (not known for a client that reconnects).
+  static std::string format_reset_frame(uint64_t resume_id, const std::string & reason, std::size_t dropped = 0);
 
   /// Resolve the record's owning entity when the event arrives: the app whose
   /// scope holds the owner (``faults::AppSourceIndex``), else the external

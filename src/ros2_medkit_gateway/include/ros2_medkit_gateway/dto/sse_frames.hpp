@@ -143,6 +143,7 @@ struct FaultStreamEvent {
   double timestamp{0.0};
   std::optional<FaultStreamXMedkit> x_medkit;  // wire key: "x-medkit"
   std::optional<std::string> reason;
+  std::optional<int64_t> dropped;
 };
 
 template <>
@@ -150,9 +151,9 @@ inline constexpr auto dto_fields<FaultStreamEvent> = std::make_tuple(
     field("event_type", &FaultStreamEvent::event_type,
           "What happened to the fault. Also sent as the frame's SSE `event:` field, so a client can "
           "subscribe per type. `stream_reset` means the stream could not resume from the client's "
-          "`Last-Event-ID` and events were lost: re-read `GET /faults`. The frames that follow replay what "
-          "is still buffered. On an aggregator a peer's own `stream_reset` is relayed too, with "
-          "`x-medkit.peer`, and can arrive mid-stream: that peer's events were lost."),
+          "`Last-Event-ID`, or that a connected client fell behind the buffer, and events were lost: "
+          "re-read `GET /faults`. The frames that follow replay what is still buffered. On an aggregator a "
+          "peer's own `stream_reset` is relayed too, with `x-medkit.peer`: that peer's events were lost."),
     field("fault", &FaultStreamEvent::fault,
           "The fault, in the flat `FaultListItem` shape the fault list uses (fault_code, severity, status, "
           "reporting_sources, ...). Empty in a `stream_reset` frame."),
@@ -165,7 +166,10 @@ inline constexpr auto dto_fields<FaultStreamEvent> = std::make_tuple(
     field("reason", &FaultStreamEvent::reason,
           "Only in a `stream_reset` frame. `id_unknown`: the id was not issued by this gateway run "
           "(it restarted, or the id is bogus). `events_evicted`: the events after it are no longer "
-          "buffered. In a reset relayed from a peer, both describe that peer's stream."));
+          "buffered. In a reset relayed from a peer, both describe that peer's stream."),
+    field("dropped", &FaultStreamEvent::dropped,
+          "Only in a `stream_reset` frame sent to a connected client that fell behind: how many events it "
+          "lost since the last such frame. Absent on a reset after a reconnect, where the number is not known."));
 
 template <>
 inline constexpr std::string_view dto_name<FaultStreamEvent> = "FaultStreamEvent";

@@ -2407,8 +2407,10 @@ void RESTServer::setup_routes() {
           "its ids at a random point, so it does not know an id from an earlier run. When the stream "
           "cannot resume from `Last-Event-ID` (a restart, or the events after it were evicted), the first "
           "frame is `stream_reset`: events were lost, so re-read `GET /faults`. What is still buffered "
-          "after the loss is replayed after it. A stream opened without `Last-Event-ID` starts with an "
-          "id-only block (`id:` and a blank line, no event), so the client has a cursor from the start.")
+          "after the loss is replayed after it. A connected client that falls behind the buffer gets the "
+          "same frame mid-stream, with the number of events it lost in `dropped`. A stream opened without "
+          "`Last-Event-ID` starts with an id-only block (`id:` and a blank line, no event), so the client "
+          "has a cursor from the start.")
       // SSEFaultHandler::format_sse_event's shape - a third one, with no
       // `payload` key at all.
       .success_schema<dto::FaultStreamEvent>()
