@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "../src/openapi/route_registry.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
@@ -448,8 +449,14 @@ TEST_F(SSEFaultHandlerTest, LaggingClientKeepsRareFaultWhenFlapFillsBuffer) {
   EXPECT_EQ(handler_->dropped_events(), 51u);   // 151 events, 100 kept, all losses counted
   EXPECT_EQ(handler_->coalesced_events(), 0u);  // transitions are never "no-loss" evictions
 
-  auto output = read_stream_once(res, 1);
-  EXPECT_EQ(parse_sse_payload(output)["fault"]["fault_code"], "PLC_COMMS_LOST");
+  // The client is told of the loss first, then gets what is left for it.
+  auto output = read_stream_once(res, 2);
+  auto reset = parse_sse_payload(output);
+  EXPECT_EQ(reset["event_type"], "stream_reset");
+  EXPECT_EQ(reset["dropped"], 51);
+  const auto next_frame = output.find(id_line(1));
+  ASSERT_NE(next_frame, std::string::npos) << output;
+  EXPECT_EQ(parse_sse_payload(output.substr(next_frame))["fault"]["fault_code"], "PLC_COMMS_LOST");
 
   release_stream(res);
 }
@@ -583,6 +590,93 @@ TEST_F(SSEFaultHandlerTest, OwedDistinctEventsLostUnderPressureAreCountedAndLogg
   EXPECT_EQ(handler_->coalesced_events(), 0u);
   EXPECT_NE(logs.find("SSE fault event lost: 1 event(s) dropped total for 1 slow client(s)"), std::string::npos)
       << logs;
+
+  release_stream(res);
+}
+
+TEST_F(SSEFaultHandlerTest, ConnectedClientIsToldOnceWhatItLost) {
+  auto req = make_stream_request("127.0.0.1");
+  httplib::Response res;
+  handler_->handle_stream(req, res);  // cursor registered, not read while the buffer overflows
+  for (int i = 1; i <= 130; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "DISTINCT_" + std::to_string(i), i));
+  }
+
+  auto output = read_stream_once(res, 1);
+  EXPECT_NE(output.find("id: " + nth_id(0) + "\nevent: stream_reset\n"), std::string::npos)
+      << "the reset keeps the client's own cursor:\n"
+      << output;
+  auto payload = parse_sse_payload(output);
+  EXPECT_EQ(payload["event_type"], "stream_reset");
+  EXPECT_EQ(payload["reason"], "events_evicted");
+  EXPECT_EQ(payload["dropped"], 30);
+  EXPECT_EQ(payload["fault"], json::object());
+
+  // Reported once: the next read goes on with the oldest event left.
+  auto output_after = read_stream_once(res, 1);
+  EXPECT_EQ(output_after.rfind(id_line(31), 0), 0u) << output_after;
+
+  release_stream(res);
+}
+
+TEST_F(SSEFaultHandlerTest, OnlyTheClientThatWasOwedALostEventIsTold) {
+  auto slow_req = make_stream_request("127.0.0.1");
+  httplib::Response slow_res;
+  handler_->handle_stream(slow_req, slow_res);
+  for (int i = 1; i <= 100; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "DISTINCT_" + std::to_string(i), i));
+  }
+  auto current_req = make_stream_request("127.0.0.1", nth_id(100));
+  httplib::Response current_res;
+  handler_->handle_stream(current_req, current_res);
+  for (int i = 101; i <= 130; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "DISTINCT_" + std::to_string(i), i));
+  }
+  ASSERT_EQ(handler_->dropped_events(), 30u);
+
+  auto current_output = read_stream_once(current_res, 1);
+  EXPECT_EQ(current_output.rfind(id_line(101), 0), 0u) << current_output;
+  EXPECT_EQ(parse_sse_payload(read_stream_once(slow_res, 1))["dropped"], 30);
+
+  release_stream(current_res);
+  release_stream(slow_res);
+}
+
+TEST_F(SSEFaultHandlerTest, EventsEvictedWhileTheyAreBeingSentAreNotReportedLost) {
+  // A batch is copied out of the buffer before it is written, so an event of it
+  // that is evicted meanwhile still reaches the client.
+  auto req = make_stream_request("127.0.0.1");
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  for (int i = 1; i <= 100; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "SENT_" + std::to_string(i), i));
+  }
+
+  std::string output;
+  std::size_t frames = 0;
+  httplib::DataSink sink;
+  sink.write = [&](const char * data, size_t data_len) {
+    const std::string frame(data, data_len);
+    output += frame;
+    if (frame.find("event: ") == std::string::npos) {
+      return true;  // the id-only block
+    }
+    if (++frames == 1) {
+      for (int i = 101; i <= 200; ++i) {
+        enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "NEXT_" + std::to_string(i), i));
+      }
+    }
+    return frames < 101;
+  };
+  sink.is_writable = []() {
+    return true;
+  };
+  ASSERT_TRUE(static_cast<bool>(res.content_provider_));
+  EXPECT_FALSE(res.content_provider_(0, 0, sink));
+
+  EXPECT_EQ(output.find("stream_reset"), std::string::npos);
+  EXPECT_NE(output.find(id_line(100)), std::string::npos);
+  EXPECT_NE(output.find(id_line(101)), std::string::npos);
 
   release_stream(res);
 }
@@ -1489,6 +1583,90 @@ TEST_F(SSEFaultHandlerTest, RelayedPeerStreamResetReachesTheClientWithThePeer) {
   }
   stream_cv.notify_all();
   release_stream(res);
+  ctx_->set_aggregation_manager(nullptr);
+  peer.stop();
+  peer_thread.join();
+}
+
+TEST_F(SSEFaultHandlerTest, LocalOnlyClientIsNotToldOfLostPeerEvents) {
+  // One local event, then 150 of a peer: the buffer drops the local one and 50
+  // of the peer's. A client that asked for the local graph only is owed the
+  // first and none of the others.
+  std::mutex stream_mutex;
+  std::condition_variable stream_cv;
+  bool sending = false;
+  bool closing = false;
+  httplib::Server peer;
+  peer.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  peer.Get("/api/v1/faults/stream", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("text/event-stream", [&](size_t /*offset*/, httplib::DataSink & sink) {
+      std::unique_lock<std::mutex> lock(stream_mutex);
+      stream_cv.wait(lock, [&] {
+        return sending || closing;
+      });
+      for (int i = 1; i <= 150 && !closing; ++i) {
+        const std::string frame = "id: " + std::to_string(i) +
+                                  "\nevent: fault_confirmed\ndata: "
+                                  R"({"event_type":"fault_confirmed","fault":{"fault_code":"PEER_)" +
+                                  std::to_string(i) + "\"}}\n\n";
+        sink.write(frame.data(), frame.size());
+      }
+      stream_cv.wait(lock, [&closing] {
+        return closing;
+      });
+      return false;
+    });
+  });
+  const int peer_port = peer.bind_to_any_port("127.0.0.1");
+  std::thread peer_thread([&peer]() {
+    peer.listen_after_bind();
+  });
+  peer.wait_until_ready();
+
+  ros2_medkit_gateway::AggregationConfig agg_config;
+  agg_config.enabled = true;
+  agg_config.timeout_ms = 2000;
+  ros2_medkit_gateway::AggregationConfig::PeerConfig peer_config;
+  peer_config.url = "http://127.0.0.1:" + std::to_string(peer_port);
+  peer_config.name = "peer_a";
+  agg_config.peers.push_back(peer_config);
+  ros2_medkit_gateway::AggregationManager aggregation(agg_config);
+  aggregation.check_all_health();
+  EXPECT_EQ(aggregation.healthy_peer_endpoints().size(), 1u);
+  ctx_->set_aggregation_manager(&aggregation);
+
+  auto relaying_req = make_stream_request("127.0.0.1");
+  httplib::Response relaying_res;
+  handler_->handle_stream(relaying_req, relaying_res);
+  auto local_req = make_stream_request("127.0.0.1");
+  local_req.headers.emplace("X-Medkit-No-Fan-Out", "1");
+  httplib::Response local_res;
+  handler_->handle_stream(local_req, local_res);
+
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "LOCAL", 1));
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    sending = true;
+  }
+  stream_cv.notify_all();
+  EXPECT_TRUE(medkit_test::wait_until(
+      [this] {
+        return handler_->events_received() == 151u;
+      },
+      10s));
+
+  EXPECT_EQ(parse_sse_payload(read_stream_once(local_res, 1))["dropped"], 1);
+  EXPECT_EQ(parse_sse_payload(read_stream_once(relaying_res, 1))["dropped"], 51);
+
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    closing = true;
+  }
+  stream_cv.notify_all();
+  release_stream(local_res);
+  release_stream(relaying_res);
   ctx_->set_aggregation_manager(nullptr);
   peer.stop();
   peer_thread.join();

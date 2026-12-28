@@ -4891,7 +4891,10 @@ Other extensions beyond SOVD:
   events after it were evicted), the first frame is a ``stream_reset`` event with an empty
   ``fault`` and a ``reason`` (``id_unknown`` or ``events_evicted``): events were lost, so
   re-read ``GET /faults``. What is still buffered after the loss is replayed after it. A
-  stream opened without ``Last-Event-ID`` starts with an id-only block, so a client that
+  connected client that reads too slowly for the 100-event buffer gets the same frame
+  mid-stream, with the ``reason`` ``events_evicted`` and the number of events it lost in
+  ``dropped``; the events still buffered for it follow. A stream opened without
+  ``Last-Event-ID`` starts with an id-only block, so a client that
   then gets only keepalives still has a cursor to reconnect with.
   Breaking changes: event ids are no longer 1, 2, 3 from each start: each run starts at a random id in [1, 2^52], so an id is not comparable with one from an earlier run; a ``Last-Event-ID`` above the newest id issued, which the stream used to treat as caught up, now gets ``stream_reset``; ``stream_reset`` is a new event type whose ``fault`` is empty; and a stream opened without ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a blank line), which fires no event in an ``EventSource``.
 - ``/health`` - Health check with discovery pipeline diagnostics

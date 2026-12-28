@@ -247,6 +247,11 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
     }
     newest_lost = std::max(newest_lost, victim->id);
     newest_lost_id_ = std::max(newest_lost_id_, victim->id);
+    for (const auto & cursor : clients_) {
+      if (victim->id > cursor->last_collected && (cursor->relay_peers || victim->peer.empty())) {
+        ++cursor->unreported_drops;
+      }
+    }
     event_queue_.erase(victim);
     ++stats.dropped;
   }
@@ -483,9 +488,12 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       // buffer is empty). Not raised to newest_lost_id_: a client that drops
       // before the first frame then gets a reset it did not strictly need,
       // where a higher id would skip buffered events below the loss unseen.
-      opening_frame = "id: " + std::to_string(oldest_id - 1) + "\n\n";
+      initial_last_event_id = oldest_id - 1;
+      opening_frame = "id: " + std::to_string(initial_last_event_id) + "\n\n";
     }
     cursor->last_delivered = initial_last_event_id;
+    cursor->last_collected = initial_last_event_id;
+    cursor->relay_peers = relay_peers;
     clients_.push_back(cursor);
   }
 
@@ -522,6 +530,18 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
     // write would be a use-after-free.
     auto collect_pending = [this, cursor, &last_event_id, relay_peers]() {
       std::vector<std::pair<uint64_t, std::string>> pending;
+      // Events this client was owed are gone. It is told the way a client that
+      // reconnects past a loss is, before it gets what is left. The id is the
+      // client's own cursor, not the newest lost one: what is left can lie
+      // below a victim dropped from the middle, and ids must not go backwards.
+      if (cursor->unreported_drops > 0) {
+        pending.emplace_back(last_event_id,
+                             format_reset_frame(last_event_id, "events_evicted", cursor->unreported_drops));
+        cursor->unreported_drops = 0;
+      }
+      if (!event_queue_.empty()) {
+        cursor->last_collected = std::max(cursor->last_collected, event_queue_.back().id);
+      }
       for (const auto & queued : event_queue_) {
         if (queued.id <= last_event_id) {
           continue;
@@ -610,8 +630,9 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
         while (true) {
           const auto deadline =
               std::min(keepalive_deadline, std::chrono::steady_clock::now() + disconnect_check_interval);
-          woke = queue_cv_.wait_until(lock, deadline, [this, &last_event_id, relay_peers] {
-            return shutdown_flag_.load() || has_pending_locked(last_event_id, relay_peers);
+          woke = queue_cv_.wait_until(lock, deadline, [this, &cursor, &last_event_id, relay_peers] {
+            return shutdown_flag_.load() || cursor->unreported_drops > 0 ||
+                   has_pending_locked(last_event_id, relay_peers);
           });
 
           if (shutdown_flag_.load()) {
@@ -772,7 +793,7 @@ uint64_t SSEFaultHandler::events_received() const {
   return next_event_id_.load(std::memory_order_relaxed) - first_event_id_;
 }
 
-std::string SSEFaultHandler::format_reset_frame(uint64_t resume_id, const std::string & reason) {
+std::string SSEFaultHandler::format_reset_frame(uint64_t resume_id, const std::string & reason, std::size_t dropped) {
   // The FaultStreamEvent shape, so a client parses it like any other frame:
   // there is no fault, so `fault` is empty, and `reason` says why.
   nlohmann::json json_event;
@@ -782,6 +803,9 @@ std::string SSEFaultHandler::format_reset_frame(uint64_t resume_id, const std::s
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch());
   json_event["timestamp"] = static_cast<double>(now.count()) * 1e-9;
   json_event["reason"] = reason;
+  if (dropped > 0) {
+    json_event["dropped"] = dropped;
+  }
 
   std::ostringstream sse;
   sse << "id: " << resume_id << "\n";

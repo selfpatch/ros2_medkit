@@ -1043,11 +1043,12 @@ remain compile-time-checked at their boundary.
      * - ``FaultStreamEvent``
        - ``SSEFaultHandler::format_sse_event``,
          ``SSEFaultHandler::format_reset_frame``
-       - ``{event_type, fault, timestamp, x-medkit?, reason?}``; no ``payload``
-         key at all, and ``timestamp`` is epoch seconds where the other two
+       - ``{event_type, fault, timestamp, x-medkit?, reason?, dropped?}``; no
+         ``payload`` key at all, and ``timestamp`` is epoch seconds where the other two
          send an ISO 8601 string. ``reason`` (``id_unknown`` or
          ``events_evicted``) only on a ``stream_reset``, whose ``fault`` is
-         empty
+         empty; ``dropped`` only on one sent to a connected client that fell
+         behind the buffer
 
   A schema against ``text/event-stream`` is legitimate because a ``data:``
   field *is* a JSON document. ``response()`` decides that per media type
