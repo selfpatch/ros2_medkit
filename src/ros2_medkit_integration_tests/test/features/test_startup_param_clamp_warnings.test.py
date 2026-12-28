@@ -100,6 +100,7 @@ CLAMPED_PARAMS = [
     ('service_call_timeout_sec', 1, 3600, 0, 7200),
     ('logs.buffer_size', 1, 100000, 0, 200000),
     ('entity_cache.capacity', 16, 1000000, 8, None),
+    ('discovery.plugin_max_entities', 1, 1000000, 0, 2000000),
     # subscription_executor.* - main.cpp declare_executor_config
     ('subscription_executor.max_queue_depth', 16, 4096, 8, 8192),
     ('subscription_executor.watchdog_threshold_ms', 100, 60000, 50, 120000),
@@ -147,6 +148,7 @@ IN_RANGE_PARAMS = {
     'service_call_timeout_sec': 10,
     'logs.buffer_size': 200,
     'entity_cache.capacity': 256,
+    'discovery.plugin_max_entities': 10000,
     'subscription_executor.max_queue_depth': 256,
     'subscription_executor.watchdog_threshold_ms': 5000,
     'subscription_executor.watchdog_tick_ms': 1000,

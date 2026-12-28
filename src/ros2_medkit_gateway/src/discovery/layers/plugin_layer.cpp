@@ -48,8 +48,11 @@ void validate_entities(std::vector<T> & entities, const std::string & layer_name
 
 }  // namespace
 
-PluginLayer::PluginLayer(std::string plugin_name, IntrospectionProvider * provider)
-  : name_(std::move(plugin_name)), provider_(provider), logger_(rclcpp::get_logger("plugin_layer." + name_)) {
+PluginLayer::PluginLayer(std::string plugin_name, IntrospectionProvider * provider, std::size_t max_entities)
+  : name_(std::move(plugin_name))
+  , provider_(provider)
+  , max_entities_(max_entities)
+  , logger_(rclcpp::get_logger("plugin_layer." + name_)) {
   policies_ = {{FieldGroup::IDENTITY, MergePolicy::ENRICHMENT},
                {FieldGroup::HIERARCHY, MergePolicy::ENRICHMENT},
                {FieldGroup::LIVE_DATA, MergePolicy::ENRICHMENT},
@@ -69,6 +72,16 @@ LayerOutput PluginLayer::discover() {
   // under it is left out, as the gateway's ownership refresh leaves it out
   // (and reports it there, once).
   (void)drop_cross_type_duplicates(result.new_entities);
+
+  // Reported here: the ownership refresh introspects without the context, so a
+  // plugin that reads it may exceed a limit only in this call.
+  auto limits = limit_plugin_entities(name_, result.new_entities, max_entities_, discovery_context_);
+  for (const auto & line : limits) {
+    if (std::find(logged_limits_.begin(), logged_limits_.end(), line) == logged_limits_.end()) {
+      RCLCPP_WARN(logger_, "%s", line.c_str());
+    }
+  }
+  logged_limits_ = std::move(limits);
 
   // Map new_entities to LayerOutput
   output.areas = std::move(result.new_entities.areas);

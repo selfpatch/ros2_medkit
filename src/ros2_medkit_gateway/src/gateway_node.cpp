@@ -338,6 +338,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // hybrid with discovery.manifest_path set). Empty = disabled (default).
   declare_parameter("discovery.inventory.csv_path", "");
   declare_parameter("discovery.runtime.enabled", true);
+  // Most entities one plugin introspection may add. Valid range: 1-1000000
+  // (values outside this range are clamped with a warning).
+  declare_parameter("discovery.plugin_max_entities", static_cast<int64_t>(kDefaultPluginMaxEntities));
 
   // Software updates parameters
   declare_parameter("updates.enabled", false);
@@ -868,6 +871,14 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   discovery_config.manifest_fragments_dir = get_parameter("discovery.manifest.fragments_dir").as_string();
   discovery_config.inventory_csv_path = get_parameter("discovery.inventory.csv_path").as_string();
   discovery_config.runtime_enabled = get_parameter("discovery.runtime.enabled").as_bool();
+  const int64_t raw_plugin_max_entities = get_parameter("discovery.plugin_max_entities").as_int();
+  const int64_t clamped_plugin_max_entities = std::clamp<int64_t>(raw_plugin_max_entities, 1, 1000000);
+  if (clamped_plugin_max_entities != raw_plugin_max_entities) {
+    RCLCPP_WARN(get_logger(), "discovery.plugin_max_entities %" PRId64 " clamped to %" PRId64, raw_plugin_max_entities,
+                clamped_plugin_max_entities);
+  }
+  plugin_max_entities_ = static_cast<std::size_t>(clamped_plugin_max_entities);
+  discovery_config.plugin_max_entities = plugin_max_entities_;
 
   // Runtime discovery options
   discovery_config.runtime.default_component_enabled =
@@ -2407,7 +2418,14 @@ void GatewayNode::refresh_cache_pass() {
     if (plugin_mgr_ && plugin_mgr_->has_plugins()) {
       bool inject_entities = (discovery_mgr_->get_mode() != DiscoveryMode::HYBRID);
       auto providers = plugin_mgr_->get_named_introspection_providers();
-      std::unordered_set<std::string> plugin_duplicates;
+      std::unordered_set<std::string> plugin_omissions;
+      // Logged when it first appears, and again only after it has gone away.
+      auto report_omission = [this, &plugin_omissions](std::string line) {
+        if (logged_plugin_omissions_.count(line) == 0u) {
+          RCLCPP_WARN(get_logger(), "%s", line.c_str());
+        }
+        plugin_omissions.insert(std::move(line));
+      };
       for (auto & [name, provider] : providers) {
         IntrospectionInput input;
         IntrospectionResult result;
@@ -2421,19 +2439,17 @@ void GatewayNode::refresh_cache_pass() {
 
         // One id names one of a plugin's entities: a later entity of another
         // type under it is left out, here and in the hybrid PluginLayer alike.
-        // Logged when it first appears, and again only after it has gone away.
         for (const auto & duplicate : drop_cross_type_duplicates(result.new_entities)) {
-          auto line = describe_cross_type_duplicate(name, duplicate);
-          if (logged_plugin_duplicates_.count(line) == 0u) {
-            RCLCPP_WARN(get_logger(), "%s", line.c_str());
-          }
-          plugin_duplicates.insert(std::move(line));
+          report_omission(describe_cross_type_duplicate(name, duplicate));
         }
 
         // In non-hybrid modes, inject plugin entities directly (with validation).
         // Collect validated entities for ownership registration, by type and id.
         std::vector<MemberRef> entity_ids;
         if (inject_entities) {
+          for (auto & line : limit_plugin_entities(name, result.new_entities, plugin_max_entities_, input)) {
+            report_omission(std::move(line));
+          }
           for (auto & area : result.new_entities.areas) {
             if (!validate_entity_id(area.id)) {
               RCLCPP_WARN(get_logger(), "Plugin '%s': dropping area with invalid ID '%s'", name.c_str(),
@@ -2485,6 +2501,9 @@ void GatewayNode::refresh_cache_pass() {
         } else {
           // Hybrid mode: PluginLayer validates in discover(). Collect IDs
           // with validation for ownership (entities are not injected here).
+          // PluginLayer also limits, and reports, the entities. No limit here:
+          // this introspection has no context and can differ from the layer's,
+          // and an entity the layer kept must keep its owner.
           for (const auto & area : result.new_entities.areas) {
             if (validate_entity_id(area.id)) {
               entity_ids.push_back({SovdEntityType::AREA, area.id});
@@ -2511,7 +2530,7 @@ void GatewayNode::refresh_cache_pass() {
         plugin_mgr_->clear_entity_ownership(name);
         plugin_mgr_->register_entity_ownership(name, entity_ids);
       }
-      logged_plugin_duplicates_ = std::move(plugin_duplicates);
+      logged_plugin_omissions_ = std::move(plugin_omissions);
     }
 
     // Merge remote peer entities if aggregation is active, once the

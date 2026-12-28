@@ -693,6 +693,9 @@ New entities in ``new_entities`` only appear in responses when
 ``allow_new_entities`` is true in the plugin configuration (or an equivalent
 policy is set).
 
+The gateway bounds how many entities it takes from one plugin, and how long their
+``name``, ``description`` and ``tags`` can be. See :ref:`plugin-entity-limits`.
+
 If the plugin publishes ROS 2 topics that back an entity's data points (the
 PLC-bridge pattern: values mirrored to ``/plc/...`` topics), declare them on
 the entity via ``App::topics`` / ``Component::topics``. This works for

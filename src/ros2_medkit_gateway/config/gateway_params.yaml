@@ -303,6 +303,11 @@ ros2_medkit_gateway:
       inventory:
         csv_path: ""
 
+      # Most entities taken from one plugin's introspection: areas before
+      # components, apps and functions, smallest ids first. The rest are left out
+      # with a warning. Valid range: 1-1000000. Default: 10000
+      plugin_max_entities: 10000
+
       # Configurable main layers (hybrid mode only)
       # Set false to disable a layer - useful when running manifest+plugin or runtime+plugin
       # without the other default layer.
