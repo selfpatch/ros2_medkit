@@ -316,7 +316,6 @@ def scenario_foreign_stand_in(run):
     if not wait_log(after.log, HELD_BY_OTHERS, 60):
         raise AssertionError('the gateway never decided on the standing fault:\n'
                              + tail(after))
-    settle(3)
     expect_status(after, 'CONFIRMED', 1, "a fault another endpoint's gateway raised was cleared")
 
 
@@ -406,7 +405,6 @@ def expect_left_standing(gateway, what):
     if not wait_log(gateway.log, HELD_BY_OTHERS, 60):
         raise AssertionError(
             f'{what}: the gateway never left the fault standing:\n' + tail(gateway))
-    settle(3)
     expect_status(gateway, 'CONFIRMED', 1, what)
 
 
