@@ -28,6 +28,8 @@ namespace ros2_medkit_fault_reporter::core {
 struct DeliveryConfig {
   /// Wait for a response this long before sending a request again.
   double ack_timeout_sec{0.5};
+  /// The longest wait before a request is sent again. No effect below ack_timeout_sec.
+  double max_backoff_sec{5.0};
   /// Requests sent per report before it is dropped.
   int max_attempts{10};
   /// Reports waiting for a response, all fault codes together. A newer report past this is dropped.

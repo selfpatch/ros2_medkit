@@ -107,6 +107,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_reporter_core fault_reporter_core)
   medkit_test_needs_no_domain(test_reporter_core)
 
+  medkit_add_gtest(test_resend_wait test/test_resend_wait.cpp)
+  target_link_libraries(test_resend_wait fault_reporter_core)
+  medkit_test_needs_no_domain(test_resend_wait)
+
   # The shared C++ test poll of ros2_medkit_cmake, which compiles nothing itself.
   medkit_add_gtest(test_wait_until test/test_wait_until.cpp)
   medkit_test_needs_no_domain(test_wait_until)

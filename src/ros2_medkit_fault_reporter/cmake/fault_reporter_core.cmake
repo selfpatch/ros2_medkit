@@ -34,6 +34,7 @@ endif()
 add_library(fault_reporter_core STATIC
   "${_frc_root}/src/local_filter.cpp"
   "${_frc_root}/src/core/reporter_core.cpp"
+  "${_frc_root}/src/core/delivery_queue.cpp"
 )
 set_target_properties(fault_reporter_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(fault_reporter_core PUBLIC cxx_std_17)
