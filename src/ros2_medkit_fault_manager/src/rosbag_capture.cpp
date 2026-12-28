@@ -47,6 +47,7 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "ros2_medkit_fault_manager/core/recording_manifest.hpp"
 #include "ros2_medkit_fault_manager/time_utils.hpp"
@@ -351,6 +352,31 @@ struct Uint8ArrayDeleter {
   }
 };
 
+/// The fault manager's own records, as opposed to captured topics.
+bool is_medkit_record(const std::string & topic) {
+  return topic.rfind("/medkit/", 0) == 0;
+}
+
+/// Entity mode writes only the faulting node's topics (+ /tf). An empty @p filter lets every topic through.
+/// The /medkit/ records are the fault's own context, never filtered out.
+bool in_scope(const std::set<std::string> & filter, const std::string & topic) {
+  return filter.empty() || filter.count(topic) > 0 || is_medkit_record(topic);
+}
+
+/// Merge two sequences ordered by timestamp_ns into one.
+std::deque<BufferedMessage> merge_by_time(std::deque<BufferedMessage> a, std::deque<BufferedMessage> b) {
+  if (b.empty()) {
+    return a;
+  }
+  std::deque<BufferedMessage> merged;
+  std::merge(std::make_move_iterator(a.begin()), std::make_move_iterator(a.end()), std::make_move_iterator(b.begin()),
+             std::make_move_iterator(b.end()), std::back_inserter(merged),
+             [](const BufferedMessage & x, const BufferedMessage & y) {
+               return x.timestamp_ns < y.timestamp_ns;
+             });
+  return merged;
+}
+
 /// Create a properly-initialized SerializedBagMessage with RAII-safe memory management
 /// @param topic Topic name for the message
 /// @param timestamp_ns Timestamp in nanoseconds
@@ -584,6 +610,8 @@ void RosbagCapture::stop() {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     message_buffer_.clear();
     buffer_bytes_ = 0;
+    latched_samples_.clear();
+    latched_bytes_ = 0;
   }
 
   RCLCPP_INFO(node_->get_logger(), "RosbagCapture stopped");
@@ -657,22 +685,22 @@ bool RosbagCapture::is_current_recording_primary(const FaultId & id) const {
 
 bool RosbagCapture::is_in_current_recording(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-  return recording_post_fault_.load() &&
-         (id == current_fault_id_ || attached_fault_ids_.count(id) > 0 || unattached_fault_ids_.count(id) > 0);
+  return recording_post_fault_.load() && recorded_frames_.count(id) > 0;
 }
 
-bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
-                                               uint64_t generation) {
+std::optional<std::vector<BufferedMessage>>
+RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
+                                          uint64_t generation) {
   const std::string & fault_code = id.fault_code;
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
-    return false;
+    return std::nullopt;
   }
   // A code already in the recording confirms a new episode: a delete action whose detach missed it
   // (a removal that threw, a heal before the post-roll was published) must not drop that row.
   if (id == current_fault_id_ || attached_fault_ids_.count(id) > 0) {
     recording_generations_[id] = generation;
-    return true;
+    return std::vector<BufferedMessage>{};
   }
   // Cap the attachment set: a flapping detector must not grow it without bound
   // between two post-roll windows. Past the cap the burst is already recorded,
@@ -684,19 +712,14 @@ bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::se
     // entity mode returning here withheld the data too, because the recording never
     // learned this fault's topics and should_capture_topic() then dropped every one of
     // its messages. The bag is the burst's black box either way.
-    widen_capture_filter_for(id, entity_topics);
-    // Its records go into the bag below once; remembered so a repeat confirmation
-    // does not write them again.
-    unattached_fault_ids_.insert(id);
-    return true;
+    return widen_capture_filter_for(id, entity_topics);
   }
   attached_fault_ids_.insert(id);
   recording_generations_[id] = generation;
   RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
               fault_code.c_str(),
               current_fault_id_.fault_code.empty() ? "<cleared primary>" : current_fault_id_.fault_code.c_str());
-  widen_capture_filter_for(id, entity_topics);
-  return true;
+  return widen_capture_filter_for(id, entity_topics);
 }
 
 void RosbagCapture::detach_from_active_recording(const FaultId & id) {
@@ -705,13 +728,15 @@ void RosbagCapture::detach_from_active_recording(const FaultId & id) {
     return;
   }
   attached_fault_ids_.erase(id);
+  recorded_frames_.erase(id);
   recording_generations_.erase(id);
   if (id == current_fault_id_) {
     current_fault_id_ = FaultId{};
   }
 }
 
-void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics) {
+std::vector<BufferedMessage> RosbagCapture::widen_capture_filter_for(const FaultId & id,
+                                                                     const std::set<std::string> & topics) {
   const std::string & fault_code = id.fault_code;
   // Entity mode scoped the in-flight writes to the first fault's topics; an
   // attached fault needs its own topics in the bag from the attach onwards, or
@@ -724,20 +749,44 @@ void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<
   // must also take - a stalled store would then extend that window by however long
   // it stalls, and the recording would keep taking messages past duration_after_sec.
   if (config_.topics != "entity") {
-    return;
+    return {};
   }
-  std::lock_guard<std::mutex> lock(capture_topics_mutex_);
-  if (active_capture_topics_.empty()) {
-    return;  // already writing everything
+  // Read before the filter is widened: a newer message of the same topic, written directly from
+  // then on, must not get an earlier time than the retained one.
+  const int64_t attached_at_ns = wall_clock_->now_ns();
+  std::set<std::string> before;
+  {
+    std::lock_guard<std::mutex> lock(capture_topics_mutex_);
+    if (active_capture_topics_.empty()) {
+      return {};  // already writing everything
+    }
+    before = active_capture_topics_;
+    if (topics.empty()) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Entity scope unresolved for attached fault '%s'; widening the recording to all topics",
+                  fault_code.c_str());
+      active_capture_topics_.clear();
+    } else {
+      active_capture_topics_.insert(topics.begin(), topics.end());
+    }
   }
-  if (topics.empty()) {
-    RCLCPP_WARN(node_->get_logger(),
-                "Entity scope unresolved for attached fault '%s'; widening the recording to all topics",
-                fault_code.c_str());
-    active_capture_topics_.clear();
-    return;
+
+  // A latched topic that just came into scope may never publish again. Read after the
+  // filter is widened: a sample arriving right now may be written twice, never missed.
+  std::vector<BufferedMessage> latched;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    latched = latched_missing_from({}, topics);
   }
-  active_capture_topics_.insert(topics.begin(), topics.end());
+  latched.erase(std::remove_if(latched.begin(), latched.end(),
+                               [&before](const BufferedMessage & sample) {
+                                 return before.count(sample.topic) > 0;
+                               }),
+                latched.end());
+  for (auto & sample : latched) {
+    sample.timestamp_ns = attached_at_ns;
+  }
+  return latched;
 }
 
 void RosbagCapture::on_fault_confirmed(const FaultId & id) {
@@ -763,18 +812,16 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // the running recording already serves for as long as it fails; that recording has
   // its record, so a repeat costs no store read and adds no duplicate.
   // The graph snapshot goes with it, on the same terms (it enumerates the graph).
-  std::optional<BufferedMessage> freeze_frame;
+  std::optional<FreezeFrameRecord> freeze_frame;
   std::optional<BufferedMessage> topology;
   if (!is_in_current_recording(id)) {
-    freeze_frame = make_freeze_frame_message(id);
+    freeze_frame = make_freeze_frame_record(id);
     topology = make_topology_message(fault_code, "confirm");
   }
-  auto write_freeze_frame = [this, &freeze_frame, &topology]() {
-    for (const auto * record : {&freeze_frame, &topology}) {
-      if (*record) {
-        write_to_active_writer((*record)->topic, (*record)->message_type, (*record)->timestamp_ns,
-                               (*record)->serialized_data->get_rcl_serialized_message());
-      }
+  const auto write_confirm_records = [this, &freeze_frame, &topology]() {
+    if (freeze_frame) {
+      write_record(freeze_frame->message);
+      write_record(*topology);
     }
   };
 
@@ -782,16 +829,32 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
-  if (attach_to_active_recording(id, entity_topics, generation)) {
-    // Its confirmation record goes into the bag it now shares. If the window closed
-    // since, the write is a no-op and only this record is missing.
-    write_freeze_frame();
+  if (const auto latched = attach_to_active_recording(id, entity_topics, generation)) {
+    // Its confirmation record goes into the bag it now shares, ahead of the retained samples,
+    // which can take a while. If the window closed since, only the records are missing.
+    write_confirm_records();
+    if (freeze_frame) {
+      std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+      if (recording_post_fault_.load()) {
+        recorded_frames_[id] = freeze_frame->captured_at_ns;
+      }
+    }
+    // Written with post_fault_timer_mutex_ released: up to half of max_buffer_mb, and the
+    // finalise and a clear wait for that mutex. Once the window ends the rest is left out, or
+    // this loop would keep taking writer_mutex_ ahead of the finalise. Confirmations are
+    // serialised, so no other bag can open meanwhile.
+    for (const auto & sample : *latched) {
+      if (!recording_post_fault_.load()) {
+        break;
+      }
+      write_latched(sample, sample.timestamp_ns);
+    }
     return;
   }
   // The fault was in the running recording when checked above, but that window
   // closed before the attach: this confirm opens a bag of its own, which needs both.
   if (!freeze_frame) {
-    freeze_frame = make_freeze_frame_message(id);
+    freeze_frame = make_freeze_frame_record(id);
     topology = make_topology_message(fault_code, "confirm");
   }
 
@@ -805,6 +868,19 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // In "entity" mode, narrow the broadly-buffered messages to the faulting node's
   // topics. Sets the filter used by flush_to_bag() and the post-fault write path.
   resolve_entity_topics(fault_code, std::move(entity_topics));
+
+  // The rings age out only when a report arrives, so cut them to the window here: before
+  // the bag is opened, or a slow open would cost the reports of the window.
+  {
+    std::lock_guard<std::mutex> lock(reports_mutex_);
+    drop_aged_reports_locked(wall_clock_->now_ns());
+  }
+
+  // What arrives from here on must reach this bag, however slow the storage is.
+  std::optional<KeepArrivals> keep_arrivals;
+  if (config_.duration_after_sec > 0.0) {
+    keep_arrivals.emplace(*this);
+  }
 
   // Flush buffer to bag
   auto flush = flush_to_bag(fault_code);
@@ -834,12 +910,7 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
       }
       bag_path = std::move(*opened);
       recording_started_at_ns_.store(steady_now_ns());
-      // The reports that led here (the confirming FAILED among them) still belong
-      // to this fault's recording, though they are not sensor history.
-      for (const auto & report : take_reports()) {
-        write_to_active_writer(report.topic, report.message_type, report.timestamp_ns,
-                               report.serialized_data->get_rcl_serialized_message());
-      }
+      write_latched_to_empty_bag();
       RCLCPP_INFO(node_->get_logger(), "No pre-fault data buffered for fault '%s' - recording post-fault window only",
                   fault_code.c_str());
       break;
@@ -855,10 +926,15 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
 
   // The writer is open on every path that reaches here. Written directly, not
   // through the flush, so it is never history and never entity-filtered.
-  write_freeze_frame();
+  write_confirm_records();
 
   // If duration_after_sec > 0, continue recording
   if (config_.duration_after_sec > 0.0) {
+    // What arrived while the bag was opened and flushed is in the ring buffer: the
+    // moment of the fault itself. So are the reports, in their rings. Most of it goes here, with no lock held across
+    // the writes, so little is left for the switch under the lock below.
+    write_arrived_messages(/*then_write_directly=*/false);
+
     // Create timer for post-fault recording. The recording state is published
     // under the same lock attach_to_active_recording() takes, so a concurrent
     // confirmation either attaches to this bag or starts its own - never both.
@@ -867,9 +943,9 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
       current_fault_id_ = id;
       current_bag_path_ = bag_path;
       attached_fault_ids_.clear();
-      unattached_fault_ids_.clear();
+      recorded_frames_ = {{id, freeze_frame->captured_at_ns}};
       recording_generations_ = {{id, generation}};
-      recording_post_fault_.store(true);
+      write_arrived_messages(/*then_write_directly=*/true);
       arm_post_fault_timer();
     }
 
@@ -1088,8 +1164,9 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
   try {
     rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name) : rclcpp::QoS(rclcpp::SensorDataQoS());
 
-    auto callback = [this, topic, msg_type](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
-      message_callback(topic, msg_type, msg);
+    const bool latched = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
+    auto callback = [this, topic, msg_type, latched](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
+      message_callback(topic, msg_type, msg, latched);
     };
 
     // create_generic_subscription mutates the node; this runs from start() and from
@@ -1172,7 +1249,7 @@ void RosbagCapture::discovery_retry_callback() {
 }
 
 void RosbagCapture::message_callback(const std::string & topic, const std::string & msg_type,
-                                     const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
+                                     const std::shared_ptr<const rclcpp::SerializedMessage> & msg, bool latched) {
   if (!running_.load()) {
     return;
   }
@@ -1180,68 +1257,47 @@ void RosbagCapture::message_callback(const std::string & topic, const std::strin
   // Wall clock, not sim time: the bag records when each message arrived.
   const int64_t timestamp_ns = wall_clock_->now_ns();
 
+  bool to_open_bag = recording_post_fault_.load();
+  if (!to_open_bag || latched) {
+    BufferedMessage buffered;
+    buffered.topic = topic;
+    buffered.message_type = msg_type;
+    buffered.serialized_data = std::make_shared<rclcpp::SerializedMessage>(*msg);
+    buffered.timestamp_ns = timestamp_ns;
+    buffered.steady_ns = steady_now_ns();
+    const size_t msg_bytes = buffered.serialized_data->size();
+
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    // Asked again under the lock write_arrived_messages() takes the last of the
+    // buffer under: a message buffered after that would miss the open bag.
+    to_open_bag = recording_post_fault_.load();
+    if (latched) {
+      retain_latched(buffered);
+    }
+    if (!to_open_bag) {
+      buffer_bytes_ += msg_bytes;
+      message_buffer_.push_back(std::move(buffered));
+    }
+  }
+
   // During post-fault recording, write directly to bag (no buffering)
-  if (recording_post_fault_.load()) {
+  if (to_open_bag) {
     // Entity mode: keep the post-fault stream scoped to the same topics as the flush
     if (!should_capture_topic(topic)) {
       return;
     }
-    write_to_active_writer(topic, msg_type, timestamp_ns, msg->get_rcl_serialized_message());
-    return;  // Don't buffer during post-fault recording
-  }
-
-  // Normal buffering mode
-  BufferedMessage buffered;
-  buffered.topic = topic;
-  buffered.message_type = msg_type;
-  buffered.serialized_data = std::make_shared<rclcpp::SerializedMessage>(*msg);
-  buffered.timestamp_ns = timestamp_ns;
-  buffered.steady_ns = steady_now_ns();
-  const size_t msg_bytes = buffered.serialized_data->size();
-
-  {
-    std::lock_guard<std::mutex> lock(buffer_mutex_);
-    buffer_bytes_ += msg_bytes;
-    message_buffer_.push_back(std::move(buffered));
+    std::lock_guard<std::mutex> wlock(writer_mutex_);
+    try {
+      write_to_open_bag(topic, msg_type, timestamp_ns, *msg);
+    } catch (const std::exception & e) {
+      rclcpp::Clock clock(*node_->get_clock());
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), clock, 1000, "Failed to write post-fault message: %s", e.what());
+    }
+    return;
   }
 
   // Prune old messages
   prune_buffer();
-}
-
-bool RosbagCapture::write_to_active_writer(const std::string & topic, const std::string & msg_type,
-                                           int64_t timestamp_ns, const rcl_serialized_message_t & msg) {
-  std::lock_guard<std::mutex> wlock(writer_mutex_);
-  return write_to_active_writer_locked(topic, msg_type, timestamp_ns, msg);
-}
-
-bool RosbagCapture::write_to_active_writer_locked(const std::string & topic, const std::string & msg_type,
-                                                  int64_t timestamp_ns, const rcl_serialized_message_t & msg) {
-  if (!active_writer_) {
-    return false;
-  }
-  try {
-    // Create topic if not already created
-    if (created_topics_.find(topic) == created_topics_.end()) {
-      rosbag2_storage::TopicMetadata topic_meta;
-      topic_meta.name = topic;
-      topic_meta.type = msg_type;
-      topic_meta.serialization_format = "cdr";
-      active_writer_->create_topic(topic_meta);
-      created_topics_.insert(topic);
-    }
-
-    auto bag_msg = create_bag_message(topic, timestamp_ns, msg, node_->get_logger());
-    if (bag_msg) {
-      active_writer_->write(bag_msg);
-      recording_bytes_ += msg.buffer_length;
-    }
-    // Memory is automatically cleaned up by RAII when bag_msg goes out of scope
-  } catch (const std::exception & e) {
-    rclcpp::Clock clock(*node_->get_clock());
-    RCLCPP_WARN_THROTTLE(node_->get_logger(), clock, 1000, "Failed to write post-fault message: %s", e.what());
-  }
-  return true;
 }
 
 void RosbagCapture::record_fault_report(const std::string & fault_code, bool failed, uint8_t severity,
@@ -1249,7 +1305,7 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   if (!config_.enabled) {
     return;
   }
-  const int64_t timestamp_ns = get_wall_clock_ns();
+  const int64_t timestamp_ns = wall_clock_->now_ns();
 
   std_msgs::msg::String text;
   text.data = nlohmann::json{{"fault_code", fault_code},
@@ -1263,30 +1319,39 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   static const rclcpp::Serialization<std_msgs::msg::String> serializer;
   serializer.serialize_message(&text, serialized.get());
 
+  BufferedMessage report;
+  report.topic = kFaultEventsTopic;
+  report.message_type = "std_msgs/msg/String";
+  report.serialized_data = std::move(serialized);
+  report.timestamp_ns = timestamp_ns;
+
   // Inside a post-fault window the report belongs to the open bag, as every
-  // subscribed topic's message does. If the window closed under us, fall through
-  // to the ring: the report is then pre-fault history for the next recording.
-  if (recording_post_fault_.load() && write_to_active_writer(kFaultEventsTopic, "std_msgs/msg/String", timestamp_ns,
-                                                             serialized->get_rcl_serialized_message())) {
+  // subscribed topic's message does. If the window closed under us, hold it: the
+  // report is then pre-fault history for the next recording.
+  if (recording_post_fault_.load() && write_record(report)) {
     return;
   }
+  if (!hold_report(fault_code, report)) {
+    // The window opened since the check above, and its start already took the held reports.
+    write_record(report);
+  }
+}
 
-  BufferedMessage buffered;
-  buffered.topic = kFaultEventsTopic;
-  buffered.message_type = "std_msgs/msg/String";
-  buffered.serialized_data = std::move(serialized);
-  buffered.timestamp_ns = timestamp_ns;
-
-  const int64_t cutoff_ns = timestamp_ns - static_cast<int64_t>(config_.duration_sec * 1e9);
+bool RosbagCapture::hold_report(const std::string & fault_code, const BufferedMessage & report) {
+  bool keep_all = false;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    keep_all = keep_arrivals_;
+  }
   std::lock_guard<std::mutex> lock(reports_mutex_);
+  // Asked under the lock take_reports() takes: a report held after that would miss the open bag.
+  if (recording_post_fault_.load()) {
+    return false;
+  }
   // Age out every code first, so a code that stopped reporting does not hold its
   // last reports (or its map entry, and so a place under kMaxReportCodes) forever.
-  for (auto it = report_rings_.begin(); it != report_rings_.end();) {
-    auto & r = it->second;
-    while (!r.empty() && r.front().timestamp_ns < cutoff_ns) {
-      r.pop_front();
-    }
-    it = r.empty() ? report_rings_.erase(it) : std::next(it);
+  if (!keep_all) {
+    drop_aged_reports_locked(report.timestamp_ns);
   }
   auto found = report_rings_.find(fault_code);
   if (found == report_rings_.end()) {
@@ -1297,23 +1362,66 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
                     "for the recording (warned once)",
                     kMaxReportCodes, config_.duration_sec);
       }
-      return;
+      return true;
     }
     found = report_rings_.emplace(fault_code, std::deque<BufferedMessage>{}).first;
   }
   auto & ring = found->second;
-  ring.push_back(std::move(buffered));
+  ring.push_back(report);
   if (ring.size() > kMaxReportsPerCode) {
     ring.pop_front();
   }
+  return true;
 }
 
-BufferedMessage RosbagCapture::make_freeze_frame_message(const FaultId & id) const {
+void RosbagCapture::drop_aged_reports_locked(int64_t now_ns) {
+  const int64_t cutoff_ns = now_ns - static_cast<int64_t>(config_.duration_sec * 1e9);
+  for (auto it = report_rings_.begin(); it != report_rings_.end();) {
+    auto & ring = it->second;
+    while (!ring.empty() && ring.front().timestamp_ns < cutoff_ns) {
+      ring.pop_front();
+    }
+    it = ring.empty() ? report_rings_.erase(it) : std::next(it);
+  }
+}
+
+void RosbagCapture::on_snapshot_captured(const std::string & fault_code) {
+  std::vector<FaultId> served;
+  {
+    std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+    if (!recording_post_fault_.load()) {
+      return;
+    }
+    for (const auto & [id, captured_at_ns] : recorded_frames_) {
+      if (id.fault_code == fault_code) {
+        served.push_back(id);
+      }
+    }
+  }
+  for (const auto & id : served) {
+    const auto record = make_freeze_frame_record(id);
+    // Held across the write, so the record cannot land in the bag of a later recording.
+    std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+    const auto recorded = recorded_frames_.find(id);
+    if (!recording_post_fault_.load() || recorded == recorded_frames_.end()) {
+      continue;
+    }
+    // Nothing captured, or the bag has this frame already.
+    if (record.captured_at_ns == 0 || record.captured_at_ns == recorded->second) {
+      continue;
+    }
+    recorded->second = record.captured_at_ns;
+    write_record(record.message);
+  }
+}
+
+RosbagCapture::FreezeFrameRecord RosbagCapture::make_freeze_frame_record(const FaultId & id) const {
   const std::string & fault_code = id.fault_code;
-  const int64_t timestamp_ns = get_wall_clock_ns();
+  const int64_t timestamp_ns = wall_clock_->now_ns();
   nlohmann::json body = {{"fault_code", fault_code}, {"owner", id.owner},
                          {"stamp_ns", timestamp_ns}, {"fault", nullptr},
                          {"freeze_frame", nullptr},  {"freeze_frame_captured_at_ns", nullptr}};
+  FreezeFrameRecord record;
   // Each part on its own: a store that fails one read still leaves the other, and
   // the record itself (code + confirm time) is worth writing either way.
   try {
@@ -1335,6 +1443,7 @@ BufferedMessage RosbagCapture::make_freeze_frame_message(const FaultId & id) con
     if (auto frame = storage_->get_freeze_frame(id)) {
       body["freeze_frame"] = nlohmann::json::parse(frame->data);
       body["freeze_frame_captured_at_ns"] = frame->captured_at_ns;
+      record.captured_at_ns = frame->captured_at_ns;
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Freeze-frame record for '%s': freeze-frame read failed: %s", fault_code.c_str(),
@@ -1347,16 +1456,15 @@ BufferedMessage RosbagCapture::make_freeze_frame_message(const FaultId & id) con
   static const rclcpp::Serialization<std_msgs::msg::String> serializer;
   serializer.serialize_message(&text, serialized.get());
 
-  BufferedMessage msg;
-  msg.topic = kFreezeFrameTopic;
-  msg.message_type = "std_msgs/msg/String";
-  msg.serialized_data = std::move(serialized);
-  msg.timestamp_ns = timestamp_ns;
-  return msg;
+  record.message.topic = kFreezeFrameTopic;
+  record.message.message_type = "std_msgs/msg/String";
+  record.message.serialized_data = std::move(serialized);
+  record.message.timestamp_ns = timestamp_ns;
+  return record;
 }
 
 BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_code, const char * phase) const {
-  const int64_t timestamp_ns = get_wall_clock_ns();
+  const int64_t timestamp_ns = wall_clock_->now_ns();
   auto graph = node_->get_node_graph_interface();
   auto names_of = [](const std::map<std::string, std::vector<std::string>> & by_name) {
     nlohmann::json out = nlohmann::json::array();
@@ -1458,7 +1566,7 @@ nlohmann::json parameter_to_json(const rclcpp::ParameterValue & value) {
 }  // namespace
 
 BufferedMessage RosbagCapture::make_config_message(const std::string & fault_code) const {
-  const int64_t timestamp_ns = get_wall_clock_ns();
+  const int64_t timestamp_ns = wall_clock_->now_ns();
   const char * distro = std::getenv("ROS_DISTRO");
   const char * rmw = rmw_get_implementation_identifier();
   nlohmann::json body = {{"fault_code", fault_code},
@@ -1509,17 +1617,11 @@ BufferedMessage RosbagCapture::make_config_message(const std::string & fault_cod
 }
 
 std::deque<BufferedMessage> RosbagCapture::take_reports() {
-  // The rings age out only when the next report arrives, so cut to the window here.
-  const int64_t cutoff_ns = get_wall_clock_ns() - static_cast<int64_t>(config_.duration_sec * 1e9);
   std::deque<BufferedMessage> out;
   {
     std::lock_guard<std::mutex> lock(reports_mutex_);
     for (auto & [code, ring] : report_rings_) {
-      for (auto & m : ring) {
-        if (m.timestamp_ns >= cutoff_ns) {
-          out.push_back(std::move(m));
-        }
-      }
+      std::move(ring.begin(), ring.end(), std::back_inserter(out));
     }
     report_rings_.clear();
   }
@@ -1527,6 +1629,133 @@ std::deque<BufferedMessage> RosbagCapture::take_reports() {
     return a.timestamp_ns < b.timestamp_ns;
   });
   return out;
+}
+
+RosbagCapture::KeepArrivals::KeepArrivals(RosbagCapture & capture) : capture_(capture) {
+  std::lock_guard<std::mutex> lock(capture_.buffer_mutex_);
+  capture_.keep_arrivals_ = true;
+}
+
+RosbagCapture::KeepArrivals::~KeepArrivals() {
+  std::lock_guard<std::mutex> lock(capture_.buffer_mutex_);
+  capture_.keep_arrivals_ = false;
+}
+
+bool RosbagCapture::write_to_open_bag(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
+                                      const rclcpp::SerializedMessage & msg) {
+  if (!active_writer_) {
+    return false;
+  }
+  // Create topic if not already created
+  if (created_topics_.find(topic) == created_topics_.end()) {
+    rosbag2_storage::TopicMetadata topic_meta;
+    topic_meta.name = topic;
+    topic_meta.type = msg_type;
+    topic_meta.serialization_format = "cdr";
+    active_writer_->create_topic(topic_meta);
+    created_topics_.insert(topic);
+  }
+
+  auto bag_msg = create_bag_message(topic, timestamp_ns, msg.get_rcl_serialized_message(), node_->get_logger());
+  if (!bag_msg) {
+    return false;
+  }
+  active_writer_->write(bag_msg);
+  recording_bytes_ += msg.size();
+  return true;
+}
+
+void RosbagCapture::write_buffered(const BufferedMessage & message) {
+  // The history a recording claims is sensor history: an older report does not stretch it.
+  if (write_to_open_bag(message.topic, message.message_type, message.timestamp_ns, *message.serialized_data) &&
+      !is_medkit_record(message.topic) && message.steady_ns < recording_started_at_ns_.load()) {
+    recording_started_at_ns_.store(message.steady_ns);
+  }
+}
+
+bool RosbagCapture::write_record(const BufferedMessage & record) {
+  std::lock_guard<std::mutex> wlock(writer_mutex_);
+  return write_record_locked(record);
+}
+
+bool RosbagCapture::write_record_locked(const BufferedMessage & record) {
+  if (!active_writer_) {
+    return false;
+  }
+  try {
+    write_to_open_bag(record.topic, record.message_type, record.timestamp_ns, *record.serialized_data);
+  } catch (const std::exception & e) {
+    rclcpp::Clock clock(*node_->get_clock());
+    RCLCPP_WARN_THROTTLE(node_->get_logger(), clock, 1000, "Failed to write a %s record: %s", record.topic.c_str(),
+                         e.what());
+  }
+  return true;
+}
+
+void RosbagCapture::write_latched(const BufferedMessage & sample, int64_t timestamp_ns) {
+  std::lock_guard<std::mutex> wlock(writer_mutex_);
+  try {
+    write_to_open_bag(sample.topic, sample.message_type, timestamp_ns, *sample.serialized_data);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Failed to write the retained message of '%s': %s", sample.topic.c_str(),
+                e.what());
+  }
+}
+
+void RosbagCapture::retain_latched(const BufferedMessage & sample) {
+  const auto drop = [this](std::deque<BufferedMessage>::iterator it) {
+    latched_bytes_ -= it->serialized_data->size();
+    return latched_samples_.erase(it);
+  };
+
+  // The other half of max_buffer_mb stays for the ring. A sample larger than this
+  // half is not kept: it would push out every other topic and still not fit. What it
+  // replaces goes too, or later bags would show an outdated state as the current one.
+  const size_t cap_bytes = config_.max_buffer_mb * 1024UL * 1024UL / 2;
+  const bool too_large = sample.serialized_data->size() > cap_bytes;
+
+  // Older samples of the topic, newest first. Dropped ones count too, so past the first
+  // one that does not fit all older ones go: what is kept has no gaps.
+  size_t count = 1;
+  size_t bytes = sample.serialized_data->size();
+  for (auto it = latched_samples_.end(); it != latched_samples_.begin();) {
+    --it;
+    if (it->topic != sample.topic) {
+      continue;
+    }
+    ++count;
+    bytes += it->serialized_data->size();
+    if (too_large || count > kMaxLatchedSamplesPerTopic || bytes > kMaxLatchedBytesPerTopic) {
+      it = drop(it);
+    }
+  }
+  if (too_large) {
+    return;
+  }
+
+  latched_samples_.push_back(sample);
+  latched_bytes_ += sample.serialized_data->size();
+  while (latched_bytes_ > cap_bytes) {
+    drop(latched_samples_.begin());
+  }
+}
+
+std::vector<BufferedMessage> RosbagCapture::latched_missing_from(const std::deque<BufferedMessage> & messages,
+                                                                 const std::set<std::string> & scope) const {
+  // The ring holds everything received since its oldest message, and a sample it lost
+  // or never had is older than that.
+  std::vector<BufferedMessage> missing;
+  for (const auto & sample : latched_samples_) {
+    if (in_scope(scope, sample.topic) && (messages.empty() || sample.steady_ns < messages.front().steady_ns)) {
+      missing.push_back(sample);
+    }
+  }
+  return missing;
+}
+
+std::set<std::string> RosbagCapture::capture_filter() const {
+  std::lock_guard<std::mutex> lock(capture_topics_mutex_);
+  return active_capture_topics_;
 }
 
 void RosbagCapture::prune_buffer() {
@@ -1545,7 +1774,7 @@ void RosbagCapture::prune_buffer() {
   const int64_t duration_ns = static_cast<int64_t>(config_.duration_sec * 1e9);
   const int64_t cutoff_ns = steady_now_ns() - duration_ns;
 
-  while (!message_buffer_.empty() && message_buffer_.front().steady_ns < cutoff_ns) {
+  while (!keep_arrivals_ && !message_buffer_.empty() && message_buffer_.front().steady_ns < cutoff_ns) {
     buffer_bytes_ -= message_buffer_.front().serialized_data->size();
     message_buffer_.pop_front();
   }
@@ -1553,7 +1782,21 @@ void RosbagCapture::prune_buffer() {
   // RAM cap: drop the oldest messages once the buffer exceeds max_buffer_mb, so a
   // broad subscribe set on a busy robot cannot grow the ring buffer without bound.
   const size_t cap_bytes = config_.max_buffer_mb * 1024UL * 1024UL;
-  while (message_buffer_.size() > 1 && buffer_bytes_ > cap_bytes) {
+  // A retained sample the ring still holds is the same payload and counts once.
+  const auto over_cap = [this, cap_bytes]() {
+    if (buffer_bytes_ + latched_bytes_ <= cap_bytes) {
+      return false;
+    }
+    size_t bytes = buffer_bytes_;
+    for (const auto & sample : latched_samples_) {
+      if (sample.steady_ns >= message_buffer_.front().steady_ns) {
+        break;
+      }
+      bytes += sample.serialized_data->size();
+    }
+    return bytes > cap_bytes;
+  };
+  while (message_buffer_.size() > 1 && over_cap()) {
     buffer_bytes_ -= message_buffer_.front().serialized_data->size();
     message_buffer_.pop_front();
   }
@@ -1862,8 +2105,7 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     created_topics_.clear();
     recording_bytes_.store(0);
     // Once per recording: every path that opens one comes through here.
-    write_to_active_writer_locked(config_record.topic, config_record.message_type, config_record.timestamp_ns,
-                                  config_record.serialized_data->get_rcl_serialized_message());
+    write_record_locked(config_record);
     return bag_path;
 
   } catch (const std::exception & e) {
@@ -1896,8 +2138,12 @@ void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
 bool RosbagCapture::quota_admits_recording(const FaultId & id, const std::set<std::string> & entity_topics) {
   // Only what the flush writes: the entity topics when resolved, else the whole buffer.
   size_t buffered_bytes = 0;
+  size_t latched_bytes = 0;
   {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
+    for (const auto & sample : latched_missing_from(message_buffer_, entity_topics)) {
+      latched_bytes += sample.serialized_data->size();
+    }
     if (entity_topics.empty()) {
       buffered_bytes = buffer_bytes_;
     } else {
@@ -1915,13 +2161,19 @@ bool RosbagCapture::quota_admits_recording(const FaultId & id, const std::set<st
     pending.assign(pending_bytes_.begin(), pending_bytes_.end());
   }
   const double window = config_.duration_sec > 0.0 ? config_.duration_after_sec / config_.duration_sec : 0.0;
-  const auto reserve = static_cast<size_t>(static_cast<double>(buffered_bytes) * (1.0 + std::max(0.0, window)));
+  const auto reserve =
+      latched_bytes + static_cast<size_t>(static_cast<double>(buffered_bytes) * (1.0 + std::max(0.0, window)));
   return retention_->admits_new_recording(id, reserve, pending);
 }
 
 RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault_code) {
+  // Snapshot the entity filter once (empty = write everything) so the flush loop
+  // does not take capture_topics_mutex_ for every buffered message.
+  const std::set<std::string> filter = capture_filter();
+
   // Copy buffer under lock, then release to avoid holding mutex during IO
   std::deque<BufferedMessage> messages_to_write;
+  std::vector<BufferedMessage> latched;
   {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     if (message_buffer_.empty()) {
@@ -1932,11 +2184,14 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
       // post-fault-only recording writes them itself.
       return {FlushStatus::kEmptyBuffer, ""};
     }
+    latched = latched_missing_from(message_buffer_, filter);
     messages_to_write = std::move(message_buffer_);
     message_buffer_.clear();
     buffer_bytes_ = 0;
   }
 
+  // Before the open, so what arrives during it is not older than this.
+  const int64_t taken_at_ns = wall_clock_->now_ns();
   auto opened = open_bag_writer(fault_code);
   if (!opened) {
     // The next fault within duration_sec needs this history. The raw reports stay
@@ -1949,73 +2204,34 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
 
   // The raw reports of the window go in as well, merged in time order so the bag
   // reads as one timeline. Taken only once the bag is open (see above).
-  auto reports = take_reports();
-  if (!reports.empty()) {
-    std::deque<BufferedMessage> merged;
-    std::merge(std::make_move_iterator(messages_to_write.begin()), std::make_move_iterator(messages_to_write.end()),
-               std::make_move_iterator(reports.begin()), std::make_move_iterator(reports.end()),
-               std::back_inserter(merged), [](const BufferedMessage & a, const BufferedMessage & b) {
-                 return a.timestamp_ns < b.timestamp_ns;
-               });
-    messages_to_write = std::move(merged);
-  }
+  messages_to_write = merge_by_time(std::move(messages_to_write), take_reports());
 
   try {
-    // Snapshot the entity filter once (empty = write everything) so the flush loop
-    // does not take capture_topics_mutex_ for every buffered message.
-    std::set<std::string> capture_filter;
-    {
-      std::lock_guard<std::mutex> lock(capture_topics_mutex_);
-      capture_filter = active_capture_topics_;
+    // write_buffered() moves the start back to the steady receipt time of the oldest
+    // written message, so a buffer that never filled or an entity filter that matched
+    // nothing claims no history it lacks, and a wall-clock step cannot move the start.
+    recording_started_at_ns_.store(steady_now_ns());
+
+    // Stamped just before the history, not with the time they arrived: that can be
+    // hours ago, and a player would wait through the gap.
+    const auto oldest =
+        std::find_if(messages_to_write.begin(), messages_to_write.end(), [&filter](const BufferedMessage & message) {
+          return in_scope(filter, message.topic);
+        });
+    const int64_t opened_at_ns = oldest != messages_to_write.end() ? oldest->timestamp_ns - 1 : taken_at_ns;
+    for (const auto & sample : latched) {
+      write_latched(sample, opened_at_ns);
     }
-    const bool entity_filtered = !capture_filter.empty();
 
     // Write messages (no buffer_mutex_ held, writer_mutex_ only for brief access)
     size_t msg_count = 0;
-    int64_t first_written_steady_ns = 0;
     for (const auto & msg : messages_to_write) {
-      // Entity mode: write only the faulting node's topics (+ /tf). No-op otherwise.
-      // The /medkit/ channels are the fault's own context, never filtered out.
-      if (entity_filtered && capture_filter.count(msg.topic) == 0 && msg.topic.rfind("/medkit/", 0) != 0) {
-        continue;
+      if (in_scope(filter, msg.topic)) {
+        std::lock_guard<std::mutex> wlock(writer_mutex_);
+        write_buffered(msg);
+        ++msg_count;
       }
-
-      std::lock_guard<std::mutex> wlock(writer_mutex_);
-      if (!active_writer_) {
-        break;
-      }
-
-      // Create topic if not already created
-      if (created_topics_.find(msg.topic) == created_topics_.end()) {
-        rosbag2_storage::TopicMetadata topic_meta;
-        topic_meta.name = msg.topic;
-        topic_meta.type = msg.message_type;
-        topic_meta.serialization_format = "cdr";
-        active_writer_->create_topic(topic_meta);
-        created_topics_.insert(msg.topic);
-      }
-
-      auto bag_msg = create_bag_message(msg.topic, msg.timestamp_ns, msg.serialized_data->get_rcl_serialized_message(),
-                                        node_->get_logger());
-      if (bag_msg) {
-        active_writer_->write(bag_msg);
-        recording_bytes_ += msg.serialized_data->size();
-        // The history the row claims is sensor history: a report older than the
-        // first buffered message must not stretch it.
-        if (msg.topic.rfind("/medkit/", 0) != 0) {
-          if (msg_count == 0) {
-            first_written_steady_ns = msg.steady_ns;
-          }
-          ++msg_count;
-        }
-      }
-      // Memory is automatically cleaned up by RAII when bag_msg goes out of scope
     }
-
-    // The recording starts at the steady receipt time of its oldest written message, so
-    // a buffer that never filled or an entity filter that matched nothing claims no
-    // history it lacks, and a wall-clock step cannot move the start.
-    recording_started_at_ns_.store(msg_count > 0 ? first_written_steady_ns : steady_now_ns());
 
     RCLCPP_DEBUG(node_->get_logger(), "Flushed %zu messages to bag: %s", msg_count, bag_path.c_str());
 
@@ -2028,6 +2244,54 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
     RCLCPP_ERROR(node_->get_logger(), "Failed to write bag file '%s': %s", bag_path.c_str(), e.what());
     discard_active_writer(bag_path);
     return {FlushStatus::kIoError, ""};
+  }
+}
+
+void RosbagCapture::write_latched_to_empty_bag() {
+  const std::set<std::string> filter = capture_filter();
+  int64_t timestamp_ns = wall_clock_->now_ns();
+  std::vector<BufferedMessage> latched;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    latched = latched_missing_from(message_buffer_, filter);
+    if (!message_buffer_.empty()) {
+      // Received while the bag was opened: the retained samples come before it.
+      timestamp_ns = std::min(timestamp_ns, message_buffer_.front().timestamp_ns - 1);
+    }
+  }
+  for (const auto & sample : latched) {
+    write_latched(sample, timestamp_ns);
+  }
+}
+
+void RosbagCapture::write_arrived_messages(bool then_write_directly) {
+  const std::set<std::string> filter = capture_filter();
+  // Held from before the switch until the last buffered message is written, so a
+  // message written directly waits for the older ones and the bag stays in order.
+  std::lock_guard<std::mutex> wlock(writer_mutex_);
+  std::deque<BufferedMessage> arrived;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    arrived.swap(message_buffer_);
+    buffer_bytes_ = 0;
+    if (then_write_directly) {
+      recording_post_fault_.store(true);
+    }
+  }
+  // After the switch, so a report is either in here or goes to the bag itself (see hold_report()).
+  arrived = merge_by_time(std::move(arrived), take_reports());
+  for (const auto & message : arrived) {
+    if (!in_scope(filter, message.topic)) {
+      continue;
+    }
+    // One failed write costs one message, as in the post-fault window.
+    try {
+      write_buffered(message);
+    } catch (const std::exception & e) {
+      rclcpp::Clock clock(*node_->get_clock());
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), clock, 1000, "Failed to write a message received during the flush: %s",
+                           e.what());
+    }
   }
 }
 
@@ -2541,7 +2805,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     }
     recording_post_fault_.store(false);
     attached.swap(attached_fault_ids_);
-    unattached_fault_ids_.clear();
+    recorded_frames_.clear();
     generations.swap(recording_generations_);
     std::swap(fault_id, current_fault_id_);
     bag_path.swap(current_bag_path_);
@@ -2561,9 +2825,7 @@ void RosbagCapture::finalize_post_fault_recording() {
       // Last message of the window, written while the writer is still this
       // recording's and before the guard lets the next one in.
       if (window_end_topology && topology_bag_path == bag_path) {
-        write_to_active_writer_locked(window_end_topology->topic, window_end_topology->message_type,
-                                      window_end_topology->timestamp_ns,
-                                      window_end_topology->serialized_data->get_rcl_serialized_message());
+        write_record_locked(*window_end_topology);
       }
       closing_writer = std::move(active_writer_);
       created_topics_.clear();

@@ -18,9 +18,12 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 
+#include <medkit_test/wait_until.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/string.hpp>
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/data/ros2_topic_data_provider.hpp"
@@ -237,6 +240,46 @@ TEST_F(Ros2TopicDataProviderTest, SampleHitReturnsDataAfterPublish) {
   EXPECT_GE(s.pool_size, 1u);
   EXPECT_GE(s.pool_misses, 1u);
   EXPECT_GE(s.pool_hits, 1u);
+}
+
+// @verifies REQ_INTEROP_019
+TEST_F(Ros2TopicDataProviderTest, ReadReplacesRetypedSlotWithoutGraphCallback) {
+  Ros2SubscriptionExecutor::Config cfg;
+  cfg.graph_poll_tick = std::chrono::hours(1);
+  cfg.subscription_node_name_suffix = "_slow_poll";
+  auto exec = std::make_shared<Ros2SubscriptionExecutor>(node_, cfg);
+  Ros2TopicDataProvider provider(exec, serializer_);
+
+  // A separate participant can advertise the replacement type while our
+  // subscription still holds the old one.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto peer = std::make_shared<rclcpp::Node>("retyped_publisher", rclcpp::NodeOptions().context(context));
+  const std::string topic = "/retyped_sample";
+  const auto publish_and_read = [&](const auto & message, const std::string & type) {
+    auto pub = peer->create_publisher<std::decay_t<decltype(message)>>(topic, rclcpp::QoS(1).transient_local());
+    pub->publish(message);
+    decltype(provider.sample(topic, 200ms)) result;
+    const bool ready = medkit_test::wait_until(
+        [&] {
+          result = provider.sample(topic, 200ms);
+          return !result || (result->message_type == type && result->data);
+        },
+        5s, 20ms);
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    ASSERT_TRUE(ready) << "No sample of type " << type;
+    EXPECT_EQ(result->data->at("data"), message.data);
+  };
+  std_msgs::msg::Int32 number;
+  number.data = 7;
+  ASSERT_NO_FATAL_FAILURE(publish_and_read(number, "std_msgs/msg/Int32"));
+  std_msgs::msg::String text;
+  text.data = "again";
+  ASSERT_NO_FATAL_FAILURE(publish_and_read(text, "std_msgs/msg/String"));
+  EXPECT_EQ(provider.stats().graph_events_received, 0u);
+  EXPECT_EQ(provider.stats().type_change_events, 1u);
+  EXPECT_EQ(provider.stats().pool_size, 1u);
+  context->shutdown("test complete");
 }
 
 TEST_F(Ros2TopicDataProviderTest, PoolCapEvictsLruWhenFull) {

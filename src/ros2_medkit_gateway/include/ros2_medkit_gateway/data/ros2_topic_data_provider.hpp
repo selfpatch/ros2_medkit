@@ -27,6 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <rclcpp/node_interfaces/node_graph_interface.hpp>
 #include <rclcpp/serialized_message.hpp>
 
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
@@ -54,8 +55,8 @@ namespace ros2_medkit_gateway {
  * `pool_mtx_`; per-entry buffers by `PoolEntry::buf_mtx`.
  *
  * @par Eviction
- * - Graph change: registered callback walks the pool and drops entries whose
- *   topic has disappeared from the graph.
+ * - Graph change: drop entries for missing or retyped topics. A read also
+ *   replaces a mismatched entry if the graph callback has not run.
  * - Pool cap: on miss, if pool is at `max_pool_size`, evicts the
  *   least-recently-sampled entry and installs the new one (LRU).
  * - Shutdown: destructor signals every per-entry CV, resets all slots.
@@ -159,9 +160,17 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
     std::int64_t latest_ns{0};
     std::chrono::steady_clock::time_point last_sample_time;
     std::atomic<bool> shutdown{false};
+
+    void retire();
   };
 
-  rclcpp::QoS qos_for(const std::string & topic) const;
+  using Pool = std::unordered_map<std::string, std::shared_ptr<PoolEntry>>;
+  // Hold pool_mtx_ to unlink the entry, then retire it outside the lock.
+  std::shared_ptr<PoolEntry> evict_locked(Pool::iterator it);
+
+  std::optional<TopicInfo> lookup_topic(const std::string & topic, std::vector<rclcpp::TopicEndpointInfo> & publishers);
+  rclcpp::QoS qos_for(const std::string & topic, const std::string & type,
+                      const std::vector<rclcpp::TopicEndpointInfo> & pubs) const;
   void on_graph_change();
 
   Config cfg_;
@@ -193,7 +202,7 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
   mutable std::mutex sweep_mutex_;
 
   mutable std::mutex pool_mtx_;
-  std::unordered_map<std::string, std::shared_ptr<PoolEntry>> pool_;
+  Pool pool_;
   /// MRU at front, LRU at back. Only touched under pool_mtx_.
   std::list<std::string> lru_order_;
   std::unordered_map<std::string, std::list<std::string>::iterator> lru_pos_;

@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -235,6 +237,33 @@ class SteppedWallClock : public ros2_medkit_fault_manager::core::WallClock {
   std::atomic<int64_t> offset_ns_{0};
   mutable std::atomic<uint64_t> reads_{0};
 };
+
+/// Runs a hook at its next read. The first read of a confirmation comes right
+/// after the ring buffer is taken, before anything is written.
+class HookedWallClock : public SteppedWallClock {
+ public:
+  int64_t now_ns() const override {
+    if (hook_ && skip_-- == 0) {
+      const auto hook = std::exchange(hook_, nullptr);
+      hook();
+    }
+    return SteppedWallClock::now_ns();
+  }
+
+  /// Run @p hook at the next read, or @p skip reads later.
+  void at_next_read(std::function<void()> hook, int skip = 0) {
+    hook_ = std::move(hook);
+    skip_ = skip;
+  }
+
+ private:
+  mutable std::function<void()> hook_;
+  mutable int skip_{0};
+};
+
+/// Reads of a confirmation before it touches the ring buffer: the stamps of its freeze-frame and
+/// topology records, and the age limit of the held reports.
+constexpr int kReadsBeforeFlush = 3;
 
 }  // namespace
 
@@ -1570,6 +1599,14 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
     }
     return payloads;
   }
+
+  /// Confirm @p code and return the payloads of its bag, in bag order. Empty if it got no row.
+  std::vector<std::string> confirm_and_read(RosbagCapture & capture, const std::string & code) {
+    capture.on_fault_confirmed(rec(code));
+    EXPECT_TRUE(wait_for_row(rec(code), scaled(std::chrono::milliseconds(10000)))) << code;
+    const auto row = storage_->get_rosbag_file(rec(code));
+    return row ? bag_strings(*row) : std::vector<std::string>{};
+  }
 };
 
 TEST_F(RosbagCaptureIntegrationTest, FullFaultLifecycleWithNoMessages) {
@@ -1751,6 +1788,176 @@ TEST_F(RosbagCaptureIntegrationTest, AForwardWallClockStepKeepsTheBufferedHistor
 
   EXPECT_EQ(bag_strings(*row), sent) << "the pre-fault history did not survive a forward wall-clock step";
   EXPECT_LT(row->duration_sec, rosbag_config.duration_sec) << "the wall-clock step was counted as history";
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AMessageReceivedDuringTheFlushIsInTheBag) {
+  // Neither the taken buffer nor the direct writes of the post-fault window have a
+  // message received between the two, which is the moment of the fault. The flush here
+  // is slower than the window, so the age limit must not drop it either.
+  const std::string topic = "/received_during_flush";
+  auto pub = node_->create_publisher<std_msgs::msg::String>(topic, 10);
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {topic};
+  const auto window = scaled(std::chrono::milliseconds(1000));
+  rosbag_config.duration_sec = static_cast<double>(window.count()) / 1000.0;
+  HookedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  ASSERT_TRUE(deliver(pub, clock, "before_the_flush", std::chrono::milliseconds(5000)));
+
+  std::vector<std::string> sent{"before_the_flush"};
+  bool delivered = true;
+  clock.at_next_read(
+      [&]() {
+        const auto start = std::chrono::steady_clock::now();
+        while (delivered && std::chrono::steady_clock::now() - start < window * 3 / 2) {
+          sent.push_back("during_the_flush_" + std::to_string(sent.size()));
+          delivered = deliver(pub, clock, sent.back(), std::chrono::milliseconds(5000));
+        }
+      },
+      kReadsBeforeFlush);
+  const FaultId id = rec("DURING_FLUSH");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(delivered);
+  ASSERT_GT(sent.size(), 1u);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(id);
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+
+  EXPECT_EQ(bag_strings(*row), sent);
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultBringsItsLatchedSamples) {
+  // Each node published its latched topic once. The second fault joins the recording of
+  // the first one, whose scope left the second topic out.
+  const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
+  auto node_a = std::make_shared<rclcpp::Node>("latched_source_a");
+  auto node_b = std::make_shared<rclcpp::Node>("latched_source_b");
+  auto pub_a = node_a->create_publisher<std_msgs::msg::String>("/latched_scope_a", latched_qos);
+  auto pub_b = node_b->create_publisher<std_msgs::msg::String>("/latched_scope_b", latched_qos);
+  std_msgs::msg::String msg;
+  msg.data = "a";
+  pub_a->publish(msg);
+  msg.data = "b";
+  pub_b->publish(msg);
+
+  const FaultId fault_a{"LATCHED_A", "/latched_source_a"};
+  const FaultId fault_b{"LATCHED_B", "/latched_source_b"};
+  rclcpp::Clock ros_clock;
+  for (const auto & id : {fault_a, fault_b}) {
+    storage_->report_fault_event(id, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "latched",
+                                 id.owner, ros_clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+  }
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "entity";
+  rosbag_config.duration_sec = 60.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub_a, scaled(std::chrono::milliseconds(10000))));
+  ASSERT_TRUE(wait_for_subscription(pub_b, scaled(std::chrono::milliseconds(10000))));
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() >= 2;
+      },
+      std::chrono::milliseconds(10000)))
+      << "the retained samples never arrived";
+
+  capture.on_fault_confirmed(fault_a);
+  capture.on_fault_confirmed(fault_b);
+  ASSERT_TRUE(wait_for_row(fault_b, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(fault_b);
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(bag_strings(*row), (std::vector<std::string>{"a", "b"}));
+}
+
+TEST_F(RosbagCaptureIntegrationTest, LatchedSamplesAreInEveryBag) {
+  // Two publishers of one transient-local topic, as two static broadcasters on
+  // /tf_static, each publish once. The first flush takes both samples out of the ring.
+  const std::string latched_topic = "/latched_probe";
+  const std::string topic = "/latched_companion";
+  const auto latched_qos = rclcpp::QoS(1).reliable().transient_local();
+  auto left = node_->create_publisher<std_msgs::msg::String>(latched_topic, latched_qos);
+  auto right = node_->create_publisher<std_msgs::msg::String>(latched_topic, latched_qos);
+  auto pub = node_->create_publisher<std_msgs::msg::String>(topic, 10);
+  std_msgs::msg::String msg;
+  msg.data = "left";
+  left->publish(msg);
+  msg.data = "right";
+  right->publish(msg);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {latched_topic, topic};
+  rosbag_config.duration_sec = 60.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() >= 2;
+      },
+      std::chrono::milliseconds(10000)))
+      << "the retained samples never arrived";
+
+  const auto record = [&](const std::string & code) {
+    auto payloads = confirm_and_read(capture, code);
+    // The two publishers are not ordered against each other.
+    std::sort(payloads.begin(), payloads.end());
+    return payloads;
+  };
+  const std::vector<std::string> both{"left", "right"};
+  EXPECT_EQ(record("LATCHED_IN_THE_RING"), both);
+  EXPECT_EQ(record("LATCHED_EMPTY_RING"), both);
+
+  // An hour later they open the bag next to its history, not an hour before it.
+  clock.step(std::chrono::hours(1));
+  ASSERT_TRUE(deliver(pub, clock, "companion", std::chrono::milliseconds(5000)));
+  EXPECT_EQ(record("LATCHED_OUT_OF_THE_RING"), (std::vector<std::string>{"companion", "left", "right"}));
+  const auto row = storage_->get_rosbag_file(rec("LATCHED_OUT_OF_THE_RING"));
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+  const auto payloads = bag_strings(*row);
+  ASSERT_FALSE(payloads.empty());
+  EXPECT_EQ(payloads.back(), "companion");
+  const auto metadata = rosbag2_storage::MetadataIo().read_metadata(row->file_path);
+  EXPECT_LT(metadata.duration, std::chrono::minutes(1));
+}
+
+TEST_F(RosbagCaptureIntegrationTest, RetainedLatchedSamplesHaveNoGaps) {
+  // 600 KiB does not fit next to the newest 500 KiB. The older 100 KiB would, but a bag with
+  // it and without the one in between shows a state that never was.
+  const std::string topic = "/latched_sizes";
+  auto pub = node_->create_publisher<std_msgs::msg::String>(topic, rclcpp::QoS(1).reliable().transient_local());
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {topic};
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.max_buffer_mb = 16;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  const std::vector<size_t> sent{100UL * 1024UL, 600UL * 1024UL, 500UL * 1024UL};
+  for (const size_t size : sent) {
+    ASSERT_TRUE(deliver(pub, clock, std::string(size, 'x'), std::chrono::milliseconds(10000))) << size;
+  }
+
+  const auto recorded_sizes = [&](const std::string & code) {
+    std::vector<size_t> sizes;
+    for (const auto & payload : confirm_and_read(capture, code)) {
+      sizes.push_back(payload.size());
+    }
+    return sizes;
+  };
+  // The first bag takes all three out of the ring, the second has the retained ones only.
+  EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RING"), sent);
+  EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RETAINED"), std::vector<size_t>{sent.back()});
+  capture.stop();
 }
 
 TEST_F(RosbagCaptureIntegrationTest, ABackwardWallClockStepStillPrunesByTheSteadyClock) {
@@ -4046,6 +4253,50 @@ TEST_F(RosbagCaptureIntegrationTest, AReportInsideThePostFaultWindowGoesToTheOpe
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, AReportReceivedWhileTheBagIsOpenedIsInIt) {
+  // Opening the bag here takes longer than the window. Neither the report before it nor
+  // the ones during it may age out, and a report after the held ones were taken must not
+  // wait in its ring for the next recording.
+  auto rosbag_config = create_rosbag_config();
+  const auto window = scaled(std::chrono::milliseconds(300));
+  rosbag_config.duration_sec = static_cast<double>(window.count()) / 1000.0;
+  rosbag_config.duration_after_sec = rosbag_config.duration_sec;
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {"/never_published"};
+  HookedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  capture.start();
+
+  capture.record_fault_report("SLOW_OPEN", true, 1, "before", "/src");
+  bool bag_was_open = false;
+  // Nothing is buffered, so the next read stamps the config record, before the open. The one
+  // after it names the bag, and the third, with the bag open, stamps the retained samples.
+  const std::filesystem::path bags = rosbag_config.storage_path;
+  clock.at_next_read(
+      [&]() {
+        spin_for(window * 3 / 2);
+        capture.record_fault_report("SLOW_OPEN", true, 1, "while opening", "/src");
+        clock.at_next_read(
+            [&]() {
+              bag_was_open = std::filesystem::exists(bags) && !std::filesystem::is_empty(bags);
+              capture.record_fault_report("SLOW_OPEN", false, 1, "while open", "/src");
+            },
+            1);
+      },
+      kReadsBeforeFlush);
+  const FaultId id = rec("SLOW_OPEN");
+  capture.on_fault_confirmed(id);
+  EXPECT_TRUE(bag_was_open);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+
+  std::vector<std::string> descriptions;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file(id)->file_path)) {
+    descriptions.push_back(e.body["description"]);
+  }
+  EXPECT_EQ(descriptions, (std::vector<std::string>{"before", "while opening", "while open"}));
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureIntegrationTest, ReportsOlderThanThePreFaultWindowAreLeftOut) {
   auto rosbag_config = create_rosbag_config();
   rosbag_config.duration_sec = 0.3;
@@ -4137,9 +4388,9 @@ std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
 }  // namespace
 
 TEST_F(RosbagCaptureIntegrationTest, TheConfirmWritesTheFaultAndItsFreezeFrameIntoTheBag) {
-  // The snapshot capture of the same confirmation has stored the freeze-frame by the
-  // time the bag leg runs; the bag must carry it and the fault's state, so a copy
-  // taken off the robot needs no store to explain itself.
+  // The store has the freeze frame when the fault confirms (background capture is that
+  // fast): the bag must carry it and the fault's state, so a copy taken off the robot
+  // needs no store to explain itself.
   auto rosbag_config = create_rosbag_config();
   rosbag_config.duration_after_sec = 0.3;
   rclcpp::Clock clock;
@@ -4212,6 +4463,52 @@ TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultGetsItsOwnRecordAndARepeatAd
   ASSERT_EQ(frames.size(), 2u);
   EXPECT_EQ(frames[0]["fault_code"], "FIRST");
   EXPECT_EQ(frames[1]["fault_code"], "SECOND");
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, ASnapshotThatFinishesInsideTheWindowIsInTheBag) {
+  // The snapshot runs beside the recording, so the confirmation record is written
+  // without its frame. One capture serves every source of a code.
+  const auto store_frame = [this](const FaultId & id, int64_t captured_at_ns) {
+    ros2_medkit_fault_manager::FreezeFrameData frame;
+    frame.fault_code = id.fault_code;
+    frame.owner = id.owner;
+    frame.data = R"({"/motor/temp":{"data":91.5}})";
+    frame.captured_at_ns = captured_at_ns;
+    storage_->store_freeze_frame(frame);
+  };
+  const FaultId left{"SAMPLED", "/left"};
+  const FaultId right{"SAMPLED", "/right"};
+  const FaultId other = rec("NOT_SAMPLED");
+  // From an earlier occurrence: the bag gets it with the confirmation, and the new one after.
+  store_frame(right, 5);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = static_cast<double>(scaled(std::chrono::milliseconds(1000)).count()) / 1000.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed(left);
+  capture.on_fault_confirmed(right);
+  capture.on_fault_confirmed(other);
+  capture.on_snapshot_captured("SAMPLED");  // no new frame yet
+  store_frame(left, 7);
+  store_frame(right, 7);
+  store_frame(other, 7);
+  capture.on_snapshot_captured("SAMPLED");
+  capture.on_snapshot_captured("SAMPLED");  // a second source of the same capture
+  ASSERT_TRUE(wait_for_row(left, scaled(std::chrono::milliseconds(10000))));
+  store_frame(left, 9);
+  capture.on_snapshot_captured("SAMPLED");  // too late: no recording is open
+
+  std::map<std::string, std::vector<nlohmann::json>> captured_at;
+  for (const auto & f : read_freeze_frames(storage_->get_rosbag_file(left)->file_path)) {
+    captured_at[f["fault_code"].get<std::string>() + f["owner"].get<std::string>()].push_back(
+        f["freeze_frame_captured_at_ns"]);
+  }
+  using Times = std::vector<nlohmann::json>;
+  EXPECT_EQ(captured_at["SAMPLED/left"], (Times{nullptr, 7}));
+  EXPECT_EQ(captured_at["SAMPLED/right"], (Times{5, 7}));
+  EXPECT_EQ(captured_at[other.fault_code + other.owner], (Times{nullptr}));
   capture.stop();
 }
 

@@ -125,10 +125,11 @@ jobs:
       - name: Install asyncua (jazzy)
         # For test_opcua_browse_path and test_alarm_server_smoke, which skip
         # without it. --user leaves the apt cryptography alone.
+        # robot_server.py uses the asyncua 2 API for nodes with a fixed NodeId.
         if: matrix.ros_distro == 'jazzy'
         run: |
           .github/scripts/apt-retry.sh install -y python3-pip
-          pip3 install --break-system-packages --user asyncua
+          pip3 install --break-system-packages --user asyncua==2.2.0
 
       - name: Build ros2_medkit_opcua (and upstream deps)
         env:
@@ -466,7 +467,7 @@ jobs:
       - name: Install jq + asyncua (smoke test prerequisite)
         run: |
           sudo .github/scripts/apt-retry.sh install -y jq python3-pip
-          pip3 install --break-system-packages asyncua
+          pip3 install --break-system-packages asyncua==2.2.0
 
       - name: Run alarm integration suite
         env:
@@ -641,7 +642,8 @@ jobs:
           .github/scripts/apt-retry.sh -- bash -ec install_deps
           # asyncua: the server of test_opcua_browse_path and the client of
           # test_alarm_server_smoke. --user leaves the apt cryptography alone.
-          pip3 install --break-system-packages --user asyncua
+          # robot_server.py uses the asyncua 2 API for nodes with a fixed NodeId.
+          pip3 install --break-system-packages --user asyncua==2.2.0
 
       - name: Build ros2_medkit_opcua write-capable
         env:

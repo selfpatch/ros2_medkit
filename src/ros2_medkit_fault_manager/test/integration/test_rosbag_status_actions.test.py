@@ -52,6 +52,7 @@ DISCARDED = r'Bag file discarded \(all its faults cleared before it was stored\)
 RECLASSIFIED = r'Reclassified 1 stale HEALED fault\(s\) as CLEARED'
 RECLASSIFIED_KEEPS = "Fault '{}' reclassified as CLEARED at startup; keeping its recordings"
 FLUSHING = "RosbagCapture: fault '{}' confirmed, flushing buffer to bag"
+SNAPSHOT_TAKEN = r"Captured \d+/1 snapshots for fault '{}'"
 COOLDOWN_SKIP = "Skipping capture for '{}' (source *) - cooldown active"
 # The default of snapshots.recapture_cooldown_sec. A test finishes its episodes well inside it.
 COOLDOWN_SEC = 60.0
@@ -372,29 +373,41 @@ class TestRosbagStatusActions(RetentionCase):
                     self.assertEqual(self.row_paths('FLAP'), [fresh.group(1)])
 
     def test_capture_after_the_heal(self):
-        """A confirmation whose capture runs after a heal with delete stores no row."""
+        """
+        A confirmation whose capture runs after a heal with delete stores no row.
+
+        The snapshot of another fault holds the only capture worker until the test releases it.
+        """
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST,
                          depth=10)
         gate = self.client.node.create_publisher(UInt8MultiArray, GATE_TOPIC, qos)
         self.addCleanup(self.client.node.destroy_publisher, gate)
         with self.fm_run(**HEALING, **{'snapshots.background_capture': False,
+                                       'snapshots.capture_pool_size': 1,
                                        'snapshots.timeout_sec': EVENT_TIMEOUT_SEC,
                                        'snapshots.default_topics': [GATE_TOPIC],
                                        **rules({'defaults.on_healed': 'delete'})}) as fm:
             self.assert_rules_valid(fm)
-            known = bag_dirs(self.storage)
             mark = fm.mark()
             self.client.publish_bytes(2, MESSAGE_SIZE)
-            self.assertTrue(self.client.report('GATED').accepted)
-            self.assertIsNotNone(fm.wait_line("Capturing snapshots for fault 'GATED'", since=mark),
-                                 fm.output()[-3000:])
+            self.assertTrue(self.client.report('HOLDS').accepted)
             self.assertTrue(poll(lambda: gate.get_subscription_count() > 0),
                             'the snapshot capture never subscribed to ' + GATE_TOPIC)
+            self.assertTrue(poll(lambda: self.row_paths('HOLDS')), fm.output()[-3000:])
+            known = bag_dirs(self.storage)
+
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('GATED').accepted)
             self.heal('GATED')
             self.assertEqual(fm.count_lines(FLUSHING.format('GATED'), since=mark), 0,
                              'the rosbag capture ran before the heal:\n' + fm.output()[-3000:])
 
-            gate.publish(UInt8MultiArray(data=[1]))
+            def released():
+                # The second snapshot waits for the topic too.
+                gate.publish(UInt8MultiArray(data=[1]))
+                return fm.count_lines(SNAPSHOT_TAKEN.format('GATED'), since=mark) > 0
+
+            self.assertTrue(poll(released), fm.output()[-3000:])
             discarded = fm.wait_line(DISCARDED + r'(\S*fault_GATED_\d+)', since=mark)
             self.assertIsNotNone(discarded, fm.output()[-3000:])
             self.assertEqual(self.row_paths('GATED'), [])

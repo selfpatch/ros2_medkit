@@ -608,6 +608,9 @@ if(BUILD_TESTING)
     medkit_add_gtest(test_opcua_client_reconnect
       test/test_opcua_client_reconnect.cpp
       src/opcua_client.cpp
+      src/opcua_poller.cpp
+      src/detection_pipeline.cpp
+      src/node_map.cpp
       TIMEOUT 120
     )
     add_dependencies(test_opcua_client_reconnect test_alarm_server)
@@ -619,11 +622,13 @@ if(BUILD_TESTING)
     )
     medkit_target_dependencies(test_opcua_client_reconnect
       ros2_medkit_gateway
+      ros2_medkit_fault_detection
       rclcpp
     )
     target_link_libraries(test_opcua_client_reconnect
       open62541pp::open62541pp
       nlohmann_json::nlohmann_json
+      yaml-cpp::yaml-cpp
     )
     install(PROGRAMS
       test/fixtures/test_alarm_server/smoke_test.py

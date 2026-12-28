@@ -43,9 +43,11 @@ from std_msgs.msg import Float32, String
 
 
 DURATION_SEC = 3.0
-DURATION_AFTER_SEC = 0.5
+# Long enough for the snapshot to find and sample the probe topic.
+DURATION_AFTER_SEC = 4.0
 PROBE_TOPIC = '/channels/telemetry'
 DRIVER_NODE = 'channels_test_driver'
+SNAPSHOT_VALUE = 42.0
 
 
 def wait_until(condition, timeout):
@@ -76,6 +78,8 @@ def generate_test_description():
         parameters=[{
             'storage_type': 'memory',
             'confirmation_threshold': -2,  # the second FAILED confirms
+            'snapshots.default_topics': [PROBE_TOPIC],
+            'snapshots.timeout_sec': DURATION_AFTER_SEC,
             'snapshots.rosbag.enabled': True,
             'snapshots.rosbag.duration_sec': DURATION_SEC,
             'snapshots.rosbag.duration_after_sec': DURATION_AFTER_SEC,
@@ -132,8 +136,14 @@ class TestRosbagMedkitChannels(unittest.TestCase):
     def _wait_for_rosbag(self, code, timeout=15.0):
         request = GetRosbag.Request()
         request.fault_code = code
-        response = wait_until(
-            lambda: (r := self._call(self.rosbag_client, request)).success and r, timeout)
+
+        def recording():
+            # The snapshot samples the probe topic after the confirmation.
+            self.probe_pub.publish(Float32(data=SNAPSHOT_VALUE))
+            response = self._call(self.rosbag_client, request)
+            return response if response.success else None
+
+        response = wait_until(recording, timeout)
         if not response:
             self.fail(f'no recording for {code}')
         return response
@@ -191,9 +201,12 @@ class TestRosbagMedkitChannels(unittest.TestCase):
         self.assertTrue(all(e['event'] == 'FAILED' for e in events))
         self.assertEqual(events[0]['source_id'], '/' + DRIVER_NODE)
 
+        # The snapshot runs beside the recording: the record of the confirmation is written
+        # again with the frame, unless the snapshot was done first.
         frames = channels.get('/medkit/freeze_frame', [])
-        self.assertEqual(len(frames), 1)
-        self.assertEqual(frames[0]['fault_code'], code)
+        self.assertIn(len(frames), (1, 2))
+        self.assertIn(PROBE_TOPIC, frames[-1]['freeze_frame'] or {})
+        self.assertEqual({f['fault_code'] for f in frames}, {code})
         self.assertEqual(frames[0]['fault']['severity'], Fault.SEVERITY_ERROR)
         self.assertIn('/' + DRIVER_NODE, frames[0]['fault']['reporting_sources'])
 

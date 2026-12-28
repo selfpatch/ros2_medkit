@@ -49,6 +49,11 @@ Storage
        (``PGHOST``, ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGPASSWORD``) and ``~/.pgpass``.
        Keep the password out of this parameter: any process on the ROS graph can read parameters.
 
+A SQLite database written by an earlier release is migrated in place on the first open: every row
+becomes the shared record of its code (owner ``*``). The migration is one way. To keep a way back, stop
+the fault manager before the upgrade and copy ``faults.db`` together with ``faults.db-wal`` and
+``faults.db-shm``.
+
 Storage Errors
 ~~~~~~~~~~~~~~
 
@@ -805,7 +810,8 @@ Capture continuous rosbag recordings around fault events.
        ``ros2_medkit_fault_manager``.
    * - ``rosbag.max_buffer_mb``
      - ``256``
-     - Ring-buffer RAM cap; oldest buffered messages drop past it.
+     - Ring-buffer RAM cap; oldest buffered messages drop past it. The kept messages
+       of latched topics count towards it (see :ref:`rosbag-recording-lifecycle`).
    * - ``rosbag.lazy_start``
      - ``false``
      - Start recording only when first fault occurs.
@@ -908,12 +914,21 @@ every topic mode (the ``entity`` filter does not apply to them).
        ``*`` otherwise), the fault as stored at confirmation (``severity``, ``status``, occurrence times
        and count, ``reporting_sources``) and its freeze-frame snapshot. A part the store
        could not return is ``null``. One per fault the recording serves, attached faults
-       included.
+       included, and a second one when the snapshot finishes after the confirmation and
+       before the recording ends.
    * - ``/medkit/topology``
      - each confirmation, and window end
      - ``phase`` (``confirm`` or ``window_end``), ``nodes`` (name, publishers,
        subscribers, services) and ``topics`` (name to types), as the fault manager sees
        the ROS graph. Comparing the two phases shows nodes that left during the window.
+
+The recording does not wait for the snapshot. The first ``/medkit/freeze_frame`` record of
+a fault therefore holds ``null``, or the frame of an earlier occurrence, unless the snapshot
+was done by then: use the last record, and compare ``freeze_frame_captured_at_ns`` with
+``stamp_ns``. A snapshot slower than ``duration_after_sec`` is not in the recording, and with
+``duration_after_sec: 0`` only one that was done at the confirmation is. ``timeout_sec`` applies
+to each silent topic, so raise ``duration_after_sec`` or set ``background_capture`` if the frame
+has to travel with the bag.
 
 The fault manager's view of the graph is what these record: SOVD apps and components
 are the gateway's model and are not part of the recording.
@@ -931,7 +946,10 @@ fault gets depending on *when* it confirms relative to the previous fault's
 **While no recording is open, with history buffered.** Messages accumulate in the
 ring buffer. A confirmation flushes the whole buffer into a new bag and, if
 ``duration_after_sec > 0``, keeps that bag open for the post-fault window. The
-result is a full bag: pre-fault history plus post-fault response.
+result is a full bag: pre-fault history plus post-fault response. Messages that
+arrive while the buffer is being written go into the same bag. The recording and the
+fault's snapshot are taken side by side, so a snapshot that waits for silent topics
+costs the recording none of its history.
 
 **Inside an open window.** The confirming fault attaches to the in-flight
 recording and shares its bag, getting its own metadata entry (see
@@ -962,6 +980,19 @@ an event there, so the buffer is refilled by the act of reporting and the next f
 of the burst usually finds history rather than an empty buffer. The empty-buffer case
 belongs mainly to a narrowed capture: ``explicit``, a topic list, ``config``, or a
 broad mode with ``/fault_manager/events`` in ``exclude_topics``.
+
+**Latched topics.** A transient-local topic such as ``/tf_static`` or a map is
+published once and then stays silent, so its message leaves the ring buffer after
+``duration_sec``. The fault manager keeps the latest messages of every topic it
+subscribes to as transient-local (all publishers offer it and ``qos_match`` is on)
+and writes them at the start of each bag that covers the topic, a post-fault-only bag
+included, stamped with the start of that bag. For a fault that attaches to an open
+recording they are written as it attaches, if the bag did not cover the topic before; a
+recording that ends at that moment can miss some of them.
+Of each topic the newest messages are kept, without gaps: up to 100 while they fit in
+1 MiB, or the newest one alone if it is larger. They count towards ``max_buffer_mb``
+and use at most half of it, so a message larger than that half is not kept, nor are
+the older ones it replaces.
 
 With ``duration_after_sec: 0`` there is no window to record into and no history to
 write, so such a fault gets no bag at all (also logged). If the bag cannot be
@@ -1482,9 +1513,9 @@ fault code beats ``priority: 50`` on its severity.
 **Dotted fault codes.** A fault code with a ``.`` is configured through a pattern whose ``match``
 escapes the dot (``GNSS\.FIX_LOST``), not as a ``fault_codes`` key.
 
-**Keys the loader moves.** The ROS YAML loader mishandles some files: after an empty mapping or after
-a dotted mapping key it moves the keys that follow, so ``defaults`` becomes ``fault_codes.defaults`` or
-``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
+**Keys the loader moves.** The ROS YAML loader mishandles some files. It moves the keys that follow an
+empty mapping, and the keys that follow a dotted key that holds a mapping inside another mapping. So
+``defaults`` becomes ``fault_codes.defaults``, or ``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
 manager reads each parameters file that ROS applied to the process or to the node a second time with
 its own YAML reader, which names the parameters of every node section the way a correct loader does
 (nested node keys joined with ``/``, a key that holds ``ros__parameters`` and child node keys giving

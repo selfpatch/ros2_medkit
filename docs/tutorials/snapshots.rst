@@ -684,7 +684,9 @@ Rosbag Configuration Options
    * - ``snapshots.rosbag.qos_match``
      - ``true``
      - Subscribe with each topic's publisher-offered QoS (reliable/transient-local
-       where offered) for faithful capture, instead of forcing best-effort.
+       where offered) for faithful capture, instead of forcing best-effort. The latest
+       messages of a transient-local topic (``/tf_static``, a map) are written at the
+       start of every bag, also when they left the ring buffer long ago.
    * - ``snapshots.rosbag.max_buffer_mb``
      - ``256``
      - In-memory ring-buffer cap; oldest buffered messages drop once exceeded, so a

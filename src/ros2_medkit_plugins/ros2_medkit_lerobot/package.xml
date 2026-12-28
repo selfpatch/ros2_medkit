@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>ros2_medkit_lerobot</name>
-  <version>0.7.2</version>
+  <version>0.8.0</version>
   <description>Gateway plugin that puts each LeRobot watched by lerobot-medkit in the entity tree, as an external component with its policy and monitor apps.</description>
   <maintainer email="bartoszburda93@gmail.com">bburda</maintainer>
   <license>Apache-2.0</license>

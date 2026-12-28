@@ -351,6 +351,20 @@ void OpcuaPlugin::configure(const nlohmann::json & config) {
                "] - keeping " + std::to_string(poller_config_.reconnect_interval.count()) + " ms");
     }
   }
+  if (config.contains("connectivity_check_interval_ms")) {
+    const auto & raw = config["connectivity_check_interval_ms"];
+    constexpr int64_t kMinConnectivityCheckMs = 100;
+    constexpr int64_t kMaxConnectivityCheckMs = 60000;
+    const bool valid =
+        raw.is_number_integer() && (raw.get<int64_t>() == 0 || (raw.get<int64_t>() >= kMinConnectivityCheckMs &&
+                                                                raw.get<int64_t>() <= kMaxConnectivityCheckMs));
+    if (valid) {
+      poller_config_.connectivity_check_interval = std::chrono::milliseconds(raw.get<int64_t>());
+    } else {
+      log_warn("plugins.opcua.connectivity_check_interval_ms must be 0 or an integer in [100, 60000] - keeping " +
+               std::to_string(poller_config_.connectivity_check_interval.count()) + " ms");
+    }
+  }
   if (config.contains("condition_replay_strategy")) {
     poller_config_.condition_replay_strategy =
         OpcuaPoller::parse_replay_strategy(config["condition_replay_strategy"].get<std::string>());

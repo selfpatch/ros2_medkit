@@ -82,9 +82,8 @@ Owns:
   writer to the node's type cache.
 - A bounded task queue guarded by ``queue_mtx_`` + ``queue_cv_``.
 - One ``aux`` thread driving the watchdog and graph-event polling ticks on
-  their own cadence. The aux thread only touches atomics and the
-  subscription node's graph event; it never mutates the node's subscription
-  list so it cannot race the worker's create / destroy path.
+  their own cadence. It posts graph callbacks to the worker without
+  modifying the subscription node's subscriptions.
 
 Public API (summary):
 
@@ -97,10 +96,11 @@ Public API (summary):
   Pre-allocated slot array (16 slots, Tier 1 memory guarantee).
 - ``is_shutting_down()`` / ``stats()`` - observability.
 
-Graph change detection uses the public ``rclcpp::Node::get_graph_event()`` API
-and a wall timer polling ``event->check_and_clear()`` on the subscription
-node. Internal ``GraphListener`` is intentionally avoided - it is not a stable
-public API across Humble / Jazzy / Lyrical.
+Discovery and the subscription executor each call ``get_graph_event()`` on
+the gateway node. Nodes in a single context can share a graph guard
+condition, so a change can wake only the first node. On that node rclcpp
+sets both events. The auxiliary thread calls ``check_and_clear()`` on its
+own event independently of the discovery timer.
 
 Shutdown drains the queue: the worker processes any already-enqueued tasks so
 pending ``run_sync`` promises are fulfilled before the worker exits. Bounded
@@ -147,8 +147,9 @@ Per-entry structure::
 
 1. Graph query for publisher count / type. If no publishers, return
    metadata-only immediately.
-2. Pool lookup under ``pool_mtx_``. Hit: promote the topic to the MRU end of
-   the LRU list and return the shared entry.
+2. Look up the topic under ``pool_mtx_``. Promote a matching entry to the
+   MRU end of the LRU list. If the type changed before the graph callback
+   ran, evict the old entry and proceed as for a miss.
 3. Miss: build the entry shell, create the slot via
    ``Ros2SubscriptionSlot::create_generic`` (this goes through the executor's
    ``run_sync``), then insert under ``pool_mtx_``. If the pool is at cap,
@@ -168,8 +169,13 @@ Eviction
 
 Four independent eviction triggers keep the pool size bounded:
 
-1. **Graph change** - topics that disappeared from the graph or whose type
-   changed are evicted on the next graph event. Worker-scheduled callback.
+1. **Graph change** - the worker evicts entries for topics that disappeared
+   or changed type. A pooled subscription can keep the old type visible.
+   When several types are listed, both eviction and sampling prefer the
+   first type with a publisher in graph order. A read uses one snapshot of
+   the publishers for type selection, endpoint metadata and subscription QoS.
+   If a concurrent read installed a different type during discovery or
+   subscription creation, return metadata only for the earlier read.
 2. **LRU** - at ``max_pool_size``, a new miss evicts the least-recently-used
    entry.
 3. **Idle safety net** - a wall timer (every ``idle_sweep_tick``, default
@@ -200,9 +206,9 @@ instead of a metadata-only success lets clients distinguish back-pressure
 QoS matching
 ^^^^^^^^^^^^
 
-The pool queries the publisher QoS via
-``get_publishers_info_by_topic`` on each miss and derives a subscriber QoS
-that is compatible:
+On each miss the pool calls ``get_publishers_info_by_topic`` and considers
+only publishers of the selected message type. This keeps a departing
+publisher of the old type from imposing its QoS on the new subscription.
 
 - Reliable if any publisher is Reliable, else BestEffort.
 - TransientLocal if any publisher is TransientLocal, else Volatile. (The

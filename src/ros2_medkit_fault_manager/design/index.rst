@@ -720,12 +720,19 @@ reader without medkit's message packages):
   ``kMaxReportDescriptionBytes``), not the topic buffer: that buffer drops oldest first under
   ``max_buffer_mb`` and is empty until a lazy capture starts. Inside a window they are
   written straight to the bag. Reports alone are not history: an empty topic buffer is
-  still ``kEmptyBuffer``, and reports do not move a recording's history start.
+  still ``kEmptyBuffer``, and reports do not move a recording's history start. They are
+  taken once the bag is open, so a failed open keeps them, and again by
+  ``write_arrived_messages()`` as the window opens, so a report received during the flush is
+  in the bag too. ``KeepArrivals`` stops their ageing meanwhile, as it does for the buffer.
 - ``/medkit/freeze_frame`` and ``/medkit/topology`` (phase ``confirm``): one each per
   confirmation the recording serves, the owner's and each attached fault's, built from
   the store and the graph before any lock. A repeat confirmation of a fault the running
   recording already serves adds neither; that includes a fault past
-  ``kMaxAttachedFaults``, tracked in ``unattached_fault_codes_`` for exactly this.
+  ``kMaxAttachedFaults``, tracked in ``recorded_frames_`` for exactly this. The snapshot runs
+  beside the recording, so when it finishes ``on_snapshot_captured()`` writes the freeze-frame
+  record again for every served fault of its code whose stored frame is newer than the one in
+  the bag. It holds ``post_fault_timer_mutex_`` across the write, or the record could land in
+  the bag of a later recording.
 - ``/medkit/topology`` (phase ``window_end``): built in
   ``finalize_post_fault_recording()`` before the locks and written under
   ``writer_mutex_`` just before the writer changes hands. Written only if
