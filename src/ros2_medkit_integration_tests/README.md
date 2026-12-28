@@ -90,7 +90,8 @@ component chain and parent cycles, demo nodes started and stopped by the test,
 literal-row checks with the admin precondition) and `startup_probe.py` (runs
 `gateway_node` as a child that must start or must refuse to).
 `demo_role_probe_node` (`role_probe`) publishes topics with awkward names, among
-them one named like a peer prefix, and declares `param_count` parameters.
+them one named like a peer prefix, and declares `param_count` parameters and the
+parameters `gain.p`, `gainXp` and `gain+(p)`.
 `test_role_lists_churn` and `test_role_lists_aggregation` run a second gateway on
 a second ROS domain.
 

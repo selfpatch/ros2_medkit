@@ -43,6 +43,8 @@ from ros2_medkit_test_utils.role_access import gateway_params, is_rbac_denied, R
 from ros2_medkit_test_utils.role_fixtures import (
     admin_reaches,
     check_rows,
+    start_demo_node,
+    stop_process,
     TREE_APPS,
     TREE_AREAS,
     TREE_MANIFEST,
@@ -52,7 +54,8 @@ from ros2_medkit_test_utils.role_fixtures import (
     write_manifest,
 )
 
-PORTS = {name: get_test_port(i) for i, name in enumerate(('t', 'f', 'w', 'b', 'n', 'p'))}
+PORTS = {name: get_test_port(i)
+         for i, name in enumerate(('t', 'f', 'w', 'b', 'n', 'p', 'x', 'y', 'z', 'q'))}
 
 # A node named `dup` runs undeclared and becomes an app that shares its id with the component.
 MANIFEST = write_manifest(
@@ -94,6 +97,31 @@ LISTS_B = {
 
 # Plugin entity: the provider decides what its entity serves.
 LISTS_P = {('viewer', 'GET'): ['/apps/test_plc_app']}
+
+# Resource entries: the prefix pair `battery` / `battery/cell/voltage` and the topic whose name
+# holds collection words, the parameters that differ in one character a pattern could read as
+# special, an aggregated address with the member prefix, and an app that appears later.
+PROBE_TOPICS = ('probe/data/faults/operations', 'probe/battery', 'probe/battery/cell/voltage',
+                'probe/peer_gateway__probe')
+LISTS_X = {
+    ('viewer', 'GET'): [
+        '/apps/a-probe/data/probe/battery',
+        '/apps/a-probe/data/probe/data/faults/operations',
+        '/apps/a-probe/data/probe/peer_gateway__probe',
+        '/apps/a-probe/configurations/gain.p',
+        '/apps/a-probe/configurations/gain+(p)',
+        '/components/loose/data/a-probe:probe/battery',
+        '/components/loose/data/a-probe:probe/battery/cell/voltage',
+        '/apps/latep/data/latens/battery',
+    ],
+}
+
+# The same decisions from one entry per topic and from one wildcard.
+LISTS_Y = {('viewer', 'GET'): [f'/apps/a-probe/data/{topic}' for topic in PROBE_TOPICS]}
+LISTS_Z = {('viewer', 'GET'): ['/apps/a-probe/data/probe/*']}
+
+# The same item as in LISTS_X, with the entry written with a `/` after the member prefix.
+LISTS_Q = {('viewer', 'GET'): ['/components/loose/data/a-probe:/probe/battery']}
 
 # Landed families of each entity type: collection routes the type has, the relations
 # and the docs page. A family that answers 501 is still not refused by the lists.
@@ -263,6 +291,10 @@ def generate_test_description():
         'gw_w': _gateway('w', LISTS_W),
         'gw_b': _gateway('b', LISTS_B),
         'gw_n': _gateway('n', {}, {'auth.enabled': False, 'auth.clients': ['']}),
+        'gw_x': _gateway('x', LISTS_X),
+        'gw_y': _gateway('y', LISTS_Y),
+        'gw_z': _gateway('z', LISTS_Z),
+        'gw_q': _gateway('q', LISTS_Q),
         'gw_p': _gateway(
             'p', LISTS_P,
             {'plugins': ['test_data_provider'], 'plugins.test_data_provider.path': plugin_path()}),
@@ -469,10 +501,130 @@ class TestDataBoundToTheEntity(unittest.TestCase):
         self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', path)))
 
 
+PROBE = '/apps/a-probe'
+LOOSE = '/components/loose'
+
+ROWS_X = [
+    # the prefix pair, each way
+    ('viewer', 'GET', f'{PROBE}/data/probe/battery', True),
+    ('viewer', 'GET', f'{PROBE}/data/probe/battery/cell/voltage', False),
+    ('viewer', 'GET', f'{PROBE}/data/probe', False),
+    ('viewer', 'GET', f'{PROBE}/data/probe/data/faults/operations', True),
+    ('viewer', 'GET', f'{PROBE}/data/probe/peer_gateway__probe', True),
+    ('viewer', 'GET', f'{PROBE}/data', False),
+    ('viewer', 'GET', PROBE, False),
+    # one topic, every spelling the data route accepts
+    ('viewer', 'GET', f'{PROBE}/data//probe/battery', True),
+    ('viewer', 'GET', f'{PROBE}/data/%2Fprobe%2Fbattery', True),
+    ('viewer', 'GET', f'{PROBE}/data/probe%2Fbattery', True),
+    ('viewer', 'GET', f'{PROBE}/data/probe/battery/', True),
+    ('viewer', 'GET', f'{PROBE}/data//probe/battery/cell/voltage', False),
+    ('viewer', 'GET', f'{PROBE}/data/%2Fprobe%2Fbattery%2Fcell%2Fvoltage', False),
+    # parameters that differ in one character
+    ('viewer', 'GET', f'{PROBE}/configurations/gain.p', True),
+    ('viewer', 'GET', f'{PROBE}/configurations/gainXp', False),
+    ('viewer', 'GET', f'{PROBE}/configurations/gain+(p)', True),
+    ('viewer', 'GET', f'{PROBE}/configurations/gainnp', False),
+    ('viewer', 'GET', f'{PROBE}/configurations/gain.pp', False),
+    ('viewer', 'GET', f'{PROBE}/configurations', False),
+    # the member prefix is part of the ID on an aggregated address, so is the address
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:probe/battery', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:probe%2Fbattery', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:/probe/battery', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:%2Fprobe%2Fbattery', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe://probe/battery', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:/probe/battery/', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:probe/battery/', True),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:probe/battery/cell/voltage', True),
+    ('viewer', 'GET', f'{LOOSE}/data/probe/battery', False),
+    ('viewer', 'GET', f'{LOOSE}/data/other:probe/battery', False),
+    ('viewer', 'GET', f'{LOOSE}/data/a-probe:probe/data/faults/operations', False),
+    ('viewer', 'GET', f'{LOOSE}/data', False),
+    ('viewer', 'GET', LOOSE, False),
+    ('viewer', 'GET', '/components/rack/data/a-probe:probe/battery', False),
+]
+
+# The same rows for the list with one entry per topic and the list with one wildcard.
+ROWS_YZ = [
+    *[('viewer', 'GET', f'{PROBE}/data/{topic}', True) for topic in PROBE_TOPICS],
+    ('viewer', 'GET', f'{PROBE}/data//probe/battery', True),
+    ('viewer', 'GET', f'{PROBE}/data/%2Fprobe%2Fbattery%2Fcell%2Fvoltage', True),
+    ('viewer', 'GET', f'{PROBE}/data', False),
+    ('viewer', 'GET', f'{PROBE}/data/powertrain/engine/temperature', False),
+    ('viewer', 'GET', '/apps/a-temp/data/probe/battery', False),
+    ('viewer', 'GET', f'{PROBE}/configurations/gain.p', False),
+    ('viewer', 'GET', LOOSE + '/data/a-probe:probe/battery', False),
+]
+
+
+class TestResourceEntries(unittest.TestCase):
+
+    def test_prefix_pair_spellings_parameters_and_aggregated_ids(self):
+        allowed, refused = check_rows(self, client('x'), ROWS_X, any_admin_status=True)
+        self.assertGreater(allowed, 10)
+        self.assertGreater(refused, 10)
+
+    def test_one_item_gets_one_decision_whichever_way_the_entry_is_written(self):
+        spellings = ('a-probe:probe/battery', 'a-probe:/probe/battery',
+                     'a-probe:%2Fprobe%2Fbattery', 'a-probe:probe%2Fbattery',
+                     'a-probe:probe/battery/')
+        rows = [('viewer', 'GET', f'{LOOSE}/data/{spelling}', True) for spelling in spellings]
+        rows += [('viewer', 'GET', f'{LOOSE}/data/a-probe:probe/battery/cell', False),
+                 ('viewer', 'GET', f'{LOOSE}/data/probe/battery', False),
+                 ('viewer', 'GET', f'{LOOSE}/data/other:/probe/battery', False)]
+        for name in ('x', 'q'):
+            with self.subTest(gateway=name):
+                allowed, refused = check_rows(self, client(name), rows, any_admin_status=True)
+                self.assertEqual((allowed, refused), (5, 3))
+        c = client('x')
+        # The handler does not read a trailing `/` as the same item.
+        replies = {spelling: c.request('admin', 'GET', f'{LOOSE}/data/{spelling}')
+                   for spelling in spellings[:-1]}
+        ids = {spelling: (r.status_code, r.json().get('id')) for spelling, r in replies.items()}
+        self.assertEqual(len(set(ids.values())), 1, ids)
+        self.assertEqual(next(iter(ids.values()))[0], 200)
+
+    def test_what_an_entry_opens_is_served(self):
+        c = client('x')
+        paths = [f'{PROBE}/data/probe/battery', f'{PROBE}/data/probe/data/faults/operations',
+                 f'{PROBE}/data/probe/peer_gateway__probe', f'{PROBE}/configurations/gain.p',
+                 f'{PROBE}/configurations/gain+(p)', f'{LOOSE}/data/a-probe:probe/battery',
+                 f'{LOOSE}/data/a-probe:probe/battery/cell/voltage']
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(c.request('admin', 'GET', path).status_code, 200)
+                self.assertEqual(c.request('viewer', 'GET', path).status_code, 200)
+
+    def test_one_entry_per_topic_and_one_wildcard_decide_alike(self):
+        counts = {name: check_rows(self, client(name), ROWS_YZ, any_admin_status=True)
+                  for name in ('y', 'z')}
+        self.assertEqual(counts['y'], counts['z'])
+        self.assertGreater(counts['y'][0], 5)
+        self.assertGreater(counts['y'][1], 4)
+
+    def test_a_topic_that_starts_to_be_published_is_decided_by_the_same_entry(self):
+        c = client('x')
+        granted = '/apps/latep/data/latens/battery'
+        pair = '/apps/latep/data/latens/battery/cell/voltage'
+        self.assertFalse(is_rbac_denied(c.request('viewer', 'GET', granted)))
+        self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', pair)))
+        late = start_demo_node('demo_role_probe_node', 'latep', '/latens')
+        try:
+            wait_for_data(c, {'latep': {'/latens/battery', '/latens/battery/cell/voltage'}})
+            for path in (granted, pair):
+                self.assertEqual(c.request('admin', 'GET', path).status_code, 200, path)
+            first = c.request('viewer', 'GET', granted)
+            self.assertEqual(first.status_code, 200)
+            self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', pair)))
+        finally:
+            stop_process(late)
+
+
 @launch_testing.post_shutdown_test()
 class TestShutdown(unittest.TestCase):
 
-    def test_exit_codes(self, proc_info, gw_t, gw_f, gw_w, gw_b, gw_n, gw_p):
-        for proc in (gw_t, gw_f, gw_w, gw_b, gw_n, gw_p):
+    def test_exit_codes(
+            self, proc_info, gw_t, gw_f, gw_w, gw_b, gw_n, gw_p, gw_x, gw_y, gw_z, gw_q):
+        for proc in (gw_t, gw_f, gw_w, gw_b, gw_n, gw_p, gw_x, gw_y, gw_z, gw_q):
             launch_testing.asserts.assertExitCodes(
                 proc_info, allowable_exit_codes=ALLOWED_EXIT_CODES, process=proc)

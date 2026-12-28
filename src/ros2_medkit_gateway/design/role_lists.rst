@@ -77,6 +77,13 @@ What an entry covers:
 * a global entry (``/faults``): that global and its sub-routes.
 * a family entry (``/apps/x/data``, ``/**/data``): that family of the matching
   entities, all its resources, not the entity and not the entities below it.
+* a resource entry (``/apps/x/data/battery``, ``/faults/stream``): that
+  resource and its sub-routes, not the collection list. The resource id is
+  matched whole and ``*`` in it matches any run of characters, ``/`` included;
+  it is the only special character. A request's resource id is read from the
+  matched template, not from the URL text, and compared without a leading or
+  trailing ``/`` (the path is already percent-decoded). A collection address has
+  no resource id, so no resource entry covers it.
 * a whole-entity entry (``/areas/a``): the entity, its landed families, the
   entity list of its type when the id pattern is ``*``, and every entity below
   it. Non-landed families are never covered by an entity entry.
@@ -116,9 +123,12 @@ process with exit code 1 and one ``FATAL`` line carrying the rule's phrase (see
    the keys are not declared.
 #. Entry syntax.
 #. An entry above the ceiling: no route of that method at or below the role's
-   level can match it.
+   level can match it. A resource entry needs a route of that method at the
+   role's level whose resource position it can match: a literal such as
+   ``status/restart`` is compared with the entry's pattern.
 #. A write list that reaches a route the role's ``GET`` lists do not grant. The
-   default ``/**`` is not exempt.
+   default ``/**`` is not exempt. A resource entry reaches the resource pattern
+   it names, and a family entry reaches every resource of the family.
 #. A narrowed list with no effect: the role already inherits every route of that
    method at its level.
 #. An entry form or family that is not supported yet. The families a list may
@@ -149,4 +159,6 @@ Limits
 * An entity entry in ``runtime_only`` discovery: an app id is the node name,
   there are no areas. The policy returns one warning per such entry
   (``RolePolicy::warnings``) and the server logs it.
-* Resource ids and response filtering are not part of this mechanism yet.
+* A resource name that holds ``*`` cannot be granted on its own: ``*`` is
+  always a wildcard in an entry.
+* Response filtering is not part of this mechanism yet.

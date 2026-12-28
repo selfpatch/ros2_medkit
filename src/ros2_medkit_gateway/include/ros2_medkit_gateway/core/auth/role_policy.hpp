@@ -119,6 +119,7 @@ class RolePolicy {
     std::string entity_param;         // template parameter holding the entity ID
     std::string resource_param;       // template parameter holding the resource ID, or ""
     std::string resource_literal;     // literal resource segment when resource_param is ""
+    bool resource_single{false};      // the router captures resource_param as one path segment
     bool has_resource{false};
     bool docs_subtree{false};
     bool two_entity{false};
@@ -129,6 +130,10 @@ class RolePolicy {
   const RoleList & list_of(UserRole role, std::string_view method) const;
   Address classify_inner(std::string_view method, std::string_view path, int depth) const;
   bool covers(const Entry & entry, const Address & address, const Context & ctx) const;
+  static bool group_is_single_segment(const Shape & shape, const std::vector<std::string> & groups);
+  static bool covers_resource(const Entry & entry, const Address & address);
+  static bool names_resource(const Entry & entry, const Shape & shape);
+  static std::string reached_resource(const Entry & entry, const Shape & shape);
   bool covers_whole_entity(const Entry & entry, const Address & address, const Context & ctx) const;
   bool covers_any(const RoleList & list, const Address & address, const Context & ctx) const;
   bool admits(UserRole role, const Address & address) const;

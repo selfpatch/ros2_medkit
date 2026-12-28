@@ -388,6 +388,66 @@ def sweep(client, role, routes, workers=16):
     return {key: allowed for key, allowed, _ in results}
 
 
+def binding_set(**overrides):
+    """Return a binding for every route parameter: the first real set plus ``overrides``."""
+    unknown = set(overrides) - set(REAL_BINDING_SETS[0])
+    assert not unknown, f'not route parameters: {sorted(unknown)}'
+    return {**REAL_BINDING_SETS[0], **overrides}
+
+
+def sweep_addresses(client, role, routes, binding_sets, docs_paths, workers=16):
+    """Return the set of ``"METHOD path"`` that ``role`` is let through, over concrete addresses.
+
+    Every route template is filled from every binding set, so a decision that depends on a
+    resource ID shows up as one address allowed and its neighbour refused. A docs route is
+    replaced by ``<path>/docs`` for each template in ``docs_paths``. Admin is sent to the
+    same address first and must reach a handler there. The route that clears every fault
+    runs last and alone.
+    """
+    last = ('DELETE', '/faults')
+    concrete = {}
+    for method, template in sweep_routes(routes):
+        if '{entity_path}' in template:
+            continue
+        for bindings in binding_sets:
+            concrete[(method, fill_template(template, bindings))] = template
+    for path in docs_paths:
+        for bindings in binding_sets:
+            concrete[('GET', fill_template(path, bindings) + '/docs')] = path + '/docs'
+
+    def probe(item):
+        (method, path), template = item
+        got = _send_path(client, role, method, template, path)
+        admin = got if role == 'admin' else _send_path(client, 'admin', method, template, path)
+        problem = None
+        if not admin.reached or admin.denied:
+            problem = f'{method} {path}: admin did not reach a handler (status {admin.status})'
+        return method, path, got, problem
+
+    items = [i for i in concrete.items() if i[0] != last]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(probe, items))
+    if last in concrete:
+        results.append(probe((last, concrete[last])))
+    problems = [p for *_, p in results if p]
+    if problems:
+        raise AssertionError('sweep instrument failed:\n  ' + '\n  '.join(problems))
+    return {f'{method} {path}' for method, path, got, _ in results if not got.denied}
+
+
+def _send_path(client, role, method, template, path):
+    if role == 'admin' and (method, path) in client.admin_replies:
+        return client.admin_replies[(method, path)]
+    if is_stream(method, template):
+        outcome = client.probe_sse(role, path)
+    else:
+        response = client.request(role, method, path)
+        outcome = Outcome(response.status_code, is_rbac_denied(response), reached(response))
+    if role == 'admin':
+        client.admin_replies[(method, path)] = outcome
+    return outcome
+
+
 # ---------------------------------------------------------------------------
 # Gateway parameters
 # ---------------------------------------------------------------------------

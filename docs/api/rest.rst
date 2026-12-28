@@ -1070,6 +1070,13 @@ Read and publish data from ROS 2 topics. Item ids follow
 ``GET /api/v1/components/{id}/data/{topic_path}``
    Read specific topic data. Topic path is URL-encoded (``/`` → ``%2F``).
 
+   - **403:** ``insufficient_scope`` for a role whose role list
+     (:ref:`role-lists`) does not name this topic. An entry for a topic is
+     matched against the whole topic path, so ``/apps/x/data/battery`` does not
+     open ``battery/cell/voltage``, and one decision holds for every spelling of
+     the same topic (leading ``/``, ``%2F``, trailing ``/``). The collection
+     ``/apps/x/data`` needs an entry of its own.
+
    **Example:**
 
    .. code-block:: bash
@@ -1088,6 +1095,8 @@ Read and publish data from ROS 2 topics. Item ids follow
      (``invalid-parameter``, fields listed in ``parameters.fields``); nothing
      is published
    - **401:** Unauthorized (when auth enabled)
+   - **403:** ``insufficient_scope`` for a role whose role list does not name
+     this topic, as for ``GET``.
    - **404:** A role with a narrowed role list (:ref:`role-lists`) may only
      address topics in the entity's own data list; any other topic answers
      ``x-medkit-ros2-topic-unavailable``. The same holds for ``GET``.

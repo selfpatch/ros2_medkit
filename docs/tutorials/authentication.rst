@@ -293,8 +293,38 @@ Rules:
   ``operations``, ``configurations``, ``faults``, ``logs``, ``status``,
   ``docs``, and the relations ``components``, ``subareas``, ``contains``,
   ``subcomponents``, ``hosts``, ``depends-on``, ``is-located-on`` and
-  ``belongs-to``. An entry for one resource inside a family
-  (``/apps/x/data/battery``) is not accepted yet.
+  ``belongs-to``.
+* An entry can name one resource after a family or after ``/faults``:
+  ``/apps/battery_monitor/data/battery_state``, ``/areas/navigation/faults/*``,
+  ``/apps/diagnostics/status/restart``, ``/faults/stream``. The resource id is
+  matched whole, and ``*`` in it matches any run of characters, ``/`` included:
+  ``data/battery`` does not open the topic ``battery/cell/voltage``, and
+  ``data/battery*`` opens both. ``*`` is the only special character, so ``.``,
+  ``+`` and ``(`` in a parameter name stand for themselves. A resource ID with a
+  ``/`` in it is accepted only where the route takes several segments (a topic,
+  an operation, the last segment of a parameter name); on a single-segment
+  position such as a fault code the entry can never match and ends the process
+  at start. A resource name
+  that holds ``*`` cannot be granted on its own. The leading ``/`` of a topic
+  is left out of the entry (``/apps/x/data/battery``, not ``data//battery``);
+  an id is compared without a leading or trailing ``/``, so ``battery``,
+  ``/battery`` and ``%2Fbattery`` are one address. An id with a member prefix
+  on an aggregated address (``/components/c/data/app:battery``) is matched on that address with the member
+  prefix as written and the topic after it compared like a bare id, so
+  ``app:battery``, ``app:/battery`` and ``app:%2Fbattery`` are one address.
+* A resource entry covers the resource and its sub-routes: a ``POST`` entry on
+  ``/apps/x/operations/calibrate`` opens ``.../calibrate/executions``, and the
+  ``GET`` and ``DELETE`` entries open ``.../executions/<id>``. It does not open
+  the collection list (``/apps/x/data``), the entity (``/apps/x``) or the
+  entity list (``/apps``): each needs an entry of its own, so a list never
+  shows a resource the role was not given. Literal sub-routes are resources:
+  ``status/restart`` and ``logs/configuration`` can be granted alone, and a
+  ``PUT`` entry on ``/apps/x/status/restart`` does not open ``status/shutdown``.
+  An entry that no route of its method can match at the role's level ends the
+  process at start, for example a ``GET`` entry on ``status/restart``.
+* Granting a route with side effects grants it for that resource: a ``POST``
+  entry on an operation lets the role start it, a ``DELETE`` entry on faults
+  clears them.
 * Order and repetition do not matter.
 * A stronger role is allowed wherever a weaker role is, plus what its own lists
   add. A weaker role gains nothing from a stronger role's entries. A stronger
@@ -366,7 +396,9 @@ Rules:
 Example for three user levels, with a manifest that declares an area
 ``navigation`` and the apps ``battery_monitor`` and ``diagnostics``. The
 operator's ``PUT`` list is empty because an untouched one would be wider than
-its ``GET`` list:
+its ``GET`` list. The operator reads one topic, the faults of one area and the
+operations of one app; it can start those operations and clear single faults of
+the area, but not the whole fault list (``DELETE /areas/navigation/faults``):
 
 .. code-block:: yaml
 
@@ -379,10 +411,13 @@ its ``GET`` list:
        operator:                     # technician: viewer plus this
          GET:
            - "/areas/navigation/faults"
+           - "/apps/battery_monitor/data/battery_state"
            - "/apps/diagnostics/operations"
          POST: ["/apps/diagnostics/operations"]
          PUT: [""]
-         DELETE: [""]
+         DELETE:
+           - "/apps/diagnostics/operations"
+           - "/areas/navigation/faults/*"
        # configurator has no entries: everything its level allows
        # admin takes no entries: everything
 
