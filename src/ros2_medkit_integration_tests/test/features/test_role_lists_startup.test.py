@@ -29,6 +29,7 @@ import pytest
 import requests
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
+from ros2_medkit_test_utils.role_fixtures import TREE_MANIFEST, write_manifest
 from ros2_medkit_test_utils.startup_probe import (
     assert_refused,
     closed_params,
@@ -64,6 +65,7 @@ RULE4 = "entry is above the role's level"
 RULE5 = 'write is wider than read'
 RULE6 = 'list has no effect'
 RULE7 = 'entry form not supported yet'
+RULE8 = 'hybrid discovery fell back to runtime_only'
 RULE9 = 'hide_inaccessible is not available yet'
 RULE10 = 'public route bypasses the role lists'
 
@@ -83,6 +85,10 @@ CG = 'auth.roles.configurator.GET'
 CPUT = 'auth.roles.configurator.PUT'
 PUBLIC = 'auth.public_routes'
 FLAG = 'auth.hide_inaccessible'
+
+HYBRID_BROKEN = {'discovery.mode': 'hybrid', 'discovery.manifest_path': '/nonexistent/m.yaml'}
+HYBRID_GARBAGE = {'discovery.mode': 'hybrid',
+                  'discovery.manifest_path': write_manifest('manifest_version: [unclosed')}
 
 
 def case(name, overrides, phrase, named, env=None, entry=None):
@@ -125,6 +131,9 @@ REFUSED = [
     viewer_get('/**//data', 'empty segment', RULE3),
     viewer_get('/faults/', 'trailing slash', RULE3),
     viewer_get('/api/v1/faults', 'api prefix', RULE3),
+    viewer_get('/apps/x%20y', 'entity id with a bad character', RULE3),
+    viewer_get('/apps/x/', 'entity entry with a trailing slash', RULE3),
+    viewer_get('/areas//data', 'empty id', RULE3),
     viewer_get('faults', 'no leading slash', RULE3),
     viewer_get('/**/**', 'wildcard family', RULE3),
     # rule 4
@@ -137,6 +146,10 @@ REFUSED = [
     case('operator PUT above its level', {OPUT: ['/**/configurations']}, RULE4, OPUT,
          entry='/**/configurations'),
     case('operator DELETE above its level', {ODEL: ['/**/logs']}, RULE4, ODEL, entry='/**/logs'),
+    case('viewer POST on a whole entity', {'auth.roles.viewer.POST': ['/apps/x']}, RULE4,
+         'auth.roles.viewer.POST', entry='/apps/x'),
+    case('operator PUT on an entity configurations', {OPUT: ['/apps/x/configurations']}, RULE4,
+         OPUT, entry='/apps/x/configurations'),
     # rule 5
     case('default write list wider than a narrowed read',
          {OG: ['/**/data'], OPUT: [''], ODEL: ['']}, RULE5, OPOST, entry='/**'),
@@ -147,6 +160,11 @@ REFUSED = [
          {**OPERATOR_READS_DATA, CG: ['/**/logs'], 'auth.roles.configurator.POST': [''],
           CPUT: ['/**/configurations'], 'auth.roles.configurator.DELETE': ['']}, RULE5, CPUT,
          entry='/**/configurations'),
+    case('write list of another app than the read list',
+         {OG: ['/apps/x/operations'], OPOST: ['/apps/y/operations'], OPUT: [''], ODEL: ['']},
+         RULE5, OPOST, entry='/apps/y/operations'),
+    case('default write list wider than a read of one area',
+         {OG: ['/areas/a'], OPOST: [''], ODEL: ['']}, RULE5, OPUT, entry='/**'),
     # rule 6
     case('narrowed list with nothing to narrow', {VG: None, OG: ['/**/data']}, RULE6, OG,
          entry='/**/data'),
@@ -157,10 +175,15 @@ REFUSED = [
     viewer_get('/**/bulk-data', 'non-landed family', RULE7),
     viewer_get('/*/*/triggers', 'non-landed family triggers', RULE7),
     viewer_get('/updates', 'non-landed global', RULE7),
-    viewer_get('/apps/x/data', 'entity-specific entry', RULE7),
-    viewer_get('/areas/navigation', 'whole-entity entry', RULE7),
+    viewer_get('/apps/x/data/battery', 'entity resource entry', RULE7),
+    viewer_get('/apps/x/bulk-data', 'entity non-landed family', RULE7),
+    viewer_get('/areas/*/triggers', 'area non-landed family', RULE7),
     viewer_get('/**/data/battery', 'resource entry', RULE7),
     viewer_get('/faults/stream', 'global resource entry', RULE7),
+    # rule 8
+    case('hybrid with a manifest that does not exist', HYBRID_BROKEN, RULE8, VG),
+    case('hybrid with a manifest that does not parse', HYBRID_GARBAGE, RULE8, VG),
+    case('hybrid without a manifest path', {'discovery.mode': 'hybrid'}, RULE8, VG),
     # rule 9
     case('flag on', {FLAG: True}, RULE9, FLAG),
     # rule 10
@@ -194,6 +217,21 @@ STARTS = [
      {'auth.roles.viewer.GET': ['/faults'], 'auth.roles.operator.GET': ['/**/operations'],
       'auth.roles.operator.POST': ['/**/operations'], 'auth.roles.operator.PUT': [''],
       'auth.roles.operator.DELETE': ['']}, None),
+    ('whole-entity, family and pattern entries',
+     {VG: ['/apps/x/data', '/areas/navigation', '/components/c*', '/*/y', '/apps/*/status']},
+     None),
+    ('operator reads one app and calls its operations',
+     {VG: ['/faults'], OG: ['/apps/diag/operations'], OPOST: ['/apps/diag/operations'],
+      OPUT: [''], ODEL: ['']}, None),
+    ('write of a pattern inside the read of an area',
+     {OG: ['/areas/a'], OPOST: ['/apps/b/operations'], OPUT: [''], ODEL: ['']}, None),
+    ('entry naming an entity that does not exist', {VG: ['/apps/nobody', '/areas/nowhere']}, None),
+    ('hybrid with a manifest that loads and a narrowed list',
+     {'discovery.mode': 'hybrid', 'discovery.manifest_path': write_manifest(TREE_MANIFEST),
+      'discovery.manifest_strict_validation': False}, None),
+    ('hybrid with a broken manifest and no narrowed list', {**HYBRID_BROKEN, VG: None}, None),
+    ('hybrid with a broken manifest and every list at the default',
+     {**HYBRID_BROKEN, VG: ['/**']}, None),
     ('public health', {PUBLIC: ['GET /api/v1/health']}, None),
     ('public version-info', {PUBLIC: ['GET /api/v1/version-info']}, None),
     ('environment forces all over write',

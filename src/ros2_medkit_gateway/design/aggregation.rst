@@ -708,6 +708,19 @@ configuration reset read the owner the same way. The table itself is not
 published for lookups: keyed by ID alone, it cannot say which entity an entry
 belongs to.
 
+The peer prefix is removed from the entity ID segment only: in
+``/api/v1/<type>/<id>/...`` the ``<id>`` of an ``areas``, ``components``,
+``apps`` or ``functions`` route, and only when the merge gave that ID to a peer
+app whose own ID collided with a local one. A peer entity that is really called
+``<peer>__x``, and a resource name that starts with ``<peer>__``, reach the peer
+unchanged.
+
+Role lists (:doc:`role_lists`) are decided before this step, by the gateway the
+client talks to, on its own entity IDs. A request the lists refuse is never
+forwarded, and the peer does not have to carry the same lists. For a narrowed
+role the data routes check the item against the entity's own data list, as this
+gateway holds it, before the request is forwarded.
+
 .. plantuml::
    :caption: Request Routing - Local vs Remote
 

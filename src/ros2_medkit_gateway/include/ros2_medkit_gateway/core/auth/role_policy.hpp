@@ -71,6 +71,8 @@ class RolePolicy {
     AuthRequirement require_auth_for{AuthRequirement::WRITE};  // the level in force
     std::vector<std::string> public_routes;                    // auth.public_routes as configured
     std::string api_prefix;                                    // "/api/v1"
+    bool runtime_only_discovery{false};                        // the discovery mode in force
+    std::string hybrid_fallback_cause;                         // why hybrid fell back to runtime_only, or ""
   };
 
   /// Compiles the lists and applies the startup rules. Throws PolicyConfigError.
@@ -83,7 +85,11 @@ class RolePolicy {
   /// Finds the first route shape of `method` whose pattern matches `path` (with the API prefix).
   Address classify(std::string_view method, std::string_view path) const;
 
-  /// `tree` may be null.
+  /// Notices about entries that are valid but probably not what was meant.
+  const std::vector<std::string> & warnings() const;
+
+  /// `tree` supplies the entity parents for whole-entity entries; without it only the
+  /// addressed entity itself is matched.
   bool allows(UserRole role, std::string_view method, const Address & address,
               const ThreadSafeEntityCache * tree) const;
 
@@ -118,15 +124,16 @@ class RolePolicy {
     bool two_entity{false};
   };
 
-  static constexpr int kRoleCount = 4;
+  struct Context;
 
   const RoleList & list_of(UserRole role, std::string_view method) const;
   Address classify_inner(std::string_view method, std::string_view path, int depth) const;
-  bool covers(const Entry & entry, const Address & address) const;
-  bool covers_any(const RoleList & list, const Address & address) const;
+  bool covers(const Entry & entry, const Address & address, const Context & ctx) const;
+  bool covers_whole_entity(const Entry & entry, const Address & address, const Context & ctx) const;
+  bool covers_any(const RoleList & list, const Address & address, const Context & ctx) const;
   bool admits(UserRole role, const Address & address) const;
-  bool allowed_by_lists(UserRole role, std::string_view method, const Address & address) const;
-  bool grants_cover(UserRole role, std::string_view method, const Address & address) const;
+  bool allowed_by_lists(UserRole role, std::string_view method, const Address & address, const Context & ctx) const;
+  bool grants_cover(UserRole role, std::string_view method, const Address & address, const Context & ctx) const;
   bool can_reach(const Entry & entry, const Shape & shape) const;
   void assign_read_levels();
 
@@ -139,6 +146,7 @@ class RolePolicy {
   std::map<UserRole, std::map<std::string, RoleList>> compiled_;
   std::vector<std::string> entity_families_;  // registered, from the route shapes
   std::vector<std::string> global_families_;  // registered, from the route shapes
+  std::vector<std::string> warnings_;
   bool has_docs_subtree_{false};
   bool any_narrowed_{false};
 };

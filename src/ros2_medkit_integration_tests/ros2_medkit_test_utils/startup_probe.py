@@ -192,11 +192,23 @@ def running_gateway(params, port, env=None, timeout=45.0):
             if time.monotonic() > deadline:
                 raise AssertionError(f'gateway did not answer in {timeout}s')
             time.sleep(0.25)
+        process.medkit_log = log
         yield process
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
         _finish(process, params_file, log, 30 * get_time_scale())
+
+
+def output_so_far(process):
+    """Return what a process started by ``running_gateway`` has logged up to now."""
+    log = process.medkit_log
+    log.flush()
+    position = log.tell()
+    log.seek(0)
+    text = log.read()
+    log.seek(position)
+    return text
 
 
 def assert_refused(case, result, phrase, parameter=None, fatal=1, max_seconds=40.0):

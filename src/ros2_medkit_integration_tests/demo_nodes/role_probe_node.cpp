@@ -16,7 +16,7 @@
  * @file role_probe_node.cpp
  * @brief Fixture for role-list tests: awkward topic names, many parameters, one service.
  *
- * Topics: `data/faults/operations`, and `battery` next to `battery/cell/voltage`.
+ * Topics: `data/faults/operations`, `peer_gateway__probe` and `battery` next to `battery/cell/voltage`.
  * Parameter `param_count` (0 to 5000) declares that many integers `probe_param_<i>`.
  */
 
@@ -47,7 +47,7 @@ class RoleProbeNode : public rclcpp::Node {
       this->declare_parameter("probe_param_" + std::to_string(i), static_cast<int64_t>(i));
     }
 
-    for (const char * topic : {"data/faults/operations", "battery", "battery/cell/voltage"}) {
+    for (const char * topic : {"data/faults/operations", "battery", "battery/cell/voltage", "peer_gateway__probe"}) {
       publishers_.push_back(this->create_publisher<std_msgs::msg::Int32>(topic, 10));
     }
     ping_ = this->create_service<std_srvs::srv::Trigger>(

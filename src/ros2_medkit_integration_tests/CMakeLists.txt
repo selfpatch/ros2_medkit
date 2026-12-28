@@ -326,7 +326,9 @@ if(BUILD_TESTING)
     test_execution_follow_up_after_server_gone
     test_peer_member_operation_ids
     test_forwarded_goal_after_member_left
-    test_discovered_peer_slots)
+    test_discovered_peer_slots
+    test_role_lists_churn
+    test_role_lists_aggregation)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # Tests whose gateways browse or announce over mDNS bind UDP 5353. Their wrappers

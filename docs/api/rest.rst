@@ -1088,6 +1088,9 @@ Read and publish data from ROS 2 topics. Item ids follow
      (``invalid-parameter``, fields listed in ``parameters.fields``); nothing
      is published
    - **401:** Unauthorized (when auth enabled)
+   - **404:** A role with a narrowed role list (:ref:`role-lists`) may only
+     address topics in the entity's own data list; any other topic answers
+     ``x-medkit-ros2-topic-unavailable``. The same holds for ``GET``.
 
    **Example:**
 

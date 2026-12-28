@@ -423,12 +423,15 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
     return result;
   }
 
+  // The router serves `<route>/` as `<route>`; the table and the policy see the path without the slash.
+  const bool one_trailing_slash = path.size() > 1 && path.back() == '/' && path[path.size() - 2] != '/';
+  const std::string table_path = one_trailing_slash ? path.substr(0, path.size() - 1) : path;
   const auto & permissions = it->second;
-  std::string permission_key = method + ":" + path;
+  std::string permission_key = method + ":" + table_path;
 
   // Check exact match first
   if (permissions.count(permission_key) > 0) {
-    return apply_role_policy(role, method, path);
+    return apply_role_policy(role, method, table_path);
   }
 
   // Check wildcard patterns
@@ -448,8 +451,8 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
     }
 
     // Check path pattern
-    if (matches_path(pattern_path, path)) {
-      return apply_role_policy(role, method, path);
+    if (matches_path(pattern_path, table_path)) {
+      return apply_role_policy(role, method, table_path);
     }
   }
 

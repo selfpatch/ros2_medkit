@@ -233,6 +233,24 @@ def fill_template(template, bindings):
     return ''.join(out)
 
 
+ALLOWED, UNAUTHORIZED, DENIED = 'allowed', 'unauthorized', 'denied'
+
+
+def rbac_outcome(client, role, method, path, **kwargs):
+    """Classify one request as ``ALLOWED``, ``UNAUTHORIZED`` (401) or ``DENIED`` by RBAC.
+
+    ``role`` None sends no credential. A write without a body gets ``{}``.
+    """
+    kwargs.setdefault('timeout', 15)
+    kwargs.setdefault('headers', {} if role is None else client.headers(role))
+    if method in ('POST', 'PUT') and 'json' not in kwargs and 'data' not in kwargs:
+        kwargs['json'] = {}
+    response = requests.request(method, f'{client.base}{path}', **kwargs)
+    if response.status_code == 401:
+        return UNAUTHORIZED
+    return DENIED if is_rbac_denied(response) else ALLOWED
+
+
 # ---------------------------------------------------------------------------
 # Route sweeps
 # ---------------------------------------------------------------------------

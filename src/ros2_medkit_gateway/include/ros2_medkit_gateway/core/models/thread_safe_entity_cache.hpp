@@ -33,6 +33,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace ros2_medkit_gateway {
@@ -426,6 +427,13 @@ class ThreadSafeEntityCache {
    * @return Vector of Area IDs (empty if area not found or no subareas)
    */
   std::vector<std::string> get_subareas(const std::string & area_id) const;
+
+  /// The entity and every entity above it, read under one shared lock. A parent is followed
+  /// only when it exists in the cache: an app's component, a component's area and parent
+  /// component, an area's parent area. Each (type, id) is visited once, so a cycle ends.
+  /// The first element is the entity itself, even when it is not in the cache.
+  std::vector<std::pair<SovdEntityType, std::string>> get_lineage(SovdEntityType type,
+                                                                  const std::string & entity_id) const;
 
   /// Entity ids that contribute the resources of `entity_id`.
   ///

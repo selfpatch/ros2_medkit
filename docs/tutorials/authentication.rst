@@ -282,11 +282,19 @@ Rules:
   itself (``/apps/x``), the entity lists (``/apps``) or other families.
   ``/**/docs`` opens ``GET <entity>/docs`` for every entity. A request for
   ``<address>/docs`` is allowed whenever ``GET <address>`` is.
+* An entry can name entities. The first segment is the type (``areas``,
+  ``components``, ``apps``, ``functions`` or ``*`` for any), the second an id
+  pattern in which ``*`` matches any run of characters. ``/apps/diagnostics``
+  is a whole entity. ``/apps/diagnostics/operations`` is one family of it.
+  ``/apps/*`` is every app and also the app list. ``/components/engine*`` is
+  every component whose id starts with ``engine``. An id holds letters,
+  digits, ``_``, ``-`` and ``*``.
 * Families a list can name: ``data``, ``data-categories``, ``data-groups``,
   ``operations``, ``configurations``, ``faults``, ``logs``, ``status``,
   ``docs``, and the relations ``components``, ``subareas``, ``contains``,
   ``subcomponents``, ``hosts``, ``depends-on``, ``is-located-on`` and
-  ``belongs-to``. Entries for one entity or one resource are not accepted yet.
+  ``belongs-to``. An entry for one resource inside a family
+  (``/apps/x/data/battery``) is not accepted yet.
 * Order and repetition do not matter.
 * A stronger role is allowed wherever a weaker role is, plus what its own lists
   add. A weaker role gains nothing from a stronger role's entries. A stronger
@@ -294,10 +302,35 @@ Rules:
   one is narrowed. What a weaker role contributes is what it can actually do:
   ``viewer`` has no ``POST`` route, so its ``POST`` list gives ``operator``
   nothing.
+* A whole-entity entry covers the entity, its families listed above, and every
+  entity below it: an area covers its sub-areas and components, a component
+  covers its sub-components and apps. The gateway walks up from the requested
+  entity through its area, its component and its parent component on each
+  request, so an entity that appears later is covered from its first request.
+  A parent that is not a known entity grants nothing, and a loop in the parents
+  ends the walk. A function does not cover the apps it hosts. A family entry
+  covers that family of the matching entities only, not the entities below.
+* Aggregated addresses are addresses of their own. A parameter, operation or
+  topic granted on an app is not granted through that app's component, area or
+  function, with or without the ``<app>:`` prefix of the id, until an entry
+  covers that address.
+* Data is bound to the entity for a narrowed role. ``GET`` and ``PUT`` on
+  ``/<entity>/data/<id>`` serve only a topic that is in the data list of the
+  entity of the route's type (an app and a component can share an id),  whatever the topic's spelling (leading ``/``, ``%2F``). Any other topic
+  answers 404 ``x-medkit-ros2-topic-unavailable``, before the request is
+  forwarded to a peer. Without this a granted app would be a door to every
+  topic on the graph. In ``manifest_only`` discovery an entity's data list is
+  empty, so a narrowed role reads no data there; use ``hybrid``. A role at its default lists, and a gateway with
+  authentication off, are not bound. A plugin entity's provider decides what
+  its entity serves.
 * A write needs read. A ``POST``, ``PUT`` or ``DELETE`` list may not reach a
   route that the role's ``GET`` lists do not grant, and the default ``["/**"]``
   is not exempt: with a narrowed ``GET`` and an untouched ``PUT`` the role would
   keep every ``PUT`` its level allows. Set such a list to ``[""]`` or narrow it.
+  At start the gateway compares entries without seeing the entity tree, so a
+  whole-entity ``GET`` entry on an area or a component is taken to possibly
+  cover any entity below it. On each request a narrowed role's write is allowed
+  only on an address its ``GET`` grants cover at that moment.
 * A narrowed role is refused on every address of that method that no entry
   covers, whatever the route would have answered, and before the request body
   is read. The refusal is HTTP 403 with the OAuth2 body ``insufficient_scope``.
@@ -314,8 +347,44 @@ Rules:
   fault triggers, locks, scripts, bulk data or updates at all: those families
   are closed to lists until they can be granted safely. A role at its default
   list keeps them.
-* The built-in table refuses a trailing ``/`` for every role but ``admin``, with
-  or without lists.
+* A trailing ``/`` is authorized exactly like the same path without it.
+* The gateway the client talks to takes the decision, on its own entity ids,
+  before it forwards anything. A request it refuses does not reach a peer, and
+  the peer does not have to carry the same lists. A narrowed role reaches an
+  entity of a peer only as far as the entity's data, operations and
+  configurations that the peer reported to this gateway.
+* In ``runtime_only`` discovery an app id is the bare node name and can move to
+  another node, and there are no areas. The gateway logs one warning at start
+  for each entry that names an app, and for each area entry, the wildcard
+  ``/areas/*`` included. The host component covers the
+  apps only while ``discovery.runtime.default_component.enabled`` is true.
+  Entries for areas, sub-components and functions need a manifest
+  (``manifest_only`` or ``hybrid``). A narrowed list with ``hybrid`` discovery
+  that fell back to ``runtime_only`` (the manifest is missing or does not load)
+  stops the gateway at start.
+
+Example for three user levels, with a manifest that declares an area
+``navigation`` and the apps ``battery_monitor`` and ``diagnostics``. The
+operator's ``PUT`` list is empty because an untouched one would be wider than
+its ``GET`` list:
+
+.. code-block:: yaml
+
+   auth:
+     enabled: true
+     require_auth_for: "all"
+     roles:
+       viewer:                       # sees the global fault list, nothing else
+         GET: ["/faults"]
+       operator:                     # technician: viewer plus this
+         GET:
+           - "/areas/navigation/faults"
+           - "/apps/diagnostics/operations"
+         POST: ["/apps/diagnostics/operations"]
+         PUT: [""]
+         DELETE: [""]
+       # configurator has no entries: everything its level allows
+       # admin takes no entries: everything
 
 Anything the gateway cannot honour ends the process at start, with one line
 that names the parameter and the entry. The list of messages is in

@@ -837,6 +837,13 @@ The ``scripts.scripts_dir`` parameter must be set for the scripts subsystem to
 initialize, even when using a plugin backend. The plugin replaces how scripts are
 stored and executed, but the subsystem must be enabled first.
 
+.. note::
+
+   Role lists (:ref:`role-lists`) decide whether a request reaches a plugin
+   entity before the provider is called. For a narrowed role the gateway does
+   not check the data item against a list of its own for a plugin entity: the
+   provider receives the entity id and decides what that entity serves.
+
 Per-Entity Provider Example (DataProvider)
 -------------------------------------------
 
