@@ -446,6 +446,28 @@ ros2_medkit_gateway:
       #   public_routes: ["GET /api/v1/health"]
       public_routes: [""]
 
+      # Per-role lists that narrow what a built-in role may call. A role is
+      # still limited by the table above; a list can only take access away.
+      # Keys: auth.roles.<viewer|operator|configurator>.<GET|POST|PUT|DELETE>,
+      # each a list of addresses relative to /api/v1. Absent means ["/**"], all
+      # the role's level allows. [""] closes that method for the role. admin
+      # takes no list. Needs auth.enabled true and require_auth_for "all".
+      # Accepted entries: "/**", "/faults", "/**/<family>" and "/*/*/<family>".
+      # A write list must not reach beyond what the role can read.
+      #
+      #   roles:
+      #     viewer:
+      #       GET: ["/faults"]
+      #     operator:
+      #       GET: ["/**/operations"]
+      #       POST: ["/**/operations"]
+      #       PUT: [""]
+      #       DELETE: [""]
+      #
+      # hide_inaccessible must stay false: the gateway refuses to start with it
+      # true, because filtering responses to a role's view is not available yet.
+      hide_inaccessible: false
+
     # Bulk Data Storage Configuration
     # Controls where uploaded bulk data files are stored and size limits
     bulk_data:

@@ -30,6 +30,12 @@
 
 namespace ros2_medkit_gateway {
 
+class ThreadSafeEntityCache;
+
+namespace auth {
+class RolePolicy;
+}  // namespace auth
+
 /**
  * @brief Manages authentication and authorization for the gateway
  *
@@ -141,6 +147,18 @@ class AuthManager {
    * @param permissions Entries to add, keyed by role
    */
   void add_route_permissions(const RoutePermissions & permissions);
+
+  /**
+   * @brief Install the per-role lists `check_authorization` asks after the built-in table.
+   *
+   * Called once before the server starts listening. The policy only narrows:
+   * a request the built-in table refuses is refused whatever the lists say.
+   * @param tree Entity tree the policy reads, or null. Not owned.
+   */
+  void set_role_policy(std::shared_ptr<const auth::RolePolicy> policy, const ThreadSafeEntityCache * tree);
+
+  /// The installed policy, or null until `set_role_policy` runs.
+  const auth::RolePolicy * role_policy() const;
 
   /**
    * @brief Check if authentication is required for a request
@@ -317,6 +335,12 @@ class AuthManager {
   // add_route_permissions() before the server starts listening. Empty until
   // then, and an empty set authorizes nothing - see add_route_permissions().
   RoutePermissions permissions_;
+
+  std::shared_ptr<const auth::RolePolicy> role_policy_;
+  const ThreadSafeEntityCache * role_tree_{nullptr};
+
+  // The role lists, asked once the built-in table has allowed the request.
+  AuthorizationResult apply_role_policy(UserRole role, const std::string & method, const std::string & path) const;
 
   // Auth requirement policy (created from config)
   std::unique_ptr<IAuthRequirementPolicy> auth_policy_;

@@ -714,6 +714,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_bind_address gateway_core)
   medkit_test_needs_no_domain(test_bind_address)
 
+  # Role list grammar, matching and startup rules (gateway_core only)
+  medkit_add_gtest(test_role_policy test/test_role_policy.cpp)
+  target_link_libraries(test_role_policy gateway_core)
+  medkit_test_needs_no_domain(test_role_policy)
+
   # Add data access manager tests
   medkit_add_gtest(test_data_access_manager test/test_data_access_manager.cpp)
   target_link_libraries(test_data_access_manager gateway_ros2)

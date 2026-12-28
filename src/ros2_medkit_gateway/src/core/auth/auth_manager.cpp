@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 
 #include <jwt-cpp/jwt.h>
 #include <openssl/crypto.h>
@@ -25,9 +26,9 @@
 #include <iomanip>
 #include <limits>
 #include <random>
-#include <regex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -383,6 +384,30 @@ void AuthManager::add_route_permissions(const RoutePermissions & permissions) {
   }
 }
 
+void AuthManager::set_role_policy(std::shared_ptr<const auth::RolePolicy> policy, const ThreadSafeEntityCache * tree) {
+  role_policy_ = std::move(policy);
+  role_tree_ = tree;
+}
+
+const auth::RolePolicy * AuthManager::role_policy() const {
+  return role_policy_.get();
+}
+
+AuthorizationResult AuthManager::apply_role_policy(UserRole role, const std::string & method,
+                                                   const std::string & path) const {
+  AuthorizationResult result;
+  result.authorized = true;
+  if (role_policy_ == nullptr || role_policy_->is_default()) {
+    return result;
+  }
+  if (!role_policy_->allows(role, method, role_policy_->classify(method, path), role_tree_)) {
+    result.authorized = false;
+    result.error = "Insufficient permissions";
+    result.required_permission = method + ":" + path;
+  }
+  return result;
+}
+
 AuthorizationResult AuthManager::check_authorization(UserRole role, const std::string & method,
                                                      const std::string & path) const {
   AuthorizationResult result;
@@ -403,8 +428,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
   // Check exact match first
   if (permissions.count(permission_key) > 0) {
-    result.authorized = true;
-    return result;
+    return apply_role_policy(role, method, path);
   }
 
   // Check wildcard patterns
@@ -425,8 +449,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
     // Check path pattern
     if (matches_path(pattern_path, path)) {
-      result.authorized = true;
-      return result;
+      return apply_role_policy(role, method, path);
     }
   }
 
@@ -765,54 +788,37 @@ bool AuthManager::matches_path(const std::string & pattern, const std::string & 
     return true;
   }
 
-  // Convert pattern to regex
-  std::string regex_pattern;
-  regex_pattern.reserve(pattern.size() * 2);
-
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    char c = pattern[i];
-    if (c == '*') {
-      // Check for ** (multi-segment wildcard)
-      if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
-        regex_pattern += ".*";  // Match anything including slashes
-        ++i;                    // Skip the second *
-      } else {
-        regex_pattern += "[^/]+";  // Match any non-slash characters (single segment)
+  const size_t first = pattern.find('*');
+  if (first == std::string::npos || path.compare(0, first, pattern, 0, first) != 0) {
+    return false;
+  }
+  // reached[i]: the pattern read so far matches the first i characters of `rest`. One pass per
+  // pattern character, so no path makes the match backtrack.
+  const std::string_view rest = std::string_view(path).substr(first);
+  std::string reached(rest.size() + 1, '\0');
+  reached[0] = '\1';
+  for (size_t p = first; p < pattern.size(); ++p) {
+    if (pattern[p] != '*') {
+      for (size_t i = rest.size(); i > 0; --i) {
+        reached[i] = reached[i - 1] != '\0' && rest[i - 1] == pattern[p] ? '\1' : '\0';
+      }
+      reached[0] = '\0';
+    } else if (p + 1 < pattern.size() && pattern[p + 1] == '*') {
+      ++p;
+      for (size_t i = 1; i <= rest.size(); ++i) {
+        const bool line_end = rest[i - 1] == '\n' || rest[i - 1] == '\r';
+        reached[i] = reached[i] != '\0' || (reached[i - 1] != '\0' && !line_end) ? '\1' : '\0';
       }
     } else {
-      switch (c) {
-        case '.':
-        case '[':
-        case ']':
-        case '(':
-        case ')':
-        case '{':
-        case '}':
-        case '\\':
-        case '^':
-        case '$':
-        case '|':
-        case '?':
-        case '+':
-          regex_pattern += '\\';
-          regex_pattern += c;
-          break;
-        default:
-          regex_pattern += c;
+      bool inside = false;  // at least one character of the segment is taken
+      for (size_t i = 0; i <= rest.size(); ++i) {
+        const bool before = i > 0 && rest[i - 1] != '/' && inside;
+        inside = before || reached[i] != '\0';
+        reached[i] = before ? '\1' : '\0';
       }
     }
   }
-
-  // Anchor the pattern
-  regex_pattern = "^" + regex_pattern + "$";
-
-  try {
-    std::regex compiled(regex_pattern);
-    return std::regex_match(path, compiled);
-  } catch (const std::regex_error &) {
-    // If regex compilation fails, treat as non-match
-    return false;
-  }
+  return reached[rest.size()] != '\0';
 }
 
 tl::expected<int64_t, int64_t> AuthManager::store_refresh_token(const std::string & token_id,

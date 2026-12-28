@@ -150,6 +150,16 @@ focuses on one area of functionality and launches only the nodes it needs.
      - Rosbag snapshot capture
    * - ``test_discovery_heuristic``
      - Heuristic app naming from node graph
+   * - ``test_role_lists_defaults``
+     - No role lists, and every list set to ``/**``, behave as before
+   * - ``test_role_lists_startup``
+     - Each role list rule that stops the gateway at start, and configurations that start
+   * - ``test_role_lists_access``
+     - Per-role lists decide which routes a role reaches, checked against every registered route
+   * - ``test_role_lists_families``
+     - Family entries, inheritance and the write-needs-read rule, checked against every registered route
+   * - ``test_role_lists_order``
+     - Entry order and repetition change nothing; the two entity wildcards agree
 
 Scenario Tests
 ~~~~~~~~~~~~~~

@@ -85,6 +85,12 @@ segment; an operation id with ``/`` is held only by the per-client limit.
 for example a liveness probe, write ``public_routes: ["GET /api/v1/health"]``; a caller
 without a token then gets the reduced health body.
 
+**Role lists narrow a role further, and need ``require_auth_for: "all"``.**
+``auth.roles.<role>.<METHOD>`` takes access away from ``viewer``, ``operator``
+or ``configurator``; the built-in table stays the ceiling and ``admin`` is never
+subject to the lists. With a narrowed list ``auth.public_routes`` may name only
+``/``, ``/health`` and ``/version-info``. See :doc:`role_lists`.
+
 Credential and certificate provisioning
 ----------------------------------------
 

@@ -245,6 +245,82 @@ change to how the system is configured. Tearing an entity down
 (``PUT /{entity}/status/shutdown`` and ``force-shutdown``) is ``configurator``,
 while bringing one up or restarting it is ``operator``.
 
+.. _role-lists:
+
+Narrowing a role with lists
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The table above is the ceiling. Three roles, ``viewer``, ``operator`` and
+``configurator``, can be narrowed with one list per HTTP method:
+``auth.roles.<role>.<METHOD>`` for ``GET``, ``POST``, ``PUT`` and ``DELETE``.
+A list can only take access away. ``admin`` takes no list and is never
+subject to them.
+
+.. code-block:: yaml
+
+   auth:
+     enabled: true
+     require_auth_for: "all"
+     roles:
+       viewer:
+         GET: ["/faults"]              # the global fault list, nothing else
+       operator:
+         GET: ["/**/operations"]       # plus operations on every entity
+         POST: ["/**/operations"]      # start them
+         PUT: [""]                     # no data writes
+         DELETE: [""]                  # no execution cleanup
+
+Rules:
+
+* A list that is absent, or ``["/**"]``, allows everything the role's level
+  allows. ``[""]`` (how a ROS 2 YAML file writes an empty sequence) allows
+  nothing for that method.
+* An entry is an address relative to ``/api/v1``. ``/faults`` is the global
+  fault list and ``/faults/stream``. ``/**/data`` and ``/*/*/data`` mean the
+  same: the ``data`` family of every area, component, app and function, the
+  collection and everything under it. A family entry does not open the entity
+  itself (``/apps/x``), the entity lists (``/apps``) or other families.
+  ``/**/docs`` opens ``GET <entity>/docs`` for every entity. A request for
+  ``<address>/docs`` is allowed whenever ``GET <address>`` is.
+* Families a list can name: ``data``, ``data-categories``, ``data-groups``,
+  ``operations``, ``configurations``, ``faults``, ``logs``, ``status``,
+  ``docs``, and the relations ``components``, ``subareas``, ``contains``,
+  ``subcomponents``, ``hosts``, ``depends-on``, ``is-located-on`` and
+  ``belongs-to``. Entries for one entity or one resource are not accepted yet.
+* Order and repetition do not matter.
+* A stronger role is allowed wherever a weaker role is, plus what its own lists
+  add. A weaker role gains nothing from a stronger role's entries. A stronger
+  role left at its defaults keeps everything its level allows while a weaker
+  one is narrowed. What a weaker role contributes is what it can actually do:
+  ``viewer`` has no ``POST`` route, so its ``POST`` list gives ``operator``
+  nothing.
+* A write needs read. A ``POST``, ``PUT`` or ``DELETE`` list may not reach a
+  route that the role's ``GET`` lists do not grant, and the default ``["/**"]``
+  is not exempt: with a narrowed ``GET`` and an untouched ``PUT`` the role would
+  keep every ``PUT`` its level allows. Set such a list to ``[""]`` or narrow it.
+* A narrowed role is refused on every address of that method that no entry
+  covers, whatever the route would have answered, and before the request body
+  is read. The refusal is HTTP 403 with the OAuth2 body ``insufficient_scope``.
+* Always allowed, whatever the lists say: ``/``, ``/health``, ``/version-info``,
+  the main ``/docs`` and ``/auth/*``. ``HEAD``, ``PATCH`` and ``OPTIONS``
+  requests are not touched by lists.
+* Lists need every request to be authenticated: ``auth.enabled`` true and
+  ``require_auth_for: "all"`` in force. The environment is taken into account,
+  so ``MEDKIT_JWT_SECRET`` forcing ``all`` over a ``write`` parameter starts.
+  With a narrowed list ``auth.public_routes`` may name only ``/``, ``/health``
+  and ``/version-info``; ``GET /api/v1/health`` for a container probe is the
+  intended case.
+* In this delivery a narrowed role cannot use cyclic subscriptions, triggers,
+  fault triggers, locks, scripts, bulk data or updates at all: those families
+  are closed to lists until they can be granted safely. A role at its default
+  list keeps them.
+* The built-in table refuses a trailing ``/`` for every role but ``admin``, with
+  or without lists.
+
+Anything the gateway cannot honour ends the process at start, with one line
+that names the parameter and the entry. The list of messages is in
+:ref:`role-list-refusals`.
+
 Where the table comes from
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

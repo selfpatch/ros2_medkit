@@ -248,6 +248,11 @@ Check your role has the required permission:
 - ``configurator`` - Operator + configurations
 - ``admin`` - Full access
 
+If the role should reach the route, check ``auth.roles.<role>.<METHOD>`` too: a
+list narrows the role below its built-in level, and the refusal looks the same
+(HTTP 403, ``insufficient_scope``). A gateway that exits at start with a line
+naming ``auth.roles`` has a list it cannot honour; see :ref:`role-list-refusals`.
+
 **Token refresh fails**
 
 A refresh answers with the same refresh token, which is reused until it
