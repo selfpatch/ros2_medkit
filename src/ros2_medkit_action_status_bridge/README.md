@@ -118,7 +118,7 @@ common case):
   produces a raise+heal per cycle as normal.
 - *Vanish during an outage:* if a still-failed action disappears from the graph
   (its state is dropped, so it cannot be retried) at the exact moment the service
-  is undiscovered, its heal cannot be delivered and the fault may remain active
+  is undiscovered, the bridge sends no heal and the fault may remain active
   in the FaultManager. This is logged as a warning rather than dropped silently.
 - *Latched historical fault at startup:* a goal that aborted before the bridge
   existed delivers its latched status on first subscribe; its freeze-frame

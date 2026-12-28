@@ -294,9 +294,9 @@ Reports a new fault or updates an existing one.
 - **Request queue**: Holds ``report_fault_queue_depth`` requests (default 100) until the executor
   reads them. The default service QoS holds 10. A reporter has one request in flight per fault code,
   so one reporter can fill the queue alone. Past the depth the middleware drops requests without an
-  answer. FaultReporter sends a dropped request again. graph_watchdog and the gateway's fault
-  triggers report again on their next tick while the condition holds. The OPC UA plugin reports
-  once per alarm transition, so for it a dropped report is lost.
+  answer. FaultReporter sends a dropped request again until it is answered. graph_watchdog and the
+  gateway's fault triggers report again on their next tick while the condition holds. The OPC UA
+  plugin reports once per alarm transition, so for it a dropped report is lost.
 - **Deferred answer**: A valid report goes to the ``ReportWriter`` (see `Report Writer`_) and is
   answered after its commit. At most ``report_fault_queue_depth`` distinct reports wait; one past
   that gets no answer and its reporter sends it again.

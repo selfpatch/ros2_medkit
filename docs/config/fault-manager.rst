@@ -235,6 +235,8 @@ a later read.
 Known limits:
 
 - An answer lost in flight counts once more: the reporter sends a report that is already stored.
+  This can happen just after a start: the node can get a request before it has discovered the
+  reporter that waits for the answer (``failed to send response`` in the log).
 - A resend of one record that crosses a ``ClearFault`` of another record of its code counts once
   more: the clear's record is known only when it runs, so it ends the merges of every record of
   its code.
@@ -414,7 +416,9 @@ requests that can arrive at once: a FaultReporter has one request in flight per 
 the OPC UA plugin sends up to 256 buffered reports at once when the fault manager becomes
 reachable.
 
-- ``FaultReporter`` sends a dropped report again after ``ack_timeout_sec``.
+- ``FaultReporter`` sends a dropped report again after ``ack_timeout_sec``, then with waits that grow
+  to ``max_backoff_sec``, until it is answered. Reports made while no fault manager runs wait in
+  the reporter; see the ``ros2_medkit_fault_reporter`` README.
 - graph_watchdog and the gateway's fault triggers report again on their next tick while the
   condition holds.
 - The OPC UA plugin reports once per alarm transition, so a dropped report is lost.

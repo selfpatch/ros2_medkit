@@ -151,6 +151,12 @@ To report faults from your nodes, use the ``ros2_medkit_fault_reporter`` package
    Use ``ros2 service call /fault_manager/clear_fault`` or the REST API
    ``DELETE /api/v1/components/{id}/faults/{fault_code}``.
 
+The reporter keeps a report until the fault manager answers it, also while no fault manager runs.
+Restart the fault manager automatically, for example with ``respawn=True`` on its launch ``Node``: the
+launch files of this repository do not. Report a fault when it starts, not on every loop: reports of
+``SEVERITY_ERROR`` and above pass the local filter every time and fill the queue of the reporter while
+the fault manager is away.
+
 **Fault severity levels:**
 
 - ``Fault::SEVERITY_INFO`` - Informational, no action required

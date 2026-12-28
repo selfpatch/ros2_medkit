@@ -190,8 +190,10 @@ sends on its SSE stream.
 
 While the reporter does not see the fault manager service (it is starting or
 restarting), or drops the PASSED because ``fault_reporter.delivery.max_pending``
-of its reports already wait, the bridge keeps the code and sends its PASSED at a
-later check. A heal check never evicts the reporter of a node that still logs.
+of its reports already wait and none of them is a repeat, the bridge keeps the code
+and sends its PASSED at a later check. A FAILED reported meanwhile waits in the
+reporter and is sent when the fault manager is back. A heal check never evicts the
+reporter of a node that still logs.
 The bridge keeps the codes it waits on in memory only: if the bridge itself
 restarts, a fault whose line stopped before the restart gets no PASSED and stays
 ``CONFIRMED`` until it is cleared or its line comes back and goes quiet again.

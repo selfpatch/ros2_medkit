@@ -367,9 +367,9 @@ size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
       continue;
     }
     auto * reporter = reporter_for(it->second.source_id, /*touch=*/false);
-    // The reporter drops a report while it does not see the fault manager
-    // service (it is starting or restarting). Keep the code; the next pass
-    // sends its PASSED.
+    // While the fault manager is away (it is starting or restarting) the code
+    // stays here, not in the reporter's queue: a line that comes back meanwhile
+    // makes the heal wrong. A pass after its return sends the PASSED.
     if (!reporter->is_service_ready()) {
       ++it;
       continue;
@@ -379,8 +379,8 @@ size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
     // its first forward within the window it forwards every call. This also
     // clears the filter's counts for the code, so a WARN line that comes back
     // is counted from zero again. The reporter drops the PASSED when
-    // max_pending of its reports already wait: keep the code then, the next
-    // pass sends it again.
+    // max_pending of its reports already wait and none of them is a repeat:
+    // keep the code then, the next pass sends it again.
     if (!reporter->report_passed_unfiltered(fault_code)) {
       ++it;
       continue;

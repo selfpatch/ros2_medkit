@@ -141,7 +141,9 @@ logged for that many seconds:
   `default_threshold` of them come within the window.
 - While the reporter does not see the FaultManager service (it is starting or
   restarting), or drops the PASSED because `max_pending` of its reports already
-  wait, the code is kept and its PASSED is sent at a later check.
+  wait and none of them is a repeat, the code is kept and its PASSED is sent at a
+  later check. A FAILED reported meanwhile waits in the reporter and is sent when
+  the FaultManager is back.
 - A heal check never evicts a reporter: when the node's reporter was evicted
   (`max_tracked_nodes`), a new one is added at the least-recently-used end and
   the map stays over the cap until the next node that logs is added.

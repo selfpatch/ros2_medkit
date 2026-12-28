@@ -87,6 +87,12 @@ The bridge keeps one `FaultReporter` per active source so local filtering remain
 isolated by source. `max_tracked_sources` bounds this cache with least-recently-used
 eviction; values below `1` are clamped to `1`.
 
+While the FaultManager is away the reports wait in the reporter of their source. A diagnostic is
+published again and again while its condition lasts, and each ERROR of it is one report, so a long
+absence fills the queue (`fault_reporter.delivery.max_pending`, 1024) with repeats. The oldest
+repeats are dropped then; the last state of every fault code is kept. See the
+`ros2_medkit_fault_reporter` README.
+
 ## Launch
 
 ```bash
