@@ -2506,6 +2506,7 @@ class SlowSnapshotRosbagTest : public FaultEventPublishingTest {
 // moment of the fault by then.
 TEST_F(SlowSnapshotRosbagTest, TheRecordingDoesNotWaitForTheSnapshot) {
   std::vector<rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr> silent;
+  silent.reserve(silent_topics_.size());
   for (const auto & topic : silent_topics_) {
     silent.push_back(test_node_->create_publisher<std_msgs::msg::Float64>(topic, rclcpp::QoS(10)));
   }

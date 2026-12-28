@@ -1212,7 +1212,7 @@ void RosbagCapture::write_latched(const BufferedMessage & sample, int64_t timest
 }
 
 void RosbagCapture::retain_latched(const BufferedMessage & sample) {
-  const auto drop = [this](std::deque<BufferedMessage>::iterator it) {
+  const auto drop = [this](const std::deque<BufferedMessage>::iterator & it) {
     latched_bytes_ -= it->serialized_data->size();
     return latched_samples_.erase(it);
   };
