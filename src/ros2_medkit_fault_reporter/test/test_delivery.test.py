@@ -503,6 +503,57 @@ class TestDelivery(unittest.TestCase):
                 manager.stop()
             self.node.destroy_client(lister)
 
+    def test_an_attempt_cut_off_by_the_manager_is_not_counted(self):
+        """With max_attempts 2 the next manager gets 2 attempts after one the last one took."""
+        name = 'fm_cut_off'
+        wait = 2.0 * time_scale()  # outlasts the stop of the first server
+        first = Silent(name)
+        second = None
+        probe = Probe(mode='stalled', count=1, prefix='CUT', fence='true',
+                      service=f'/{name}/report_fault',
+                      fault_reporter__delivery__ack_timeout_sec=wait,
+                      fault_reporter__delivery__max_backoff_sec=wait,
+                      fault_reporter__delivery__max_attempts=2)
+        try:
+            first.wait_taken(['CUT_0'])
+            first.stop()
+            probe.wait_for(lambda line: WAITING in line)
+            self.assertEqual(first.taken('CUT_0'), 1)
+            second = Silent(name)
+            probe.wait_for(lambda line: 'after 2 attempts, dropping the report' in line)
+            # The fence goes out after the last attempt: the server has taken them all.
+            second.wait_taken(['CUT_FENCE_0'])
+            self.assertEqual(second.taken('CUT_0'), 2)
+        finally:
+            probe.stop()
+            first.stop()
+            if second is not None:
+                second.stop()
+
+    def test_waiting_codes_are_spread_over_the_ack_timeout(self):
+        """A manager that appears gets the waiting codes over ack_timeout_sec, not all at once."""
+        count, name, wait = 30, 'fm_spread', 2.0
+        codes = [f'SPREAD_{i}' for i in range(count)]
+        server = None
+        probe = Probe(mode='stalled', count=count, reporters=1, prefix='SPREAD',
+                      wait_service='false', service=f'/{name}/report_fault',
+                      fault_reporter__delivery__ack_timeout_sec=wait)
+        try:
+            probe.wait_for(lambda line: line == f'REPORTED pending={count}')
+            server = Silent(name, answer=True)
+            probe.wait_for(lambda line: line == 'PENDING 0')
+            server.wait_taken(codes)
+            back = probe.wait_for_line(lambda line: BACK in line, 1.0).at
+            taken = sorted(server.wait_for_line(f'^TAKEN {code}$', 1.0).at - back
+                           for code in codes)
+            # The timer of 0.5 s sends what is due: 30 random times do not fall into one period.
+            self.assertGreater(taken[-1] - taken[0], 0.4, taken)
+            self.assertLess(taken[-1], wait + 0.5 + 1.0 * time_scale(), taken)
+        finally:
+            probe.stop()
+            if server is not None:
+                server.stop()
+
     def test_a_long_ack_timeout_does_not_hide_a_new_manager(self):
         """With ack_timeout_sec 60 the reporter still sees a new manager within seconds."""
         name = 'fm_seen'
