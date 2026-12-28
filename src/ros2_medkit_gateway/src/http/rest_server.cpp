@@ -1795,6 +1795,8 @@ void RESTServer::setup_routes() {
           .summary(std::string("Create cyclic subscription for ") + et.singular)
           .description(std::string("Creates a new cyclic data subscription for this ") + et.singular + ".")
           .success_description("Subscription created")
+          // CyclicSubscriptionHandlers::post_subscription -> validate_lock_access("cyclic-subscriptions").
+          .lock_guarded()
           // CyclicSubscriptionHandlers::post_subscription answers 503 when the
           // subscription manager or the event source refuses. The recorder
           // cannot reach it: both accept in the fixture.
@@ -1833,6 +1835,8 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Update cyclic subscription for ") + et.singular)
           .description(std::string("Updates a subscription configuration on this ") + et.singular + ".")
+          // CyclicSubscriptionHandlers::put_subscription -> validate_lock_access("cyclic-subscriptions").
+          .lock_guarded()
           .operation_id(std::string("update") + capitalize(et.singular) + "Subscription");
 
       reg.del<http::NoContent>(entity_path + "/cyclic-subscriptions/{subscription_id}",
@@ -1843,6 +1847,8 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Delete cyclic subscription for ") + et.singular)
           .description(std::string("Deletes a cyclic subscription from this ") + et.singular + ".")
+          // CyclicSubscriptionHandlers::del_subscription -> validate_lock_access("cyclic-subscriptions").
+          .lock_guarded()
           .operation_id(std::string("delete") + capitalize(et.singular) + "Subscription");
     }
 
