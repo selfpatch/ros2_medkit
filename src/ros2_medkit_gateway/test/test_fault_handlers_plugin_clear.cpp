@@ -370,11 +370,7 @@ class PluginClearOwnerTest : public ::testing::Test {
             res->created_at_ns.push_back(rec.created_at_ns);
           }
         });
-    executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
-    executor_->add_node(store_);
-    spin_ = std::thread([this] {
-      executor_->spin();
-    });
+    start_store();
 
     ctx_ = std::make_unique<HandlerContext>(*node_, cors_, auth_, tls_, nullptr);
     handlers_ = std::make_unique<FaultHandlers>(*ctx_);
@@ -382,11 +378,7 @@ class PluginClearOwnerTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    if (spin_.joinable()) {
-      executor_->cancel();
-      spin_.join();
-    }
-    executor_.reset();
+    stop_store();
     store_.reset();
     bulk_handlers_.reset();
     handlers_.reset();
@@ -483,6 +475,39 @@ class PluginClearOwnerTest : public ::testing::Test {
   /// native fault-manager path and resolve through resolve_scoped_fault.
   void seed_native_topology() {
     seed_entities();
+  }
+
+  /// Serve the store node's services on their own thread. Returns once the executor spins:
+  /// a cancel() that comes before spin() is lost, and the join would hang.
+  void start_store() {
+    executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    executor_->add_node(store_);
+    spin_ = std::thread([this] {
+      executor_->spin();
+    });
+    ASSERT_TRUE(medkit_test::wait_until(
+        [&] {
+          return executor_->is_spinning();
+        },
+        5s, 1ms))
+        << "the store executor never started";
+  }
+
+  void stop_store() {
+    if (spin_.joinable()) {
+      executor_->cancel();
+      spin_.join();
+    }
+    executor_.reset();
+  }
+
+  /// Take ListFaults away. A spinning executor can hold the last reference to a service, and
+  /// then destroys it on its own thread, in a race with the next client or service the test
+  /// creates on the same node. With the executor gone, the service is destroyed here.
+  void remove_list_service() {
+    stop_store();
+    list_srv_.reset();
+    start_store();
   }
 
   bool wait_for_store(std::chrono::milliseconds timeout = 5s) {
@@ -721,7 +746,7 @@ TEST_F(PluginClearOwnerTest, PluginClearGoesToTheProviderWhenTheFaultManagerDoes
   ASSERT_TRUE(wait_for_store());
   // Take ListFaults away and wait until the graph agrees it is gone, so the
   // call below fails on the read and not on a race with the service teardown.
-  list_srv_.reset();
+  remove_list_service();
   auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
   ASSERT_TRUE(medkit_test::wait_until(
       [&] {
@@ -1207,7 +1232,7 @@ TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerReadTimesOu
   ASSERT_TRUE(wait_for_store());
   // Swap ListFaults for one that takes requests and never answers. The old server goes first,
   // so no answer can come from it; the graph must see the new one before the clear.
-  list_srv_.reset();
+  remove_list_service();
   auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
   ASSERT_TRUE(medkit_test::wait_until(
       [&] {
