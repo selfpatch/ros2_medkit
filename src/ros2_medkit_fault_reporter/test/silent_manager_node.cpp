@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Test node for the delivery tests: serves ~/report_fault and never answers. It prints
-// TAKEN <fault_code> for each request it takes.
+// Test node for the delivery tests: serves ~/report_fault. It prints TAKEN <fault_code> and
+// EVENT <fault_code> <FAILED|PASSED> <severity> <description> for each request it takes. It answers none, or
+// accepts every request when its parameter `answer` is true.
 
 #include <cstdio>
 #include <memory>
@@ -44,12 +45,23 @@ auto request_qos() {
 int run(int argc, char * argv[]) {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<rclcpp::Node>("silent_manager");
+  const bool answer = node->declare_parameter<bool>("answer", false);
   // The deferred-response signature: rclcpp sends no response when the callback returns.
-  auto service = node->create_service<ReportFault>(
+  rclcpp::Service<ReportFault>::SharedPtr service;
+  service = node->create_service<ReportFault>(
       "~/report_fault",
-      [](const std::shared_ptr<rmw_request_id_t> &, const std::shared_ptr<ReportFault::Request> & request) {
+      [&service, answer](const std::shared_ptr<rmw_request_id_t> & header,
+                         const std::shared_ptr<ReportFault::Request> & request) {
         std::printf("TAKEN %s\n", request->fault_code.c_str());
+        std::printf("EVENT %s %s %u %s\n", request->fault_code.c_str(),
+                    request->event_type == ReportFault::Request::EVENT_PASSED ? "PASSED" : "FAILED",
+                    static_cast<unsigned>(request->severity), request->description.c_str());
         std::fflush(stdout);
+        if (answer) {
+          ReportFault::Response response;
+          response.accepted = true;
+          service->send_response(*header, response);
+        }
       },
       request_qos());
   rclcpp::spin(node);

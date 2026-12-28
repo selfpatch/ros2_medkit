@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -118,13 +119,44 @@ bool warm_up(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultRep
   return false;
 }
 
-// Spins until shutdown and prints PENDING <n> whenever the pending count changes from last. Calls
-// on_drained once, the first time nothing is pending.
+// Reports script through reporter, in order. A token is <code>:<severity> for a FAILED or <code>- for a
+// PASSED, with *<n> behind it to report it n times. Report i of the script, from 1, is described as "#<i>".
+void report_script(FaultReporter & reporter, const std::string & script) {
+  std::istringstream tokens(script);
+  std::string token;
+  size_t number = 0;
+  while (tokens >> token) {
+    const auto star = token.find('*');
+    const size_t times = star == std::string::npos ? 1 : std::stoul(token.substr(star + 1));
+    const std::string event = token.substr(0, star);
+    const auto colon = event.find(':');
+    for (size_t i = 0; i < times; ++i) {
+      ++number;
+      if (colon == std::string::npos) {
+        reporter.report_passed(event.substr(0, event.size() - 1));
+      } else {
+        reporter.report(event.substr(0, colon), static_cast<uint8_t>(std::stoul(event.substr(colon + 1))),
+                        "#" + std::to_string(number));
+      }
+    }
+  }
+}
+
+// Spins until shutdown. Prints SERVICE <up|down> at the start and when that changes for the first
+// reporter, and PENDING <n> whenever the pending count changes from last. Calls on_drained once, the
+// first time nothing is pending.
 void spin_printing_pending(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
                            size_t last, const std::function<void()> & on_drained = {}) {
   bool drained = false;
+  std::string service;
   while (rclcpp::ok()) {
     exec.spin_some();
+    const std::string seen = !reporters.empty() && reporters.front()->is_service_ready() ? "up" : "down";
+    if (!reporters.empty() && seen != service) {
+      service = seen;
+      std::printf("SERVICE %s\n", service.c_str());
+      std::fflush(stdout);
+    }
     const size_t now = total_pending(reporters);
     if (now != last) {
       last = now;
@@ -157,8 +189,8 @@ int run(int argc, char * argv[]) {
   if (mode == "config") {
     FaultReporter reporter(node, "/delivery_probe");
     const auto & c = reporter.delivery_config();
-    std::printf("CONFIG ack=%g attempts=%d pending=%d reply=%d\n", c.ack_timeout_sec, c.max_attempts, c.max_pending,
-                c.reply_queue_depth);
+    std::printf("CONFIG ack=%g attempts=%d backoff=%g pending=%d reply=%d\n", c.ack_timeout_sec, c.max_attempts,
+                c.max_backoff_sec, c.max_pending, c.reply_queue_depth);
   } else if (mode == "burst") {
     // Fresh reporters, each reporting the moment its client sees the service.
     for (int r = 0; r < rounds; ++r) {
@@ -217,8 +249,10 @@ int run(int argc, char * argv[]) {
     }
     spin_printing_pending(exec, reporters, total_pending(reporters));
   } else if (mode == "stalled") {
-    // Reports once every reporter sees the service, then logs the pending count as it changes.
-    // Code i goes to reporter i % reporters. With `destroy` the reporters are destroyed after reporting.
+    // Reports once every reporter sees the service, then logs the pending count as it changes. With
+    // `wait_service` false it reports at once; with `go_file` it reports when the test creates that file.
+    // Code i goes to reporter i % reporters. With `script` the first reporter reports the script instead.
+    // With `destroy` the reporters are destroyed after reporting.
     // With `fence`, once nothing is pending, reporter i reports <prefix>_FENCE_<i>. Requests of one
     // client arrive in order, so a server that took the fence took every earlier request of it.
     const auto reporter_count =
@@ -227,15 +261,27 @@ int run(int argc, char * argv[]) {
     const auto service = node->declare_parameter<std::string>("service", "/fault_manager/report_fault");
     const bool destroy = node->declare_parameter<bool>("destroy", false);
     const bool fence = node->declare_parameter<bool>("fence", false);
+    const bool wait_service = node->declare_parameter<bool>("wait_service", true);
+    const auto go_file = node->declare_parameter<std::string>("go_file", "");
+    const auto script = node->declare_parameter<std::string>("script", "");
     auto reporters = fresh_reporters(node, reporter_count, ctor, service);
-    if (!wait_ready(exec, reporters, service)) {
+    if (wait_service && !wait_ready(exec, reporters, service)) {
       rclcpp::shutdown();
       return 1;
     }
     std::printf("READY\n");
     std::fflush(stdout);
-    for (size_t i = 0; i < count; ++i) {
-      reporters[i % reporter_count]->report(prefix + "_" + std::to_string(i), severity, "stalled");
+    if (!go_file.empty()) {
+      poll_until(exec, kLimit, [&]() {
+        return std::ifstream(go_file).good();
+      });
+    }
+    if (!script.empty()) {
+      report_script(*reporters.front(), script);
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        reporters[i % reporter_count]->report(prefix + "_" + std::to_string(i), severity, "stalled");
+      }
     }
     std::printf("REPORTED pending=%zu\n", total_pending(reporters));
     std::fflush(stdout);

@@ -106,8 +106,9 @@ FilterConfig validate_filter_params(bool enabled, int64_t threshold, double wind
   return config;
 }
 
-DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_attempts, int64_t max_pending,
-                                        int64_t reply_queue_depth, std::vector<std::string> * warnings) {
+DeliveryConfig validate_delivery_params(double ack_timeout_sec, double max_backoff_sec, int64_t max_attempts,
+                                        int64_t max_pending, int64_t reply_queue_depth,
+                                        std::vector<std::string> * warnings) {
   const DeliveryConfig defaults;
   DeliveryConfig config;
   auto refuse = [warnings](const std::string & name, const std::string & value, const std::string & fallback) {
@@ -122,6 +123,12 @@ DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_atte
   } else {
     config.ack_timeout_sec = defaults.ack_timeout_sec;
     refuse("ack_timeout_sec", std::to_string(ack_timeout_sec), std::to_string(defaults.ack_timeout_sec));
+  }
+  if (std::isfinite(max_backoff_sec) && max_backoff_sec >= kMinMaxBackoffSec && max_backoff_sec <= kMaxMaxBackoffSec) {
+    config.max_backoff_sec = max_backoff_sec;
+  } else {
+    config.max_backoff_sec = defaults.max_backoff_sec;
+    refuse("max_backoff_sec", std::to_string(max_backoff_sec), std::to_string(defaults.max_backoff_sec));
   }
   if (max_attempts >= kMinMaxAttempts && max_attempts <= kMaxMaxAttempts) {
     config.max_attempts = static_cast<int>(max_attempts);

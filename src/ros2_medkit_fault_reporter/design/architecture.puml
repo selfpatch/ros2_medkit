@@ -49,6 +49,16 @@ package "ros2_medkit_fault_reporter" {
         + filter(): const LocalFilter&
     }
 
+    class DeliveryQueue {
+        - config_: DeliveryConfig
+        - queues_: map<string, CodeQueue>
+        --
+        + push(report): Pushed
+        + set_visible(visible, now): vector<string>
+        + take_due(now): Due
+        + answered(code, id): bool
+    }
+
     class LocalFilter {
         - config_: FilterConfig
         - trackers_: map<string, FaultTracker>
@@ -89,6 +99,9 @@ FaultReporter --> "rclcpp::Node" : uses
 
 ' FaultReporter owns ReporterCore
 FaultReporter *-down-> ReporterCore : owns
+
+' FaultReporter owns DeliveryQueue
+FaultReporter *-down-> DeliveryQueue : owns
 
 ' ReporterCore owns LocalFilter
 ReporterCore *-down-> LocalFilter : owns
