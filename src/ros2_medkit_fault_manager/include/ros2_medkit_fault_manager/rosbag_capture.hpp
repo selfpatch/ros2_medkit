@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -198,7 +199,8 @@ class RosbagCapture {
   /// Topic of the ROS graph snapshot in every recording: one std_msgs/msg/String
   /// beside each confirmation record (phase "confirm") and one when the post-fault
   /// window closes (phase "window_end"), JSON {fault_code, phase, stamp_ns, nodes:
-  /// [{name, publishers, subscribers, services}], topics: {name: [types]}}. Taken
+  /// [{name, publishers, subscribers, services}] | null, topics: {name: [types]} | null}, null
+  /// for a listing that could not be read, the three lists of a node included. Taken
   /// from the fault manager's own graph view, so a bag read offline shows which
   /// nodes were up, and which went away during the window.
   static constexpr const char * kTopologyTopic = "/medkit/topology";
@@ -210,6 +212,11 @@ class RosbagCapture {
   /// offline then says how it was recorded (window, topic scope, format) and by what.
   static constexpr const char * kConfigTopic = "/medkit/config";
 
+  /// Every record topic. The names are reserved: a topic of another node with one of them is
+  /// not captured.
+  static constexpr std::array<const char *, 4> kRecordTopics = {kFaultEventsTopic, kFreezeFrameTopic, kTopologyTopic,
+                                                                kConfigTopic};
+
   /// Most reports kept per fault code in the pre-fault window, so one flapping
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
@@ -218,7 +225,9 @@ class RosbagCapture {
   static constexpr size_t kMaxAttachedFaults = 32;
 
   /// Most fault codes held in the pre-fault report window. A report for a new code
-  /// past it is not held (one warning per process). Together with
+  /// past it replaces the code whose last report is oldest, among the codes that hold only PASSED
+  /// reports if there are any (one warning per process). When every code holds a FAILED report, a
+  /// PASSED report of a new code is not held. Together with
   /// kMaxReportsPerCode, kMaxReportDescriptionBytes and kMaxReportSourceIdBytes it
   /// bounds the report rings, which live outside max_buffer_mb. A report serialises
   /// to under 1.7 KiB (1024 + 256 bytes of escaped text, a fault code of at most
@@ -696,16 +705,28 @@ class RosbagCapture {
   /// kMaxReportsPerCode each (see record_fault_report). reports_mutex_ is a leaf
   /// lock like buffer_mutex_: never held across another lock.
   mutable std::mutex reports_mutex_;
-  std::map<std::string, std::deque<BufferedMessage>> report_rings_;
-  /// Set once a report was not held because of kMaxReportCodes (one warning).
+  struct ReportRing {
+    std::deque<BufferedMessage> reports;
+    /// Steady-clock receipt time of the newest FAILED report, also after it left @c reports.
+    int64_t last_failed_steady_ns{0};
+
+    /// Whether @c reports, never empty here, still holds a FAILED report.
+    bool holds_failed() const {
+      return last_failed_steady_ns >= reports.front().steady_ns;
+    }
+  };
+  std::map<std::string, ReportRing> report_rings_;
+  /// Set once a code's reports were dropped because of kMaxReportCodes (one warning).
   std::atomic<bool> report_codes_capped_{false};
+  /// Set once a configured topic was left out for its reserved name (one warning).
+  mutable std::atomic<bool> reserved_topic_warned_{false};
 
   /// Hold @p report in its code's ring. Takes reports_mutex_.
   /// @return False when a post-fault window is open: the report belongs in its bag.
-  bool hold_report(const std::string & fault_code, const BufferedMessage & report);
+  bool hold_report(const std::string & fault_code, bool failed, const BufferedMessage & report);
 
-  /// Drop the held reports older than duration_sec at @p now_ns. Caller holds reports_mutex_.
-  void drop_aged_reports_locked(int64_t now_ns);
+  /// Drop the held reports received more than duration_sec ago. Caller holds reports_mutex_.
+  void drop_aged_reports_locked();
 
   /// Move every held report out, oldest first across all codes. Takes reports_mutex_.
   std::deque<BufferedMessage> take_reports();
@@ -734,7 +755,7 @@ class RosbagCapture {
 
   /// Build the kTopologyTopic message for @p fault_code, stamped now. Enumerates
   /// the ROS graph, so call it before taking any lock. A node that leaves while it
-  /// is read is listed with what could be read of it.
+  /// is read is listed with what could be read of it, and a listing that failed is null.
   BufferedMessage make_topology_message(const std::string & fault_code, const char * phase) const;
 
   /// Build the kConfigTopic message for the recording of @p fault_code, stamped now.

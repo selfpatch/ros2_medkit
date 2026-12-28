@@ -842,7 +842,8 @@ void FaultManagerNode::handle_report_fault(
   // Every valid raw report goes to the recording's /medkit/fault_events channel,
   // before the core acts on it: the report that confirms a fault must already be
   // held when the capture flushes the bag. Checked with the core's own validation,
-  // so the bag holds exactly the reports the core accepts.
+  // so a report the core rejects as invalid is not in the bag. A valid one the store
+  // then fails to save is: the answer is accepted=false, and the bag still has it.
   if (rosbag_capture_ && !core::validate_report(report)) {
     rosbag_capture_->record_fault_report(report.fault_code, report.kind == fd::ReportKind::kFailed, report.severity,
                                          report.description, report.source_id);

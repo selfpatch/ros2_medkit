@@ -262,8 +262,8 @@ class HookedWallClock : public SteppedWallClock {
 };
 
 /// Reads of a confirmation before it touches the ring buffer: the stamps of its freeze-frame and
-/// topology records, and the age limit of the held reports.
-constexpr int kReadsBeforeFlush = 3;
+/// topology records.
+constexpr int kReadsBeforeFlush = 2;
 
 }  // namespace
 
@@ -1598,7 +1598,8 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
     std::vector<std::string> payloads;
     while (reader.has_next()) {
       const auto bag_msg = reader.read_next();
-      if (bag_msg->topic_name.rfind("/medkit/", 0) == 0) {
+      const auto & records = RosbagCapture::kRecordTopics;
+      if (std::find(records.begin(), records.end(), bag_msg->topic_name) != records.end()) {
         continue;
       }
       const rclcpp::SerializedMessage serialized(*bag_msg->serialized_data);
@@ -1929,6 +1930,15 @@ TEST_F(RosbagCaptureIntegrationTest, LatchedSamplesAreInEveryBag) {
   ASSERT_TRUE(deliver(pub, clock, "companion", std::chrono::milliseconds(5000)));
   EXPECT_EQ(record("LATCHED_OUT_OF_THE_RING"), (std::vector<std::string>{"companion", "left", "right"}));
   const auto row = storage_->get_rosbag_file(rec("LATCHED_OUT_OF_THE_RING"));
+
+  // The wall clock goes back inside the history: the samples still open the bag.
+  ASSERT_TRUE(deliver(pub, clock, "before_step", std::chrono::milliseconds(5000)));
+  clock.step(-std::chrono::seconds(10));
+  ASSERT_TRUE(deliver(pub, clock, "after_step", std::chrono::milliseconds(5000)));
+  auto stepped = confirm_and_read(capture, "LATCHED_BACKWARD_STEP");
+  ASSERT_EQ(stepped.size(), 4u);
+  std::sort(stepped.begin(), stepped.begin() + 2);
+  EXPECT_EQ((std::vector<std::string>(stepped.begin(), stepped.begin() + 2)), both);
   capture.stop();
   ASSERT_TRUE(row.has_value());
   const auto payloads = bag_strings(*row);
@@ -4327,18 +4337,76 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsOlderThanThePreFaultWindowAreLeftOut
 }
 
 TEST_F(RosbagCaptureIntegrationTest, HeldReportsAgeOutWithoutANewerReport) {
-  // No report after the old one: only the confirmation itself can apply the age limit.
+  // No report after the old one: only the confirmation itself can apply the age limit. The wall
+  // clock goes back meanwhile, which must not keep the report either.
   auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 0.3;
   SteppedWallClock clock;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
   capture.start();
   capture.record_fault_report("AGED", true, 1, "old", "/src");
-  clock.step(std::chrono::seconds(10));
+  clock.step(-std::chrono::seconds(10));
+  spin_for(std::chrono::milliseconds(500));
   const FaultId id = rec("LATER");
   capture.on_fault_confirmed(id);
   ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
   EXPECT_TRUE(read_fault_events(storage_->get_rosbag_file(id)->file_path).empty());
   capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AForwardWallClockStepKeepsTheHeldReports) {
+  // NTP sets the clock between the reports and the confirmation. The topics stay, so the reports must too.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 60.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  capture.start();
+  const FaultId id = rec("NTP_STEP");
+  capture.record_fault_report(id.fault_code, true, 1, "before the step", "/src");
+  clock.step(std::chrono::hours(1));
+  capture.record_fault_report(id.fault_code, true, 1, "after the step", "/src");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  std::vector<std::string> descriptions;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file(id)->file_path)) {
+    descriptions.push_back(e.body["description"]);
+  }
+  EXPECT_EQ(descriptions, (std::vector<std::string>{"before the step", "after the step"}));
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, TopicsNamedLikeTheRecordsAreNotCapturedInAnyMode) {
+  // `ros2 bag play` of an older recording publishes the four record topics.
+  auto player = std::make_shared<rclcpp::Node>("bag_player");
+  std::vector<rclcpp::Publisher<std_msgs::msg::String>::SharedPtr> played;
+  for (const char * topic : RosbagCapture::kRecordTopics) {
+    played.push_back(player->create_publisher<std_msgs::msg::String>(topic, 10));
+  }
+  auto battery = player->create_publisher<std_msgs::msg::String>("/medkit/battery", 10);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        const auto listed = node_->get_topic_names_and_types();
+        return listed.count("/medkit/battery") > 0 &&
+               std::all_of(RosbagCapture::kRecordTopics.begin(), RosbagCapture::kRecordTopics.end(),
+                           [&listed](const char * topic) {
+                             return listed.count(topic) > 0;
+                           });
+      },
+      scaled(std::chrono::milliseconds(10000)), std::chrono::milliseconds(20)));
+
+  for (const char * mode : {"all", "explicit"}) {
+    auto rosbag_config = create_rosbag_config();
+    rosbag_config.topics = mode;
+    rosbag_config.include_topics = {"/medkit/battery", RosbagCapture::kFaultEventsTopic};
+    RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+    capture.start();
+    // All topics of one pass are subscribed together, so once this one is, the others would be.
+    ASSERT_TRUE(wait_for_subscription(battery, scaled(std::chrono::milliseconds(10000)))) << mode;
+    for (const char * topic : RosbagCapture::kRecordTopics) {
+      EXPECT_EQ(node_->count_subscribers(topic), 0u) << mode << " " << topic;
+    }
+    capture.stop();
+  }
 }
 
 TEST_F(RosbagCaptureIntegrationTest, AReportPassesTheEntityFilterAndIsNotHistory) {
@@ -4356,17 +4424,26 @@ TEST_F(RosbagCaptureIntegrationTest, AReportPassesTheEntityFilterAndIsNotHistory
   SteppedWallClock clock;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
   ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  // Under /medkit/, but another node's topic and not one of the records: out of scope.
+  auto other = std::make_shared<rclcpp::Node>("battery_monitor");
+  auto battery = other->create_publisher<std_msgs::msg::String>("/medkit/battery", 10);
+  ASSERT_TRUE(wait_for_subscription(battery, scaled(std::chrono::milliseconds(10000))));
   capture.record_fault_report(id.fault_code, true, 1, "scoped", id.owner);
+  spin_for(std::chrono::milliseconds(500));
+  const auto history_from = std::chrono::steady_clock::now();
   ASSERT_TRUE(deliver(pub, clock, "history", std::chrono::milliseconds(5000)));
+  ASSERT_TRUE(deliver(battery, clock, "battery", std::chrono::milliseconds(5000)));
   capture.on_fault_confirmed(id);
   ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const double history_max_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - history_from).count();
   const auto row = storage_->get_rosbag_file(id);
   capture.stop();
 
   EXPECT_EQ(bag_strings(*row), std::vector<std::string>{"history"});
   EXPECT_EQ(read_fault_events(row->file_path).size(), 1u);
-  // A report has no steady receipt time. Counted as history it would reset the start.
-  EXPECT_GT(row->duration_sec, 0.0) << "the report was counted as history";
+  // Counted as history, the report would move the start back by the 500 ms before the first message.
+  EXPECT_GT(row->duration_sec, 0.0);
+  EXPECT_LT(row->duration_sec, history_max_sec) << "the report was counted as history";
 }
 
 TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTimeOrder) {
@@ -4815,6 +4892,28 @@ TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeTh
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, AGraphThatCannotBeReadAtTheWindowEndIsNullNotEmpty) {
+  // SIGTERM inside the window: the context is gone when the recording is closed.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 60.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  const FaultId id = rec("STOPPED_IN_WINDOW");
+  capture.on_fault_confirmed(id);
+  rclcpp::shutdown();
+  capture.stop();
+
+  const auto row = storage_->get_rosbag_file(id);
+  ASSERT_TRUE(row.has_value());
+  const auto snaps = read_json_channel(row->file_path, RosbagCapture::kTopologyTopic);
+  ASSERT_EQ(snaps.size(), 2u);
+  EXPECT_TRUE(snaps[0]["nodes"].is_array());
+  EXPECT_TRUE(snaps[0]["topics"].is_object());
+  EXPECT_EQ(snaps[1]["phase"], "window_end");
+  EXPECT_TRUE(snaps[1]["nodes"].is_null()) << snaps[1]["nodes"];
+  EXPECT_TRUE(snaps[1]["topics"].is_null()) << snaps[1]["topics"];
+}
+
 TEST_F(RosbagCaptureIntegrationTest, TheImmediatePathWritesOnlyTheConfirmTopology) {
   auto rosbag_config = create_rosbag_config();
   rosbag_config.duration_after_sec = 0.0;
@@ -4924,11 +5023,11 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
   for (size_t i = 0; i < codes; ++i) {
     capture.record_fault_report("CODE_" + std::to_string(i), true, 1, long_description, long_source);
   }
-  capture.on_fault_confirmed(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner});
-  ASSERT_TRUE(wait_for_row(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
+  const FaultId id = rec("CODE_" + std::to_string(codes - 1));
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(
-      storage_->get_rosbag_file(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner})->file_path);
+  auto events = read_fault_events(storage_->get_rosbag_file(id)->file_path);
   std::set<std::string> seen;
   for (const auto & e : events) {
     seen.insert(e.body["fault_code"].get<std::string>());
@@ -4936,7 +5035,90 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
     EXPECT_EQ(e.body["source_id"].get<std::string>().size(), RosbagCapture::kMaxReportSourceIdBytes);
   }
   EXPECT_EQ(seen.size(), RosbagCapture::kMaxReportCodes);
-  EXPECT_EQ(seen.count("CODE_" + std::to_string(codes - 1)), 0u) << "a code past the cap is not held";
+  EXPECT_EQ(seen.count(id.fault_code), 1u) << "the newest code was left out";
+  EXPECT_EQ(seen.count("CODE_4"), 0u) << "the codes that reported longest ago make room";
+  EXPECT_EQ(seen.count("CODE_5"), 1u);
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, TheConfirmingReportIsHeldWhenPassedReportsFillTheCap) {
+  // The diagnostic bridge sends a PASSED report for every healthy status.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  for (size_t i = 0; i < RosbagCapture::kMaxReportCodes; ++i) {
+    capture.record_fault_report("OK_" + std::to_string(i), false, 0, "", "/bridge");
+  }
+  // OK_0 was held first, but it reports again: OK_1 has the oldest last report now.
+  capture.record_fault_report("OK_0", false, 0, "", "/bridge");
+  const FaultId id = rec("CONFIRMING");
+  capture.record_fault_report(id.fault_code, true, 2, "failed", "/motor");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+
+  std::set<std::string> seen;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file(id)->file_path)) {
+    seen.insert(e.body["fault_code"].get<std::string>());
+  }
+  EXPECT_EQ(seen.count(id.fault_code), 1u) << "the report that confirmed the fault is not in its bag";
+  EXPECT_EQ(seen.count("OK_0"), 1u) << "a code that just reported was dropped";
+  EXPECT_EQ(seen.count("OK_1"), 0u);
+  EXPECT_EQ(seen.size(), RosbagCapture::kMaxReportCodes);
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, PassedReportsAfterTheFailedOnesDoNotPushThemOut) {
+  // One DiagnosticArray with the ERROR first and an OK for every other code after it, several times.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const FaultId id = rec("ERROR_FIRST");
+  constexpr size_t kRounds = 3;
+  for (size_t round = 0; round < kRounds; ++round) {
+    capture.record_fault_report(id.fault_code, true, 2, "failed", "/bridge");
+    for (size_t i = 0; i < RosbagCapture::kMaxReportCodes + 5; ++i) {
+      capture.record_fault_report("OK_" + std::to_string(i), false, 0, "", "/bridge");
+    }
+  }
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+
+  size_t failed = 0;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file(id)->file_path)) {
+    failed += e.body["fault_code"] == id.fault_code ? 1U : 0U;
+  }
+  EXPECT_EQ(failed, kRounds) << "PASSED reports of other codes pushed the fault's own reports out";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, APassedReportOfANewCodeDoesNotReplaceAFailedOne) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  for (size_t i = 0; i < RosbagCapture::kMaxReportCodes; ++i) {
+    capture.record_fault_report("BAD_" + std::to_string(i), true, 2, "failed", "/bridge");
+  }
+  capture.record_fault_report("OK_NEW", false, 0, "", "/bridge");
+  const FaultId id = rec("BAD_0");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+
+  std::set<std::string> seen;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file(id)->file_path)) {
+    seen.insert(e.body["fault_code"].get<std::string>());
+  }
+  EXPECT_EQ(seen.count("BAD_0"), 1u);
+  EXPECT_EQ(seen.count("OK_NEW"), 0u);
+  EXPECT_EQ(seen.size(), RosbagCapture::kMaxReportCodes);
   capture.stop();
 }
 
@@ -5025,7 +5207,7 @@ TEST_F(RosbagCaptureIntegrationTest, AgedOutCodesDoNotBlockNewCodesAtTheCap) {
   for (size_t i = 0; i < RosbagCapture::kMaxReportCodes; ++i) {
     capture.record_fault_report("OLD_" + std::to_string(i), true, 1, "old", "/old");
   }
-  // Waits out the 0.2 s report window under test. The aging reads the wall clock
+  // Waits out the 0.2 s report window under test. The aging reads the steady clock
   // and no state signals it, so the passing time is the condition itself.
   // nosemgrep: medkit-test-sleep-cpp -- lets the configured 0.2 s window elapse, not a wait for a state
   std::this_thread::sleep_for(std::chrono::milliseconds(400));

@@ -716,10 +716,13 @@ reader without medkit's message packages):
   ``handle_report_fault`` before ``core_->report()``, for a report that passes
   ``core::validate_report()`` (the core's own checks), so the confirming report is held
   when the capture flushes. They live in their own per-code ring (``kMaxReportsPerCode``,
-  aged to ``duration_sec``, at most ``kMaxReportCodes`` codes, descriptions cut to
-  ``kMaxReportDescriptionBytes``), not the topic buffer: that buffer drops oldest first under
+  aged to ``duration_sec`` on the steady clock, at most ``kMaxReportCodes`` codes,
+  descriptions cut to ``kMaxReportDescriptionBytes``), not the topic buffer: that buffer drops oldest first under
   ``max_buffer_mb`` and is empty until a lazy capture starts. Inside a window they are
-  written straight to the bag. Reports alone are not history: an empty topic buffer is
+  written straight to the bag. A new code past the cap replaces the code whose last report is
+  oldest, codes with only PASSED reports first: a source that sends PASSED for every healthy
+  code must not push out the report that confirms a fault, whichever came first. When every
+  code holds a FAILED report, a PASSED report of a new code is not held. Reports alone are not history: an empty topic buffer is
   still ``kEmptyBuffer``, and reports do not move a recording's history start. They are
   taken once the bag is open, so a failed open keeps them, and again by
   ``write_arrived_messages()`` as the window opens, so a report received during the flush is
@@ -743,10 +746,12 @@ reader without medkit's message packages):
   ``finalize_post_fault_recording()`` before the locks and written under
   ``writer_mutex_`` just before the writer changes hands. Written only if
   ``current_bag_path_`` is still the bag it was built for: ``stop()`` and the timer can
-  both reach the finalise, and the loser may find the next recording in place.
+  both reach the finalise, and the loser may find the next recording in place. A listing the
+  graph could not give (the context is shut down) is ``null``, not empty.
 
-These channels bypass the entity topic filter: they are the fault's own context. Readers
-that reason about the captured topics only (the boundary launch tests) skip ``/medkit/``.
+The four names are reserved (``kRecordTopics``): ``resolve_topics()`` never subscribes to them,
+or a played back recording would mix its records into the new one. These channels bypass the entity topic filter: they are the fault's own context. Readers
+that reason about the captured topics only (the boundary launch tests) skip them.
 
 Rosbag storage primitive
 """"""""""""""""""""""""

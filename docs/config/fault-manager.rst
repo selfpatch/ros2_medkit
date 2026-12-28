@@ -787,7 +787,9 @@ Capture continuous rosbag recordings around fault events.
    * - ``rosbag.include_topics``
      - ``[]``
      - Topics to record on top of whatever the selection mode picked. This is
-       how a topic dropped by ``exclude_sensor_topics`` is brought back.
+       how a topic dropped by ``exclude_sensor_topics`` is brought back. The four
+       :ref:`/medkit/ record names <rosbag-medkit-channels>` are reserved and never
+       recorded from other nodes (a warning names the first one configured).
    * - ``rosbag.exclude_topics``
      - ``[]``
      - Topics to drop from whatever the selection mode picked.
@@ -889,7 +891,16 @@ What a Recording Carries Besides the Topics
 Every recording also holds the fault manager's own context, so a bag copied off the
 robot can be analysed without the fault store. Each channel is ``std_msgs/msg/String``
 with a JSON payload, on the same timeline as the captured topics. They are written in
-every topic mode (the ``entity`` filter does not apply to them).
+every topic mode (the ``entity`` filter does not apply to them). The four names are
+reserved: a topic of another node with one of them, for example from ``ros2 bag play`` of
+an older recording, is not captured. Any other topic under ``/medkit/`` is captured like
+the rest.
+
+A recording split by ``max_bag_size_mb`` has these records spread over its files:
+``/medkit/config`` is in the first one, the reports and the freeze frame can be in a later
+one. The default download returns only the first file, so get all of them through
+:ref:`the manifest and file routes <rest-rosbag-recording-files>` (steps in
+:ref:`the tutorial <tutorial-split-recording>`).
 
 .. list-table::
    :header-rows: 1
@@ -905,14 +916,16 @@ every topic mode (the ``entity`` filter does not apply to them).
        ``parameters`` (every parameter of the fault manager node; a credential such as
        ``database_url`` is written as ``***``).
    * - ``/medkit/fault_events``
-     - every accepted report
-     - One per ``ReportFault`` call the fault manager accepts, for every fault code:
+     - every valid report
+     - One per ``ReportFault`` call that passes validation, for every fault code, also when
+       the fault store then fails to save it (the call answers ``accepted: false``):
        ``fault_code``, ``event`` (``FAILED``/``PASSED``), ``severity``, ``description``
        and ``source_id`` (cut so each serialises to at most 1024 and 256 bytes of JSON, escapes
        included), ``stamp_ns``. Reports from the
        ``duration_sec`` before the confirmation are included (at most 64 per code and
        128 codes, held outside ``max_buffer_mb``, under 1.7 KiB each, about 14 MiB at worst), then every
-       report during the window. The limit is per code: a ``per_source`` code shares its
+       report during the window. With more codes, the one whose last report is oldest loses its
+       reports, codes with only ``PASSED`` reports first. The limit is per code: a ``per_source`` code shares its
        64 between its sources, and ``source_id`` tells their reports apart.
    * - ``/medkit/freeze_frame``
      - each confirmation
@@ -925,7 +938,10 @@ every topic mode (the ``entity`` filter does not apply to them).
      - each confirmation, and window end
      - ``phase`` (``confirm`` or ``window_end``), ``nodes`` (name, publishers,
        subscribers, services) and ``topics`` (name to types), as the fault manager sees
-       the ROS graph. Comparing the two phases shows nodes that left during the window.
+       the ROS graph. Comparing the two phases shows nodes that left during the window. A
+       listing that could not be read is ``null``, for example ``nodes`` and ``topics`` of
+       ``window_end`` when the fault manager is stopped inside the window. A node that leaves
+       while it is read can have ``null`` for ``publishers``, ``subscribers`` or ``services``.
 
 The snapshot is taken beside the recording. The first ``/medkit/freeze_frame`` record of a
 fault therefore holds ``null``, or the frame of an earlier occurrence, unless the snapshot was
@@ -1018,9 +1034,10 @@ and uncounted. If the quota sweep that follows fails instead, the bag and its ro
 both stay - the sweep is about the whole store, not about this recording, and it
 runs again on the next capture.
 
-A post-fault-only bag on a quiet or heavily filtered system can contain zero
-messages. It still finalises normally on both ``mcap`` and ``sqlite3``, is listed
-by the bulk-data endpoints and can be downloaded; only its payload is empty.
+A post-fault-only bag on a quiet or heavily filtered system can contain no captured
+topic, only the :ref:`/medkit/ records <rosbag-medkit-channels>`. It still finalises
+normally on both ``mcap`` and ``sqlite3``, is listed by the bulk-data endpoints and can
+be downloaded.
 
 **Recordings whose directory is gone.** At startup, before it serves requests and also with rosbag
 capture off, the fault manager reads every rosbag row and the saved store id once, and looks for the
@@ -1143,7 +1160,7 @@ only the directory it created itself.
 **What ``duration_sec`` on a stored bag means.** The value returned by
 ``~/get_rosbag`` and the gateway's bulk-data listing is the span the recording was
 open, not the configured windows. It is a *recording* span, not a *content* span:
-the zero-message bag above still reports its window rather than ``0.0``, because
+the bag without captured topics above still reports its window rather than ``0.0``, because
 "the black box covered these seconds and nothing was published" is the useful
 statement and a bare zero would be indistinguishable from a broken artifact. A
 post-fault-only bag therefore reports roughly ``duration_after_sec``, and a bag

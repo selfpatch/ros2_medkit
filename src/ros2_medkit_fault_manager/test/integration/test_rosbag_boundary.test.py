@@ -48,6 +48,8 @@ from std_msgs.msg import Float32
 
 
 # The issue's configuration: 2s pre-fault buffer, 0.5s post-fault window.
+MEDKIT_RECORDS = {'/medkit/config', '/medkit/fault_events', '/medkit/freeze_frame',
+                  '/medkit/topology'}
 DURATION_SEC = 2.0
 DURATION_AFTER_SEC = 0.5
 PROBE_TOPIC = '/boundary/telemetry'
@@ -232,11 +234,11 @@ class TestRosbagBoundary(unittest.TestCase):
         # The /medkit/ channels (reports, freeze-frame, topology, config) are written into every
         # recording; the claims here are about the captured topics only.
         topics = {t.name for t in reader.get_all_topics_and_types()
-                  if not t.name.startswith('/medkit/')}
+                  if t.name not in MEDKIT_RECORDS}
         count = 0
         while reader.has_next():
             topic, _, _ = reader.read_next()
-            if not topic.startswith('/medkit/'):
+            if topic not in MEDKIT_RECORDS:
                 count += 1
         return topics, count
 

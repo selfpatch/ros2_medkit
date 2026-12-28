@@ -52,6 +52,8 @@ from ros2_medkit_msgs.srv import GetRosbag, ReportFault
 from std_msgs.msg import Float32
 
 
+MEDKIT_RECORDS = {'/medkit/config', '/medkit/fault_events', '/medkit/freeze_frame',
+                  '/medkit/topology'}
 DURATION_SEC = 3.0
 DURATION_AFTER_SEC = 4.0
 STORAGE_FORMAT = 'mcap'
@@ -265,11 +267,11 @@ class TestRosbagBoundaryScope(unittest.TestCase):
         # The /medkit/ channels (reports, freeze-frame, topology, config) are written into every
         # recording; the claims here are about the captured topics only.
         topics = {t.name for t in reader.get_all_topics_and_types()
-                  if not t.name.startswith('/medkit/')}
+                  if t.name not in MEDKIT_RECORDS}
         count = 0
         while reader.has_next():
             topic, _, _ = reader.read_next()
-            if not topic.startswith('/medkit/'):
+            if topic not in MEDKIT_RECORDS:
                 count += 1
         return topics, count
 

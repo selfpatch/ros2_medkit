@@ -174,14 +174,16 @@ class TestRosbagMedkitChannels(unittest.TestCase):
             self.probe_pub.publish(Float32(data=float(i)))
             # nosemgrep: medkit-test-sleep -- paces the probe publisher, not a wait
             time.sleep(0.05)
-        # Rejected by the core (unknown event type): it must not reach the bag either.
-        bad = ReportFault.Request()
-        bad.fault_code = code
-        bad.event_type = 7
-        bad.severity = Fault.SEVERITY_ERROR
-        bad.description = 'rejected report'
-        bad.source_id = '/' + DRIVER_NODE
-        self.assertFalse(self._call(self.report_client, bad).accepted)
+        # Rejected by the core (unknown event type, reserved source): not in the bag either.
+        for event_type, source_id in ((7, '/' + DRIVER_NODE),
+                                      (ReportFault.Request.EVENT_FAILED, '*')):
+            bad = ReportFault.Request()
+            bad.fault_code = code
+            bad.event_type = event_type
+            bad.severity = Fault.SEVERITY_ERROR
+            bad.description = 'rejected report'
+            bad.source_id = source_id
+            self.assertFalse(self._call(self.report_client, bad).accepted)
         self.assertTrue(self._report(code, 'first failure').accepted)
         self.assertTrue(self._report(code, 'confirming failure').accepted)
         rosbag = self._wait_for_rosbag(code)

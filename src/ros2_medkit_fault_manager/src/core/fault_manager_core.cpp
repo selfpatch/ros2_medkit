@@ -105,6 +105,10 @@ std::optional<ReportRejection> validate_report(const fd::FaultReport & report) {
   if (report.source_id.empty()) {
     return ReportRejection{"source_id cannot be empty", "source_id cannot be empty"};
   }
+  if (report.source_id == kSharedOwner) {
+    const std::string reserved = std::string("source_id '") + kSharedOwner + "' is reserved";
+    return ReportRejection{reserved, reserved};
+  }
   return std::nullopt;
 }
 
@@ -533,11 +537,6 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     return reject(rejection->reason);
   }
   const bool failed = report.kind == fd::ReportKind::kFailed;
-
-  if (report.source_id == kSharedOwner) {
-    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: source_id '%s' is reserved", kSharedOwner);
-    return reject(std::string("source_id '") + kSharedOwner + "' is reserved");
-  }
 
   const auto connection_lost = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());

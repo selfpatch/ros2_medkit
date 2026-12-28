@@ -812,9 +812,10 @@ Two consequences worth knowing:
   an empty buffer gets no bag at all - there is neither history to write nor a
   window to record into. If bursts matter to you, keep a non-zero post-fault
   window.
-- **A post-fault-only bag may contain zero messages** if nothing publishes during
-  the window (a quiet system, or a narrow ``topics`` filter). It still finalises
-  and downloads normally on both storage formats; only the payload is empty.
+- **A post-fault-only bag may contain no captured topic** if nothing publishes during
+  the window (a quiet system, or a narrow ``topics`` filter). It then holds only the
+  fault manager's own :ref:`/medkit/ records <rosbag-medkit-channels>`, and still
+  finalises and downloads normally on both storage formats.
 
 The stored ``duration_sec`` is the span the recording was open, not the configured
 windows, so the two kinds of bag are easy to tell apart:

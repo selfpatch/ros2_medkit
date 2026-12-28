@@ -49,6 +49,8 @@ from rosbag_fm_harness import (  # noqa: E402
 )
 from std_msgs.msg import UInt8MultiArray  # noqa: E402
 
+MEDKIT_RECORDS = {'/medkit/config', '/medkit/fault_events', '/medkit/freeze_frame',
+                  '/medkit/topology'}
 ENTITY_SOURCE = 'quota_entity_source'
 ENTITY_TOPIC = '/quota_entity/state'
 RACE_REPETITIONS = 50
@@ -1070,7 +1072,7 @@ class TestRosbagQuota(RetentionCase):
         while reader.has_next():
             topics.add(reader.read_next()[0])
         # The /medkit/* records go into every recording; the claim is about the captured topics.
-        return {topic for topic in topics if not topic.startswith('/medkit/')}
+        return {topic for topic in topics if topic not in MEDKIT_RECORDS}
 
     def test_open_check_counts_only_the_entity_topics(self):
         """

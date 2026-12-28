@@ -352,18 +352,34 @@ struct Uint8ArrayDeleter {
   }
 };
 
-/// The fault manager's own records, as opposed to captured topics.
+/// The fault manager's own records, as opposed to captured topics. By exact name: another
+/// node's topic under /medkit/ is captured and filtered like any other.
 bool is_medkit_record(const std::string & topic) {
-  return topic.rfind("/medkit/", 0) == 0;
+  return std::find(RosbagCapture::kRecordTopics.begin(), RosbagCapture::kRecordTopics.end(), topic) !=
+         RosbagCapture::kRecordTopics.end();
 }
 
 /// Entity mode writes only the faulting node's topics (+ /tf). An empty @p filter lets every topic through.
-/// The /medkit/ records are the fault's own context, never filtered out.
+/// The four records are the fault's own context, never filtered out.
 bool in_scope(const std::set<std::string> & filter, const std::string & topic) {
   return filter.empty() || filter.count(topic) > 0 || is_medkit_record(topic);
 }
 
-/// Merge two sequences ordered by timestamp_ns into one.
+/// Wall-clock time just before the earliest of @p messages in scope, @p otherwise when there is none.
+/// The earliest by timestamp: after a backward step of the wall clock that is not the first received.
+int64_t just_before(const std::deque<BufferedMessage> & messages, const std::set<std::string> & filter,
+                    int64_t otherwise) {
+  std::optional<int64_t> earliest;
+  for (const auto & message : messages) {
+    if (in_scope(filter, message.topic)) {
+      earliest = std::min(earliest.value_or(message.timestamp_ns), message.timestamp_ns);
+    }
+  }
+  return earliest ? *earliest - 1 : otherwise;
+}
+
+/// Merge two sequences ordered by receipt into one. By the steady clock: after a step of the
+/// wall clock timestamp_ns no longer gives the order the messages came in.
 std::deque<BufferedMessage> merge_by_time(std::deque<BufferedMessage> a, std::deque<BufferedMessage> b) {
   if (b.empty()) {
     return a;
@@ -372,7 +388,7 @@ std::deque<BufferedMessage> merge_by_time(std::deque<BufferedMessage> a, std::de
   std::merge(std::make_move_iterator(a.begin()), std::make_move_iterator(a.end()), std::make_move_iterator(b.begin()),
              std::make_move_iterator(b.end()), std::back_inserter(merged),
              [](const BufferedMessage & x, const BufferedMessage & y) {
-               return x.timestamp_ns < y.timestamp_ns;
+               return x.steady_ns < y.steady_ns;
              });
   return merged;
 }
@@ -876,7 +892,7 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // the bag is opened, or a slow open would cost the reports of the window.
   {
     std::lock_guard<std::mutex> lock(reports_mutex_);
-    drop_aged_reports_locked(wall_clock_->now_ns());
+    drop_aged_reports_locked();
   }
 
   // What arrives from here on must reach this bag, however slow the storage is.
@@ -1349,6 +1365,7 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   report.message_type = "std_msgs/msg/String";
   report.serialized_data = std::move(serialized);
   report.timestamp_ns = timestamp_ns;
+  report.steady_ns = steady_now_ns();
 
   // Inside a post-fault window the report belongs to the open bag, as every
   // subscribed topic's message does. If the window closed under us, hold it: the
@@ -1356,13 +1373,13 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   if (recording_post_fault_.load() && write_record(report)) {
     return;
   }
-  if (!hold_report(fault_code, report)) {
+  if (!hold_report(fault_code, failed, report)) {
     // The window opened since the check above, and its start already took the held reports.
     write_record(report);
   }
 }
 
-bool RosbagCapture::hold_report(const std::string & fault_code, const BufferedMessage & report) {
+bool RosbagCapture::hold_report(const std::string & fault_code, bool failed, const BufferedMessage & report) {
   bool keep_all = false;
   {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
@@ -1376,34 +1393,50 @@ bool RosbagCapture::hold_report(const std::string & fault_code, const BufferedMe
   // Age out every code first, so a code that stopped reporting does not hold its
   // last reports (or its map entry, and so a place under kMaxReportCodes) forever.
   if (!keep_all) {
-    drop_aged_reports_locked(report.timestamp_ns);
+    drop_aged_reports_locked();
   }
   auto found = report_rings_.find(fault_code);
   if (found == report_rings_.end()) {
     if (report_rings_.size() >= kMaxReportCodes) {
       if (!report_codes_capped_.exchange(true)) {
         RCLCPP_WARN(node_->get_logger(),
-                    "Reports of more than %zu fault codes in the last %.1fs: further codes' reports are not kept "
-                    "for the recording (warned once)",
+                    "Reports of more than %zu fault codes in the last %.1fs: codes that reported longest ago lose "
+                    "theirs, codes with only PASSED reports first (warned once)",
                     kMaxReportCodes, config_.duration_sec);
       }
-      return true;
+      // Codes with only PASSED reports go first: a source that sends one for every healthy code can
+      // fill the rings by itself, before or after the report that confirms a fault.
+      const auto oldest =
+          std::min_element(report_rings_.begin(), report_rings_.end(), [](const auto & a, const auto & b) {
+            const bool a_failed = a.second.holds_failed();
+            const bool b_failed = b.second.holds_failed();
+            return a_failed != b_failed ? b_failed
+                                        : a.second.reports.back().steady_ns < b.second.reports.back().steady_ns;
+          });
+      if (!failed && oldest->second.holds_failed()) {
+        return true;
+      }
+      report_rings_.erase(oldest);
     }
-    found = report_rings_.emplace(fault_code, std::deque<BufferedMessage>{}).first;
+    found = report_rings_.emplace(fault_code, ReportRing{}).first;
   }
   auto & ring = found->second;
-  ring.push_back(report);
-  if (ring.size() > kMaxReportsPerCode) {
-    ring.pop_front();
+  ring.reports.push_back(report);
+  if (failed) {
+    ring.last_failed_steady_ns = report.steady_ns;
+  }
+  if (ring.reports.size() > kMaxReportsPerCode) {
+    ring.reports.pop_front();
   }
   return true;
 }
 
-void RosbagCapture::drop_aged_reports_locked(int64_t now_ns) {
-  const int64_t cutoff_ns = now_ns - static_cast<int64_t>(config_.duration_sec * 1e9);
+void RosbagCapture::drop_aged_reports_locked() {
+  // Steady clock, as in prune_buffer(): a step of the wall clock must not cost the reports.
+  const int64_t cutoff_ns = steady_now_ns() - static_cast<int64_t>(config_.duration_sec * 1e9);
   for (auto it = report_rings_.begin(); it != report_rings_.end();) {
-    auto & ring = it->second;
-    while (!ring.empty() && ring.front().timestamp_ns < cutoff_ns) {
+    auto & ring = it->second.reports;
+    while (!ring.empty() && ring.front().steady_ns < cutoff_ns) {
       ring.pop_front();
     }
     it = ring.empty() ? report_rings_.erase(it) : std::next(it);
@@ -1622,22 +1655,26 @@ BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_c
     }
     return out;
   };
-  nlohmann::json nodes = nlohmann::json::array();
-  nlohmann::json topics = nlohmann::json::object();
+  // null until read: an empty listing would say that every node left. The reads fail when the
+  // context is shut down inside the window, for example.
+  nlohmann::json nodes = nullptr;
+  nlohmann::json topics = nullptr;
   // Each graph read on its own: a node can leave between the listing and the
   // per-node reads, and rcl throws for a node it no longer knows.
   try {
-    for (const auto & [name, ns] : graph->get_node_names_and_namespaces()) {
+    const auto listed = graph->get_node_names_and_namespaces();
+    nodes = nlohmann::json::array();
+    for (const auto & [name, ns] : listed) {
       nlohmann::json node = {{"name", ns == "/" ? "/" + name : ns + "/" + name},
-                             {"publishers", nlohmann::json::array()},
-                             {"subscribers", nlohmann::json::array()},
-                             {"services", nlohmann::json::array()}};
+                             {"publishers", nullptr},
+                             {"subscribers", nullptr},
+                             {"services", nullptr}};
       try {
         node["publishers"] = names_of(graph->get_publisher_names_and_types_by_node(name, ns));
         node["subscribers"] = names_of(graph->get_subscriber_names_and_types_by_node(name, ns));
         node["services"] = names_of(graph->get_service_names_and_types_by_node(name, ns));
       } catch (const std::exception &) {
-        // Left with what was read before the node went away.
+        // Left with what was read before the node went away, null for the rest.
       }
       nodes.push_back(std::move(node));
     }
@@ -1645,7 +1682,9 @@ BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_c
     RCLCPP_WARN(node_->get_logger(), "Topology record for '%s': node listing failed: %s", fault_code.c_str(), e.what());
   }
   try {
-    for (const auto & [topic, types] : graph->get_topic_names_and_types()) {
+    const auto listed = graph->get_topic_names_and_types();
+    topics = nlohmann::json::object();
+    for (const auto & [topic, types] : listed) {
       topics[topic] = types;
     }
   } catch (const std::exception & e) {
@@ -1770,12 +1809,12 @@ std::deque<BufferedMessage> RosbagCapture::take_reports() {
   {
     std::lock_guard<std::mutex> lock(reports_mutex_);
     for (auto & [code, ring] : report_rings_) {
-      std::move(ring.begin(), ring.end(), std::back_inserter(out));
+      std::move(ring.reports.begin(), ring.reports.end(), std::back_inserter(out));
     }
     report_rings_.clear();
   }
   std::stable_sort(out.begin(), out.end(), [](const BufferedMessage & a, const BufferedMessage & b) {
-    return a.timestamp_ns < b.timestamp_ns;
+    return a.steady_ns < b.steady_ns;
   });
   return out;
 }
@@ -1969,7 +2008,14 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
   // from the graph are not resolved again.
   std::map<std::string, std::string> topics;
   auto add_configured = [this, &topics](const std::string & name) {
-    topics.insert_or_assign(resolve_topic_name(*node_, name), name);
+    const std::string resolved = resolve_topic_name(*node_, name);
+    if (is_medkit_record(resolved) && !reserved_topic_warned_.exchange(true)) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Rosbag topic '%s' is not captured: the fault manager writes its own records under that name "
+                  "(warned once)",
+                  resolved.c_str());
+    }
+    topics.insert_or_assign(resolved, name);
   };
 
   if (config_.topics == "config") {
@@ -2032,6 +2078,12 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
   // Remove exclude_topics
   for (const auto & topic : config_.exclude_topics) {
     topics.erase(resolve_topic_name(*node_, topic));
+  }
+
+  // Never a topic named like one of the records, in any mode: `ros2 bag play` of an older recording
+  // publishes them, and they would mix with the records of this one.
+  for (const char * topic : kRecordTopics) {
+    topics.erase(topic);
   }
 
   return topics;
@@ -2363,11 +2415,7 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
 
     // Stamped just before the history, not with the time they arrived: that can be
     // hours ago, and a player would wait through the gap.
-    const auto oldest =
-        std::find_if(messages_to_write.begin(), messages_to_write.end(), [&filter](const BufferedMessage & message) {
-          return in_scope(filter, message.topic);
-        });
-    const int64_t opened_at_ns = oldest != messages_to_write.end() ? oldest->timestamp_ns - 1 : taken_at_ns;
+    const int64_t opened_at_ns = just_before(messages_to_write, filter, taken_at_ns);
     for (const auto & sample : latched) {
       write_latched(sample, opened_at_ns);
     }
@@ -2403,10 +2451,8 @@ void RosbagCapture::write_latched_to_empty_bag() {
   {
     std::lock_guard<std::mutex> lock(buffer_mutex_);
     latched = latched_missing_from(message_buffer_, filter);
-    if (!message_buffer_.empty()) {
-      // Received while the bag was opened: the retained samples come before it.
-      timestamp_ns = std::min(timestamp_ns, message_buffer_.front().timestamp_ns - 1);
-    }
+    // Received while the bag was opened: the retained samples come before it.
+    timestamp_ns = std::min(timestamp_ns, just_before(message_buffer_, filter, timestamp_ns));
   }
   for (const auto & sample : latched) {
     write_latched(sample, timestamp_ns);
