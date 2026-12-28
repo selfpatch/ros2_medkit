@@ -301,11 +301,9 @@ class TestDelivery(unittest.TestCase):
         second = None
         probe = None
         try:
-            # A budget of 30 s, well past the start of a new manager.
             probe = Probe(
                 mode='stalled', count=count, prefix=prefix, service=f'/{name}/report_fault',
-                fault_reporter__delivery__ack_timeout_sec=0.3,
-                fault_reporter__delivery__max_attempts=100, **params)
+                fault_reporter__delivery__ack_timeout_sec=0.3, **params)
             probe.wait_reported(count)
             if params.get('destroy') == 'true':
                 probe.wait_for(lambda line: line == 'DESTROYED')
@@ -925,13 +923,11 @@ class TestDelivery(unittest.TestCase):
         manager = None
         probe = None
         try:
-            # A budget of 30 s, well past the start of a new manager.
             probe = Probe(
                 mode='stalled', count=count, reporters=1, prefix='CAP',
                 service=f'/{name}/report_fault',
                 fault_reporter__delivery__max_pending=cap,
-                fault_reporter__delivery__ack_timeout_sec=0.3,
-                fault_reporter__delivery__max_attempts=100)
+                fault_reporter__delivery__ack_timeout_sec=0.3)
             probe.wait_reported(cap)
             silent.wait_taken(kept)
             silent.stop()
