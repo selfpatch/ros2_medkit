@@ -4317,6 +4317,49 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsOlderThanThePreFaultWindowAreLeftOut
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, HeldReportsAgeOutWithoutANewerReport) {
+  // No report after the old one: only the confirmation itself can apply the age limit.
+  auto rosbag_config = create_rosbag_config();
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  capture.start();
+  capture.record_fault_report("AGED", true, 1, "old", "/src");
+  clock.step(std::chrono::seconds(10));
+  const FaultId id = rec("LATER");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  EXPECT_TRUE(read_fault_events(storage_->get_rosbag_file(id)->file_path).empty());
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AReportPassesTheEntityFilterAndIsNotHistory) {
+  auto source = std::make_shared<rclcpp::Node>("report_scope_source");
+  auto pub = source->create_publisher<std_msgs::msg::String>("/report_scope", 10);
+  const FaultId id{"SCOPED_REPORT", "/report_scope_source"};
+  rclcpp::Clock ros_clock;
+  storage_->report_fault_event(id, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "scoped",
+                               id.owner, ros_clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "entity";
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.duration_after_sec = 0.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  capture.record_fault_report(id.fault_code, true, 1, "scoped", id.owner);
+  ASSERT_TRUE(deliver(pub, clock, "history", std::chrono::milliseconds(5000)));
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(id);
+  capture.stop();
+
+  EXPECT_EQ(bag_strings(*row), std::vector<std::string>{"history"});
+  EXPECT_EQ(read_fault_events(row->file_path).size(), 1u);
+  // A report has no steady receipt time. Counted as history it would reset the start.
+  EXPECT_GT(row->duration_sec, 0.0) << "the report was counted as history";
+}
+
 TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTimeOrder) {
   // The usual case: sensor history in the ring buffer. The report must sit between
   // the messages published before and after it, on one timeline.
@@ -4463,6 +4506,27 @@ TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultGetsItsOwnRecordAndARepeatAd
   ASSERT_EQ(frames.size(), 2u);
   EXPECT_EQ(frames[0]["fault_code"], "FIRST");
   EXPECT_EQ(frames[1]["fault_code"], "SECOND");
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AFaultClearedAndConfirmedAgainInTheWindowGetsANewRecord) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = static_cast<double>(scaled(std::chrono::milliseconds(1000)).count()) / 1000.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  const FaultId first = rec("STAYS");
+  const FaultId again = rec("COMES_BACK");
+  capture.on_fault_confirmed(first);
+  capture.on_fault_confirmed(again);
+  capture.on_fault_cleared(again);
+  capture.on_fault_confirmed(again);
+  ASSERT_TRUE(wait_for_row(again, scaled(std::chrono::milliseconds(10000))));
+
+  std::vector<std::string> codes;
+  for (const auto & f : read_freeze_frames(storage_->get_rosbag_file(first)->file_path)) {
+    codes.push_back(f["fault_code"]);
+  }
+  EXPECT_EQ(codes, (std::vector<std::string>{"STAYS", "COMES_BACK", "COMES_BACK"}));
   capture.stop();
 }
 
