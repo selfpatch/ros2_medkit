@@ -1959,21 +1959,17 @@ TEST_P(SeverityConsistencyNodeTest, EventsCarryTheSeverityGetShows) {
   ASSERT_TRUE(cleared.has_value());
   EXPECT_EQ(cleared->fault.severity, get("EVT_SEV").severity);
 
-  // WARN reports on the cleared CRITICAL record open occurrence 2 and confirm it as a WARN.
-  for (int i = 0; i < 3; ++i) {
-    ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_WARN, "/a"));
-  }
+  // A WARN report on a CRITICAL code starts occurrence 2 and confirms it at once.
+  ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_WARN, "/a"));
   auto reconfirmed = wait_for_event("EVT_SEV", FaultEvent::EVENT_CONFIRMED, 2);
   ASSERT_TRUE(reconfirmed.has_value()) << "no fault_confirmed event for occurrence 2";
   auto shown = get("EVT_SEV");
-  EXPECT_EQ(shown.severity, Fault::SEVERITY_WARN);
+  EXPECT_EQ(shown.severity, Fault::SEVERITY_CRITICAL);
   EXPECT_EQ(shown.status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(reconfirmed->fault.severity, shown.severity);
   EXPECT_EQ(reconfirmed->fault.status, shown.status);
 
-  // A lower report inside the occurrence updates the fault and keeps its severity.
-  ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_CRITICAL, "/a"));
-  ASSERT_TRUE(wait_for_event("EVT_SEV", FaultEvent::EVENT_UPDATED, 2).has_value());
+  // A lower report inside the occurrence updates the fault and keeps the code's severity.
   received_events_.clear();
   ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_ERROR, "/a"));
   auto updated = wait_for_event("EVT_SEV", FaultEvent::EVENT_UPDATED, 2);
@@ -2007,10 +2003,10 @@ TEST_P(SeverityConsistencyNodeTest, AuditRowsCarryTheStoredSeverity) {
     ASSERT_TRUE(report("AUDIT_REACT", Fault::SEVERITY_WARN, "/a"));
   }
   ASSERT_TRUE(wait_for_event("AUDIT_REACT", FaultEvent::EVENT_CONFIRMED, 2).has_value());
-  EXPECT_EQ(get("AUDIT_REACT").severity, warn);
+  EXPECT_EQ(get("AUDIT_REACT").severity, error);
   EXPECT_EQ(
       audit_rows("AUDIT_REACT"),
-      (Rows{{"occurred", error}, {"confirmed", error}, {"cleared", error}, {"occurred", warn}, {"confirmed", warn}}));
+      (Rows{{"occurred", error}, {"confirmed", error}, {"cleared", error}, {"occurred", error}, {"confirmed", error}}));
 
   // The near-miss rows of the same reports keep what was reported.
   std::vector<int> near_miss_severities;
@@ -2040,7 +2036,7 @@ class SeverityEntityThresholdNodeTest : public SeverityConsistencyNodeTest {
 
 INSTANTIATE_TEST_SUITE_P(Backends, SeverityEntityThresholdNodeTest, ::testing::Values("memory", "sqlite"));
 
-TEST_P(SeverityEntityThresholdNodeTest, CriticalReportConfirmsUnderAnEntityThreshold) {
+TEST_P(SeverityEntityThresholdNodeTest, CriticalCodeConfirmsUnderAnEntityThreshold) {
   const std::string slow = "/robot/slow/sensor";
 
   // The override is in effect: one WARN report from the entity leaves a new code pending.
@@ -2053,10 +2049,9 @@ TEST_P(SeverityEntityThresholdNodeTest, CriticalReportConfirmsUnderAnEntityThres
   ASSERT_TRUE(call_clear_fault("ENTITY_CRIT"));
   ASSERT_TRUE(report("ENTITY_CRIT", Fault::SEVERITY_WARN, slow));
   auto shown = get("ENTITY_CRIT");
-  EXPECT_EQ(shown.status, Fault::STATUS_PREFAILED) << "the cleared CRITICAL does not bypass the entity's threshold";
-  EXPECT_EQ(shown.severity, Fault::SEVERITY_WARN);
+  EXPECT_EQ(shown.status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(shown.severity, Fault::SEVERITY_CRITICAL);
   EXPECT_EQ(shown.occurrence_count, 2u);
-  ASSERT_TRUE(report("ENTITY_CRIT", Fault::SEVERITY_CRITICAL, slow));
   auto event = wait_for_event("ENTITY_CRIT", FaultEvent::EVENT_CONFIRMED, 2);
   ASSERT_TRUE(event.has_value()) << "no fault_confirmed event for occurrence 2";
   EXPECT_EQ(event->fault.severity, Fault::SEVERITY_CRITICAL);
@@ -2108,12 +2103,12 @@ TEST_P(SeverityConsistencyNodeTest, SeverityMismatchIsLoggedOncePerCodeOwnerAndS
   for (int i = 0; i < 20; ++i) {
     ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_WARN, "/a"));
   }
-  EXPECT_EQ(logged().size(), 4u) << "a cleared record takes the severity of its next report";
+  EXPECT_EQ(logged().size(), 5u) << "a clear starts the record over: one line again, then none";
 
   ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_ERROR, "/a"));
   lines = logged();
-  ASSERT_EQ(lines.size(), 5u) << "a clear starts the lines over";
-  EXPECT_NE(lines[4].find("stored as WARN"), std::string::npos) << lines[4];
+  ASSERT_EQ(lines.size(), 6u);
+  EXPECT_NE(lines[5].find("CRITICAL"), std::string::npos) << lines[5];
 }
 
 TEST_P(SeverityConsistencyNodeTest, SeverityMismatchIsLoggedPerCode) {

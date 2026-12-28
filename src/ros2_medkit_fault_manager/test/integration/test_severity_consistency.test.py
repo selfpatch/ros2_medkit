@@ -17,12 +17,11 @@
 Severity contract of a fault record through a real fault manager on SQLite.
 
 The database starts as one written before records had an owner, so the first
-start migrates it. The fault manager is then restarted twice on it. A record
-keeps the highest severity reported while its fault lasts. A fault that comes
-back after a clear or a heal takes the severity of the report that brings it
-back. A confirmation stores the time of its own occurrence. A report whose
-severity differs from the stored one of a lasting fault is logged once per
-process.
+start migrates it. The fault manager is then restarted twice on it. Every
+record here is the shared record of its code. A record keeps the highest
+severity ever reported for it. A report on a CRITICAL record confirms it. A
+confirmation stores the time of its own occurrence. A report whose severity
+differs from the stored one is logged once per process.
 """
 
 import os
@@ -57,7 +56,7 @@ ALL_STATUSES = [
     Fault.STATUS_PREFAILED, Fault.STATUS_PREPASSED, Fault.STATUS_CONFIRMED,
     Fault.STATUS_HEALED, Fault.STATUS_CLEARED,
 ]
-MISMATCH_LINE = "Fault 'SEV_LASTS' reported with severity WARN"
+MISMATCH_LINE = "Fault 'SEV_CRIT' reported with severity WARN"
 TIMEOUT_SEC = 30.0 * time_scale()
 LEGACY_CONFIRMED_AT_NS = 1_000_000_000
 
@@ -96,9 +95,7 @@ def seed_legacy_database():
 
 # Codes whose records are per source, so the stored severity decides immediate confirmation. The
 # migrated rows and every other code are shared records, where the report's severity decides.
-PER_SOURCE_CODES = (
-    'SEV_CRIT', 'HEAL_CRIT', 'SEV_LASTS',
-    *(f'SEV_MARK_{i}' for i in range(1, 9)))
+PER_SOURCE_CODES = ('SEV_CRIT', 'HEAL_CRIT') + tuple(f'SEV_MARK_{i}' for i in range(1, 9))
 THRESHOLDS_PATH = os.path.join(DB_DIR, 'fault_thresholds.yaml')
 
 
@@ -247,13 +244,9 @@ class TestSeverityConsistency(unittest.TestCase):
                     return
         self.fail('the restarted fault manager never answered list_faults')
 
-    @staticmethod
-    def _output(proc_output):
-        return ''.join(io.text.decode(errors='replace') for io in proc_output)
-
     def _mismatch_lines(self, proc_output):
         """
-        Count the SEV_LASTS mismatch warnings logged so far.
+        Count the SEV_CRIT mismatch warnings logged so far.
 
         A marker code mismatches once, after everything reported before it. The output is one
         ordered stream, so once the marker's line has arrived every earlier line has too.
@@ -264,10 +257,11 @@ class TestSeverityConsistency(unittest.TestCase):
         self._report(marker, Fault.SEVERITY_WARN)
         marker_line = f"Fault '{marker}' reported with severity WARN"
 
-        poll(lambda: marker_line in self._output(proc_output), TIMEOUT_SEC)
-        self.assertIn(
-            marker_line, self._output(proc_output), 'the marker mismatch was never logged')
-        return self._output(proc_output).count(MISMATCH_LINE)
+        def text():
+            return ''.join(io.text.decode(errors='replace') for io in proc_output)
+        poll(lambda: marker_line in text(), TIMEOUT_SEC)
+        self.assertIn(marker_line, text(), 'the marker mismatch was never logged')
+        return text().count(MISMATCH_LINE)
 
     def test_severity_contract_across_restarts(self, fault_manager_node, proc_output):
         self._prime_events()
@@ -287,9 +281,9 @@ class TestSeverityConsistency(unittest.TestCase):
             fault = self._fault('LEGACY_CONF_AT')
             self.assertEqual(fault.status, Fault.STATUS_PREFAILED)
             self.assertEqual(fault.occurrence_count, 2)
-        with self.subTest(case='migrated, cleared CRITICAL, WARN'):
+        with self.subTest(case='migrated shared CRITICAL, WARN: the report decides'):
             fault = self._fault('LEGACY_CRIT')
-            self.assertEqual(fault.severity, Fault.SEVERITY_WARN)
+            self.assertEqual(fault.severity, Fault.SEVERITY_CRITICAL)
             self.assertEqual(fault.status, Fault.STATUS_PREFAILED)
 
         # Process 1: CRITICAL, cleared; CRITICAL, healed; ERROR confirmed, cleared.
@@ -302,14 +296,6 @@ class TestSeverityConsistency(unittest.TestCase):
         self._passed('HEAL_CRIT')
         self.assertEqual(self._fault('HEAL_CRIT').status, Fault.STATUS_HEALED)
 
-        # The shared record of a code, on the same path.
-        self._report('HEAL_SHARED', Fault.SEVERITY_CRITICAL)
-        self._passed('HEAL_SHARED')
-        self._passed('HEAL_SHARED')
-        self.assertEqual(self._fault('HEAL_SHARED').status, Fault.STATUS_HEALED)
-
-        self._report('SEV_LASTS', Fault.SEVERITY_CRITICAL)
-
         for _ in range(3):
             self._report('CONF_AT', Fault.SEVERITY_ERROR)
         self.assertEqual(self._fault('CONF_AT').status, Fault.STATUS_CONFIRMED)
@@ -319,47 +305,32 @@ class TestSeverityConsistency(unittest.TestCase):
 
         self._restart(fault_manager_node)
 
-        # Process 2: WARN reports bring a CRITICAL fault back as WARN, after a clear or a heal.
+        # Process 2: one WARN report on a CRITICAL code confirms it, after a clear or a heal.
         self._report('SEV_CRIT', Fault.SEVERITY_WARN)
-        with self.subTest(case='CRITICAL, clear, restart, one WARN'):
+        self._report('HEAL_CRIT', Fault.SEVERITY_WARN)
+        with self.subTest(case='CRITICAL, clear, restart, WARN'):
             fault = self._fault('SEV_CRIT')
-            self.assertEqual(fault.severity, Fault.SEVERITY_WARN)
-            self.assertEqual(fault.status, Fault.STATUS_PREFAILED)
-            self.assertEqual(fault.occurrence_count, 2)
-        for _ in range(2):
-            self._report('SEV_CRIT', Fault.SEVERITY_WARN)
-        with self.subTest(case='CRITICAL, clear, restart, WARN confirmed'):
-            fault = self._fault('SEV_CRIT')
-            self.assertEqual(fault.severity, Fault.SEVERITY_WARN)
+            self.assertEqual(fault.severity, Fault.SEVERITY_CRITICAL)
             self.assertEqual(fault.status, Fault.STATUS_CONFIRMED)
+            self.assertEqual(fault.occurrence_count, 2)
             event = self._wait_for_event('SEV_CRIT', FaultEvent.EVENT_CONFIRMED, 2)
             self.assertIsNotNone(event, 'no fault_confirmed event for occurrence 2')
-            self.assertEqual(event.fault.severity, Fault.SEVERITY_WARN)
+            self.assertEqual(event.fault.severity, Fault.SEVERITY_CRITICAL)
 
-        # From HEALED at 1 the counter needs four FAILED reports to reach -3.
-        for code in ('HEAL_CRIT', 'HEAL_SHARED'):
-            for _ in range(3):
-                self._report(code, Fault.SEVERITY_WARN)
-            with self.subTest(case='CRITICAL, heal, restart, WARN under the latch', code=code):
-                fault = self._fault(code)
-                self.assertEqual(fault.status, Fault.STATUS_HEALED)
-                self.assertEqual(fault.severity, Fault.SEVERITY_CRITICAL)
-            self._report(code, Fault.SEVERITY_WARN)
-            with self.subTest(case='CRITICAL, heal, restart, WARN confirmed', code=code):
-                fault = self._fault(code)
-                self.assertEqual(fault.status, Fault.STATUS_CONFIRMED)
-                self.assertEqual(fault.severity, Fault.SEVERITY_WARN)
-                self.assertEqual(fault.occurrence_count, 1)
+        with self.subTest(case='CRITICAL, heal, restart, WARN'):
+            fault = self._fault('HEAL_CRIT')
+            self.assertEqual(fault.severity, Fault.SEVERITY_CRITICAL)
+            self.assertEqual(fault.status, Fault.STATUS_CONFIRMED)
+            self.assertEqual(fault.occurrence_count, 1)
 
         with self.subTest(case='no pending CRITICAL'):
             pending = self._list(statuses=[Fault.STATUS_PREFAILED, Fault.STATUS_PREPASSED],
                                  severity=Fault.SEVERITY_CRITICAL)
-            self.assertEqual(sorted(pending), [])
+            # LEGACY_CRIT is a shared record, which a WARN report leaves pending.
+            self.assertEqual(sorted(pending), ['LEGACY_CRIT'])
 
         for _ in range(9):
-            self._report('SEV_LASTS', Fault.SEVERITY_WARN)
-        with self.subTest(case='CRITICAL, restart, WARN: the fault lasts'):
-            self.assertEqual(self._fault('SEV_LASTS').severity, Fault.SEVERITY_CRITICAL)
+            self._report('SEV_CRIT', Fault.SEVERITY_WARN)
 
         self._report('CONF_AT', Fault.SEVERITY_ERROR)
         with self.subTest(case='reactivated, not yet confirmed'):
@@ -367,11 +338,6 @@ class TestSeverityConsistency(unittest.TestCase):
 
         with self.subTest(case='mismatch logged once in this process'):
             self.assertEqual(self._mismatch_lines(proc_output), 1)
-        # The marker of _mismatch_lines came after these reports, so their lines would be here.
-        for code in ('SEV_CRIT', 'HEAL_CRIT'):
-            with self.subTest(case='no mismatch on a fault that ended', code=code):
-                self.assertNotIn(f"Fault '{code}' reported with severity",
-                                 self._output(proc_output))
 
         self._restart(fault_manager_node)
 
@@ -395,7 +361,7 @@ class TestSeverityConsistency(unittest.TestCase):
             self.assertGreater(occurrence_start_ns, first_confirmed_at)
 
         for _ in range(10):
-            self._report('SEV_LASTS', Fault.SEVERITY_WARN)
+            self._report('SEV_CRIT', Fault.SEVERITY_WARN)
         with self.subTest(case='the bound restarts with the process'):
             self.assertEqual(self._mismatch_lines(proc_output), 2)
 

@@ -55,6 +55,7 @@ struct FaultManagerConfig {
   bool healing_enabled{false};
   int64_t healing_threshold{3};
   double auto_confirm_after_sec{0.0};
+  bool reset_severity_on_recurrence{false};
 
   /// Requests ~/report_fault holds until the executor reads them. A reporter has one request in
   /// flight per fault code. Past the depth the middleware drops requests without an answer.

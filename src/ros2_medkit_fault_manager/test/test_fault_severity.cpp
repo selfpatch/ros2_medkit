@@ -15,10 +15,9 @@
 /// Severity contract of a fault record, run against both storage backends.
 ///
 /// A record (fault_code, owner) has one severity: the highest any FAILED report from its owner has
-/// carried while the fault lasts. A fault that ended comes back with the severity of the report that
-/// brings it back: the first FAILED on a CLEARED record, the FAILED that confirms a HEALED one. With
-/// critical_immediate_confirm no per-source record is CRITICAL in PREFAILED or PREPASSED. Another
-/// owner's record of the same code is untouched.
+/// carried, within an occurrence and across occurrences. With critical_immediate_confirm, a report
+/// on a record whose stored severity is CRITICAL confirms it, so no stored record is CRITICAL in
+/// PREFAILED or PREPASSED. Another owner's record of the same code is untouched.
 
 #include <gtest/gtest.h>
 
@@ -140,7 +139,7 @@ class FaultSeverityTest : public ::testing::Test {
 using Backends = ::testing::Types<InMemoryFaultStorage, SqliteFaultStorage>;
 TYPED_TEST_SUITE(FaultSeverityTest, Backends);
 
-TYPED_TEST(FaultSeverityTest, CriticalThenClearedWarnIsAWarnAtEveryThreshold) {
+TYPED_TEST(FaultSeverityTest, CriticalThenClearedWarnConfirmsAtEveryThreshold) {
   for (const int32_t threshold : {-1, -2, -3}) {
     const auto config = confirm_at(threshold);
     ASSERT_TRUE(config.critical_immediate_confirm);
@@ -153,22 +152,21 @@ TYPED_TEST(FaultSeverityTest, CriticalThenClearedWarnIsAWarnAtEveryThreshold) {
 
     EXPECT_TRUE(this->failed(code, Fault::SEVERITY_WARN, 1, config)) << "a report on a CLEARED record is an occurrence";
     const auto f = this->fault(code);
-    EXPECT_EQ(f.severity, Fault::SEVERITY_WARN) << "the new occurrence takes the severity of its report";
-    EXPECT_EQ(f.status, threshold == -1 ? Fault::STATUS_CONFIRMED : Fault::STATUS_PREFAILED)
-        << "the cleared CRITICAL does not bypass the debounce";
+    EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL) << "the record keeps the highest severity ever reported";
+    EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED) << "a CRITICAL record confirms on its first report";
     EXPECT_EQ(f.occurrence_count, 2u);
     EXPECT_TRUE(this->pending_critical().empty());
   }
 }
 
-TYPED_TEST(FaultSeverityTest, TimeBasedConfirmationSkipsARecordConfirmedAtTheReport) {
+TYPED_TEST(FaultSeverityTest, TimeBasedConfirmationFindsACriticalRecordConfirmedAtTheReport) {
   auto config = confirm_at(-3);
   config.auto_confirm_after_sec = 5.0;
   this->storage_->set_debounce_config(config);
 
   this->failed("TIMED_CRIT", Fault::SEVERITY_CRITICAL, 0, config);
   ASSERT_TRUE(this->clear("TIMED_CRIT"));
-  this->failed("TIMED_CRIT", Fault::SEVERITY_CRITICAL, 1, config);
+  this->failed("TIMED_CRIT", Fault::SEVERITY_WARN, 1, config);
   this->failed("TIMED_WARN", Fault::SEVERITY_WARN, 1, config);
   EXPECT_EQ(this->fault("TIMED_CRIT").status, Fault::STATUS_CONFIRMED) << "confirmed by the report, not the sweep";
   EXPECT_EQ(this->fault("TIMED_WARN").status, Fault::STATUS_PREFAILED);
@@ -188,6 +186,7 @@ TYPED_TEST(FaultSeverityTest, AnotherOwnersCriticalDoesNotConfirmThisRecord) {
   const auto config = confirm_at(-3);
 
   this->failed("SHARED_CRIT", Fault::SEVERITY_CRITICAL, 0, config, "/a");
+  ASSERT_TRUE(this->clear("SHARED_CRIT", "/a"));
 
   EXPECT_TRUE(this->failed("SHARED_CRIT", Fault::SEVERITY_WARN, 1, config, "/b")) << "/b owns no record yet";
   auto b = this->fault("SHARED_CRIT", "/b");
@@ -199,13 +198,12 @@ TYPED_TEST(FaultSeverityTest, AnotherOwnersCriticalDoesNotConfirmThisRecord) {
   EXPECT_EQ(a.severity, Fault::SEVERITY_CRITICAL);
   EXPECT_EQ(a.status, Fault::STATUS_CONFIRMED);
   b = this->fault("SHARED_CRIT", "/b");
-  EXPECT_EQ(b.status, Fault::STATUS_PREFAILED) << "a report on /a leaves /b's record as it was";
+  EXPECT_EQ(b.status, Fault::STATUS_PREFAILED) << "confirming /a leaves /b's record as it was";
   EXPECT_TRUE(this->pending_critical().empty());
 }
 
 TYPED_TEST(FaultSeverityTest, WarnCriticalWarnWithinAnOccurrence) {
-  auto config = confirm_at(-3);
-  config.healing_enabled = true;
+  const auto config = confirm_at(-3);
 
   this->failed("W_C_W", Fault::SEVERITY_WARN, 0, config);
   EXPECT_EQ(this->fault("W_C_W").status, Fault::STATUS_PREFAILED);
@@ -220,23 +218,9 @@ TYPED_TEST(FaultSeverityTest, WarnCriticalWarnWithinAnOccurrence) {
   EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL) << "a lower report does not lower the record";
   EXPECT_EQ(f.occurrence_count, 1u);
-
-  // The stored CRITICAL decides: a WARN on it puts a counter of 2 back to -1, so healing at 3 takes four PASSED.
-  ASSERT_EQ(config.healing_threshold, 3);
-  int64_t second = 3;
-  for (int i = 0; i < 5; ++i) {
-    this->passed("W_C_W", second++, config);
-  }
-  this->failed("W_C_W", Fault::SEVERITY_WARN, second++, config);
-  for (int i = 0; i < 3; ++i) {
-    this->passed("W_C_W", second++, config);
-    EXPECT_EQ(this->fault("W_C_W").status, Fault::STATUS_CONFIRMED);
-  }
-  this->passed("W_C_W", second++, config);
-  EXPECT_EQ(this->fault("W_C_W").status, Fault::STATUS_HEALED);
 }
 
-TYPED_TEST(FaultSeverityTest, WarnCriticalClearWarnDebouncesTheNewOccurrence) {
+TYPED_TEST(FaultSeverityTest, WarnCriticalClearWarnConfirmsTheNewOccurrence) {
   const auto config = confirm_at(-3);
 
   this->failed("W_C_CLR_W", Fault::SEVERITY_WARN, 0, config);
@@ -245,13 +229,13 @@ TYPED_TEST(FaultSeverityTest, WarnCriticalClearWarnDebouncesTheNewOccurrence) {
 
   this->failed("W_C_CLR_W", Fault::SEVERITY_WARN, 2, config);
   const auto f = this->fault("W_C_CLR_W");
-  EXPECT_EQ(f.severity, Fault::SEVERITY_WARN);
-  EXPECT_EQ(f.status, Fault::STATUS_PREFAILED);
+  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(f.occurrence_count, 2u);
   EXPECT_TRUE(this->pending_critical().empty());
 }
 
-TYPED_TEST(FaultSeverityTest, HealedCriticalRecordComesBackWithTheConfirmingSeverity) {
+TYPED_TEST(FaultSeverityTest, HealedCriticalRecordConfirmsOnTheNextFailed) {
   // Healing at 1: one FAILED confirms at -1, two PASSED reach 1 and heal.
   DebounceConfig config = confirm_at(-3);
   config.healing_enabled = true;
@@ -262,31 +246,12 @@ TYPED_TEST(FaultSeverityTest, HealedCriticalRecordComesBackWithTheConfirmingSeve
   this->passed("HEAL_CRIT", 2, config);
   ASSERT_EQ(this->fault("HEAL_CRIT").status, Fault::STATUS_HEALED);
 
-  // From 1 the counter needs four FAILED reports to reach -3.
-  for (int64_t s = 3; s < 6; ++s) {
-    EXPECT_FALSE(this->failed("HEAL_CRIT", Fault::SEVERITY_WARN, s, config)) << "HEALED is not an occurrence boundary";
-    const auto held = this->fault("HEAL_CRIT");
-    EXPECT_EQ(held.status, Fault::STATUS_HEALED) << "the healed CRITICAL does not bypass the latch";
-    EXPECT_EQ(held.severity, Fault::SEVERITY_CRITICAL) << "a report under the latch leaves the severity";
-  }
-  EXPECT_FALSE(this->failed("HEAL_CRIT", Fault::SEVERITY_WARN, 6, config));
-  auto f = this->fault("HEAL_CRIT");
-  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
-  EXPECT_EQ(f.severity, Fault::SEVERITY_WARN) << "the fault is back with the severity of its report";
+  EXPECT_FALSE(this->failed("HEAL_CRIT", Fault::SEVERITY_WARN, 3, config)) << "HEALED is not an occurrence boundary";
+  const auto f = this->fault("HEAL_CRIT");
+  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED) << "the latch does not hold a CRITICAL record back";
+  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
   EXPECT_EQ(f.occurrence_count, 1u);
   EXPECT_EQ(f.first_occurred_ns, at(0));
-
-  // Healed as WARN. An ERROR under the latch leaves it, a CRITICAL report passes the latch.
-  for (int64_t s = 7; s < 11; ++s) {
-    this->passed("HEAL_CRIT", s, config);
-  }
-  ASSERT_EQ(this->fault("HEAL_CRIT").status, Fault::STATUS_HEALED);
-  this->failed("HEAL_CRIT", Fault::SEVERITY_ERROR, 11, config);
-  EXPECT_EQ(this->fault("HEAL_CRIT").severity, Fault::SEVERITY_WARN);
-  this->failed("HEAL_CRIT", Fault::SEVERITY_CRITICAL, 12, config);
-  f = this->fault("HEAL_CRIT");
-  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
-  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
 }
 
 TYPED_TEST(FaultSeverityTest, HealedWarnRecordStillWalksBackThroughTheLatch) {
@@ -331,7 +296,7 @@ TYPED_TEST(FaultSeverityTest, CriticalBypassOffLeavesTheReactivationToTheDebounc
   this->failed("NO_BYPASS_REACT", Fault::SEVERITY_WARN, 3, config);
   auto f = this->fault("NO_BYPASS_REACT");
   EXPECT_EQ(f.status, Fault::STATUS_PREFAILED) << "without the bypass a CRITICAL record reactivates like any other";
-  EXPECT_EQ(f.severity, Fault::SEVERITY_WARN);
+  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
   EXPECT_EQ(f.occurrence_count, 2u);
 
   this->failed("NO_BYPASS_REACT", Fault::SEVERITY_WARN, 4, config);
@@ -340,7 +305,7 @@ TYPED_TEST(FaultSeverityTest, CriticalBypassOffLeavesTheReactivationToTheDebounc
   EXPECT_EQ(this->fault("NO_BYPASS_REACT").status, Fault::STATUS_CONFIRMED);
 }
 
-TYPED_TEST(FaultSeverityTest, SeverityDropsOnlyWithANewOccurrence) {
+TYPED_TEST(FaultSeverityTest, SeverityNeverDropsWithinOrAcrossOccurrences) {
   for (const int32_t threshold : {-1, -3}) {
     const auto config = confirm_at(threshold);
     const std::string code = "NO_DROP_T" + std::to_string(-threshold);
@@ -352,16 +317,14 @@ TYPED_TEST(FaultSeverityTest, SeverityDropsOnlyWithANewOccurrence) {
     EXPECT_EQ(this->fault(code).severity, Fault::SEVERITY_ERROR);
 
     ASSERT_TRUE(this->clear(code));
-    EXPECT_EQ(this->fault(code).severity, Fault::SEVERITY_ERROR) << "the clear itself leaves the severity";
     this->failed(code, Fault::SEVERITY_WARN, 3, config);
     const auto f = this->fault(code);
-    EXPECT_EQ(f.severity, Fault::SEVERITY_WARN);
+    EXPECT_EQ(f.severity, Fault::SEVERITY_ERROR);
     EXPECT_EQ(f.occurrence_count, 2u);
-    const std::vector<std::string> active = {Fault::STATUS_PREFAILED, Fault::STATUS_CONFIRMED};
-    EXPECT_TRUE(this->storage_->list_faults(true, Fault::SEVERITY_ERROR, active).empty())
+    EXPECT_TRUE(
+        this->storage_->list_faults(true, Fault::SEVERITY_WARN, {Fault::STATUS_PREFAILED, Fault::STATUS_CONFIRMED})
+            .empty())
         << "the severity filter matches the stored severity";
-    ASSERT_EQ(this->storage_->list_faults(true, Fault::SEVERITY_WARN, active).size(), 1u);
-    ASSERT_TRUE(this->clear(code));
   }
 }
 
@@ -509,7 +472,7 @@ class SqliteSeverityTest : public ::testing::Test {
   std::string record_owner_{kOwner};
 };
 
-TEST_F(SqliteSeverityTest, CriticalClearRestartWarnIsAWarn) {
+TEST_F(SqliteSeverityTest, CriticalClearRestartWarnConfirms) {
   const auto config = confirm_at(-3);
   failed("CRIT_RESTART", Fault::SEVERITY_CRITICAL, 0, config);
   ASSERT_TRUE(clear("CRIT_RESTART"));
@@ -518,9 +481,10 @@ TEST_F(SqliteSeverityTest, CriticalClearRestartWarnIsAWarn) {
   failed("CRIT_RESTART", Fault::SEVERITY_WARN, 1, config);
 
   const auto f = fault("CRIT_RESTART");
-  EXPECT_EQ(f.severity, Fault::SEVERITY_WARN);
-  EXPECT_EQ(f.status, Fault::STATUS_PREFAILED);
+  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(f.occurrence_count, 2u);
+  EXPECT_EQ(confirmed_at("CRIT_RESTART"), at(1));
 }
 
 TEST_F(SqliteSeverityTest, ReactivationThatConfirmsAtOnceRecordsItsOwnTime) {
@@ -532,22 +496,23 @@ TEST_F(SqliteSeverityTest, ReactivationThatConfirmsAtOnceRecordsItsOwnTime) {
   failed("CONF_AT_NOW", Fault::SEVERITY_WARN, 1, config);
   EXPECT_EQ(confirmed_at("CONF_AT_NOW"), at(1));
 
-  // A CRITICAL report confirms a debounced reactivation at once, and records that instant.
+  // A CRITICAL record confirms a debounced reactivation at once, and records that instant.
   const auto debounced = confirm_at(-3);
   failed("CONF_AT_CRIT", Fault::SEVERITY_CRITICAL, 2, debounced);
   ASSERT_TRUE(clear("CONF_AT_CRIT"));
-  failed("CONF_AT_CRIT", Fault::SEVERITY_CRITICAL, 3, debounced);
+  failed("CONF_AT_CRIT", Fault::SEVERITY_INFO, 3, debounced);
   EXPECT_EQ(confirmed_at("CONF_AT_CRIT"), at(3));
 }
 
-TEST_F(SqliteSeverityTest, MigratedClearedCriticalRecordComesBackAsAWarn) {
+TEST_F(SqliteSeverityTest, MigratedClearedCriticalRecordConfirmsOnAWarn) {
   const auto config = confirm_at(-3);
   open_legacy_per_source_database("MIGRATED_CRIT", Fault::SEVERITY_CRITICAL, Fault::STATUS_CLEARED, at(0));
 
   failed("MIGRATED_CRIT", Fault::SEVERITY_WARN, 2, config);
   const auto f = fault("MIGRATED_CRIT");
-  EXPECT_EQ(f.status, Fault::STATUS_PREFAILED);
-  EXPECT_EQ(f.severity, Fault::SEVERITY_WARN);
+  EXPECT_EQ(f.status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(f.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(confirmed_at("MIGRATED_CRIT"), at(2));
 }
 
 TEST_F(SqliteSeverityTest, TimeBasedConfirmationKeepsTheConfirmationTimeOfTheReport) {
@@ -557,7 +522,7 @@ TEST_F(SqliteSeverityTest, TimeBasedConfirmationKeepsTheConfirmationTimeOfTheRep
 
   failed("TIMED", Fault::SEVERITY_CRITICAL, 0, config);
   ASSERT_TRUE(clear("TIMED"));
-  failed("TIMED", Fault::SEVERITY_CRITICAL, 1, config);
+  failed("TIMED", Fault::SEVERITY_WARN, 1, config);
   ASSERT_EQ(fault("TIMED").status, Fault::STATUS_CONFIRMED);
   ASSERT_EQ(confirmed_at("TIMED"), at(1)) << "confirmed by the report";
 
@@ -637,19 +602,13 @@ struct Model {
   uint8_t severity{0};
   uint32_t occurrence_count{0};
 
-  /// @param healed_before Whether the record was HEALED before @p e
-  /// @param healed_after Whether the record is HEALED after @p e
-  void apply(const Event & e, bool healed_before, bool healed_after) {
+  void apply(const Event & e) {
     switch (e.kind) {
       case Kind::kFailed:
         if (!exists || cleared) {
           ++occurrence_count;
         }
-        if (!exists || cleared || (healed_before && !healed_after)) {
-          severity = e.severity;
-        } else if (!healed_after) {
-          severity = std::max(severity, e.severity);
-        }
+        severity = exists ? std::max(severity, e.severity) : e.severity;
         exists = true;
         cleared = false;
         break;
@@ -702,9 +661,8 @@ std::string check(const fd::FaultRecord & f, const Model & m, const Event & e, b
     if (pending(f.status)) {
       out << where << " CRITICAL in " << f.status << "; ";
     }
-    if (addressed && e.kind == Kind::kFailed && e.severity == Fault::SEVERITY_CRITICAL &&
-        f.status != Fault::STATUS_CONFIRMED) {
-      out << where << " a CRITICAL report left " << f.status << "; ";
+    if (addressed && e.kind == Kind::kFailed && f.status != Fault::STATUS_CONFIRMED) {
+      out << where << " FAILED on a CRITICAL record left " << f.status << "; ";
     }
   }
   return out.str();
@@ -744,7 +702,6 @@ void run_sweep(const DebounceConfig & config, const std::string & tag, int lengt
     }
     const std::string code = tag + "_" + std::to_string(index);
     std::array<Model, kOwners.size()> models{};
-    std::array<bool, kOwners.size()> healed{};
     for (int step = 0; step < length; ++step) {
       const auto & e = kAlphabet[seq[static_cast<size_t>(step)]];
       const auto t = at(step);
@@ -763,13 +720,11 @@ void run_sweep(const DebounceConfig & config, const std::string & tag, int lengt
       for (size_t o = 0; o < kOwners.size(); ++o) {
         const std::string owner = kOwners[o];
         const bool addressed = owner == e.owner;
+        if (addressed) {
+          models[o].apply(e);
+        }
         const auto mem = memory.get_fault(FaultId{code, owner});
         const auto sql = sqlite.get_fault(FaultId{code, owner});
-        const bool healed_now = mem && mem->status == Fault::STATUS_HEALED;
-        if (addressed) {
-          models[o].apply(e, healed[o], healed_now);
-          healed[o] = healed_now;
-        }
         if (mem.has_value() != models[o].exists || sql.has_value() != models[o].exists) {
           diff += owner + " existence differs; ";
         } else if (models[o].exists) {

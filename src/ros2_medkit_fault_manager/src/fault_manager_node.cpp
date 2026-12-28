@@ -959,9 +959,11 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
   c.healing_enabled = declare_parameter<bool>("healing_enabled", c.healing_enabled);
   c.healing_threshold = declare_parameter<int64_t>("healing_threshold", c.healing_threshold);
   c.auto_confirm_after_sec = declare_parameter<double>("auto_confirm_after_sec", c.auto_confirm_after_sec);
-  // Read once, when the service is created.
+  // Read once, at startup.
   rcl_interfaces::msg::ParameterDescriptor read_only;
   read_only.read_only = true;
+  c.reset_severity_on_recurrence =
+      declare_parameter<bool>("reset_severity_on_recurrence", c.reset_severity_on_recurrence, read_only);
   c.report_fault_queue_depth =
       declare_parameter<int64_t>("report_fault_queue_depth", c.report_fault_queue_depth, read_only);
   c.snapshots_recapture_cooldown_sec =

@@ -342,6 +342,7 @@ TEST(FaultManagerCoreAudit, AReportReadAfterTheNextOccurrenceIsAuditedWithItsOwn
   core::FaultManagerConfig config;
   config.storage_type = "memory";
   config.confirmation_threshold = -3;
+  config.reset_severity_on_recurrence = true;
   config.audit_log_enabled = true;
   config.audit_log_database_path = audit_path.string();
   {

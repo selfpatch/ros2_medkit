@@ -67,6 +67,10 @@ struct DebounceConfig {
   /// record by the severity the report gives it (severity_after_failed).
   bool critical_immediate_confirm{true};
 
+  /// Whether a CLEARED or HEALED fault that comes back takes the severity of the report that brings it back.
+  /// When false, a record keeps the highest severity ever reported for it.
+  bool reset_severity_on_recurrence{false};
+
   /// Time-based auto-confirmation. If > 0, PREFAILED faults older than this are auto-confirmed.
   /// 0.0 = disabled.
   double auto_confirm_after_sec{0.0};
@@ -83,11 +87,12 @@ std::string compute_debounce_status(int32_t counter, const std::string & current
 /// Whether a fault in this status has ended: CLEARED or HEALED.
 bool fault_has_ended(const std::string & status);
 
-/// Severity a FAILED report gives a record in @p current_status. While the fault lasts it is the higher of
-/// @p stored and @p reported. A fault that has ended comes back with @p reported. A report that leaves the
+/// Severity a FAILED report gives a record in @p current_status: the higher of @p stored and @p reported. With
+/// reset_severity_on_recurrence a fault that has ended comes back with @p reported. A report that leaves the
 /// record HEALED does not bring it back, so the caller then keeps @p stored. Single source of truth shared by
 /// the storage backends.
-uint8_t severity_after_failed(const std::string & current_status, uint8_t stored, uint8_t reported);
+uint8_t severity_after_failed(const std::string & current_status, uint8_t stored, uint8_t reported,
+                              const DebounceConfig & config);
 
 /// Whether a just-applied report counts as a near miss: a FAILED report that moved the debounce
 /// counter without leaving the fault CONFIRMED - the fault nearly happened. PASSED reports move the

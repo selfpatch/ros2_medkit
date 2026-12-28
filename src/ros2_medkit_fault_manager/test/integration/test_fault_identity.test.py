@@ -256,7 +256,7 @@ class TestFaultIdentity(unittest.TestCase):
         self.assertTrue(self._confirmed_events(code), f'no fault_confirmed event for {code}')
 
     def _critical_clear_warn(self, code, first_source, second_source):
-        """CRITICAL, clear the record, then a WARN. Returns when its events are here."""
+        """CRITICAL, clear the record, then a WARN: the sequence that tells the two rules apart."""
         self.assertTrue(self._report(code, first_source, severity=Fault.SEVERITY_CRITICAL))
         self._wait_for_confirmed_event(code)
         cleared = self._clear(code)
@@ -274,22 +274,21 @@ class TestFaultIdentity(unittest.TestCase):
         self._critical_clear_warn(code, '/crit/a', '/crit/b')
         record = self._get(code).fault
         self.assertEqual(record.status, Fault.STATUS_PREFAILED)
-        self.assertEqual(record.severity, Fault.SEVERITY_WARN)
         self.assertEqual(record.occurrence_count, 2)
         request = ListFaults.Request()
         listed = self._call(self.list_client, request).faults
         self.assertEqual([f for f in listed if f.fault_code == code], [])
         self.assertEqual(len(self._confirmed_events(code)), 1)
 
-    def test_a_cleared_per_source_critical_comes_back_as_a_warn(self):
-        """CRITICAL from /a, clear, WARN from /a on a per_source code stays pending."""
+    def test_a_per_source_record_confirms_on_its_stored_severity(self):
+        """CRITICAL from /a, clear, WARN from /a on a per_source code confirms at once."""
         code = 'ID.CRIT_PER'
         self._critical_clear_warn(code, '/crit/a', '/crit/a')
         record = self._get(code).fault
-        self.assertEqual(record.status, Fault.STATUS_PREFAILED)
-        self.assertEqual(record.severity, Fault.SEVERITY_WARN)
+        self.assertEqual(record.status, Fault.STATUS_CONFIRMED)
+        self.assertEqual(record.severity, Fault.SEVERITY_CRITICAL)
         self.assertEqual(record.occurrence_count, 2)
-        self.assertEqual(len(self._confirmed_events(code)), 1)
+        self.assertEqual(len(self._confirmed_events(code)), 2)
 
     def _wait_for_confirmed_events(self, code, count):
         deadline = time.monotonic() + TIMEOUT_SEC

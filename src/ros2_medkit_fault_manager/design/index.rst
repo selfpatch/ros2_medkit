@@ -198,7 +198,7 @@ Main Components
    the same key
    - Protected by ``std::mutex`` for concurrent service request handling
    - Keeps one record per ``FaultId``: one record shared by every source of a code, or one per source for a code configured ``per_source``
-   - Keeps the highest severity per record while the fault lasts (``severity_after_failed``)
+   - Implements severity escalation per record (higher severity overwrites lower, across occurrences too)
    - Tracks occurrence counts and all reporting sources per record
 
 4. **FaultState** - Internal representation of one fault record
@@ -282,10 +282,9 @@ Reports a new fault or updates an existing one.
 - **Record identity**: ``FaultManagerCore::record_id_for`` decides it. A code configured ``per_source``
   has one record per source_id, any other code one record shared by all its sources (owner ``*``,
   which ``ReportFault`` refuses as a source_id). Each record is debounced, cleared and healed on its own
-- **Severity escalation**: A record's severity is updated if a higher one is reported while the fault
-  lasts. A fault that comes back after a clear or a heal takes the severity of its report
+- **Severity escalation**: A record's severity is updated if a higher one is reported for it
 - **Severity mismatch**: A FAILED report whose severity differs from the stored severity of its
-  per-source record while the fault lasts is logged as a warning, once per code, source and reported severity until the
+  per-source record is logged as a warning, once per code, source and reported severity until the
   record is cleared or the node restarts
 - **Request queue**: Holds ``report_fault_queue_depth`` requests (default 100) until the executor
   reads them. The default service QoS holds 10. A reporter has one request in flight per fault code,
@@ -444,22 +443,26 @@ Severity Escalation
 ~~~~~~~~~~~~~~~~~~~
 
 When a record is re-reported with a higher severity, the stored severity is updated. This
-ensures the record reflects the worst-case condition reported while the fault lasts.
+ensures the record reflects the worst-case condition reported for it.
 Severity levels are ordered:
 ``INFO(0) < WARN(1) < ERROR(2) < CRITICAL(3)``.
 
-A record has one severity. The maximum is kept while the fault lasts, across restarts too. Different
-severities from one source for one code mean a misconfigured reporter, and the maximum is the
-conservative choice.
+A record has one severity. The maximum is kept within an occurrence and across occurrences: a
+FAILED report on a CLEARED record starts a new occurrence (``first_occurred`` and
+``occurrence_count`` move) but does not lower the severity, and SQLite keeps it across restarts.
+Different severities from one source for one code mean a misconfigured reporter, and the maximum
+is the conservative choice.
 
-A fault that has ended comes back with the severity of the report that brings it back. All three
+``reset_severity_on_recurrence`` (default ``false``) limits the maximum to the time the fault lasts. A
+fault that has ended then comes back with the severity of the report that brings it back. All three
 backends take the rule from ``severity_after_failed``:
 
-- **CLEARED**: the first FAILED report. It also starts a new occurrence (``first_occurred`` and
-  ``occurrence_count`` move).
+- **CLEARED**: the first FAILED report.
 - **HEALED**: the FAILED report that confirms the record again. ``first_occurred`` and
-  ``occurrence_count`` do not move. A FAILED report that the latch holds in HEALED leaves the
-  severity, because the fault is not back.
+  ``occurrence_count`` do not move. A FAILED report that the latch holds in HEALED leaves the severity,
+  because the fault is not back.
+
+The option is global. Records of one code never resolve two different values.
 
 - **Reads, subscribers and the audit log** carry the stored severity of the record:
   ``list_faults``, ``get_fault``, the ``FaultEvent`` payload, and through it the gateway's
@@ -468,9 +471,10 @@ backends take the rule from ``severity_after_failed``:
   transition.
 - **Near-miss entries** carry the reported severity: the series is per-report history.
 - **Mismatch warning**: when a FAILED report carries another severity than the one stored for its
-  per-source record while the fault lasts, the node logs the code, both severities and the source. A
-  set of ``(fault_code, source_id, severity)`` keys limits it to one line per key until the record is
-  cleared or the node restarts, so the log volume does not follow the report rate.
+  record, the node logs the code, both severities and the source. A set of
+  ``(fault_code, source_id, severity)`` keys limits it to one line per key until the record is
+  cleared or the node restarts, so the log volume does not follow the report rate. With
+  ``reset_severity_on_recurrence`` a report on a CLEARED or HEALED record is not a mismatch.
 
 Status Lifecycle (Debounce Model)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -486,10 +490,11 @@ Faults follow an AUTOSAR DEM-style debounce lifecycle:
 FAILED events decrement the debounce counter (towards confirmation).
 PASSED events increment the debounce counter (towards healing).
 CRITICAL severity bypasses debounce and confirms immediately. On a shared record the severity of
-the report decides. On a per-source record the check reads the severity the report gives the record, so
-any FAILED report on a pending record stored as CRITICAL confirms it, and no report leaves a per-source
-record CRITICAL in PREFAILED or PREPASSED. A CLEARED or HEALED record takes the severity of the report,
-so only a CRITICAL report bypasses the debounce or the latch there.
+the report decides. On a per-source record the check reads the stored severity after the report is
+applied, so any FAILED report on a record stored as CRITICAL confirms it, from CLEARED and from the
+HEALED latch alike, and no report leaves a per-source record CRITICAL in PREFAILED or PREPASSED. With
+``reset_severity_on_recurrence`` a CLEARED or HEALED record takes the severity of the report first, so
+only a CRITICAL report bypasses the debounce or the latch there.
 
 
 The counter is always clamped to ``[confirmation_threshold, healing_threshold]`` so a long run of

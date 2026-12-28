@@ -361,7 +361,7 @@ class FaultManagerCore {
   /// Queues a capture of @p id with @p severity unless @p id is inside its recapture cooldown.
   void capture_on_confirm(const FaultId & id, uint8_t severity);
   /// Warns once per (code, source, severity) when a FAILED report disagrees with the stored severity of a
-  /// per-source record whose fault lasts.
+  /// per-source record.
   void warn_severity_mismatch(const fd::FaultReport & report, uint8_t stored_severity);
 
   struct DebouncePolicyWitness {

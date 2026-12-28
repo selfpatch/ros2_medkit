@@ -958,7 +958,8 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
       sources_set.insert(source_id);
       sources.assign(sources_set.begin(), sources_set.end());
 
-      int new_severity = severity_after_failed(current_status, static_cast<uint8_t>(existing_severity), severity);
+      int new_severity =
+          severity_after_failed(current_status, static_cast<uint8_t>(existing_severity), severity, config);
 
       // Increment count with saturation - only on a genuine new occurrence (reactivation
       // after CLEARED). A still-active fault being re-reported (level-triggered poller,
@@ -981,7 +982,7 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
       } else {
         new_status = compute_debounce_status(debounce_counter, current_status, config);
       }
-      if (new_status == fd::fault_status::kHealed) {
+      if (config.reset_severity_on_recurrence && new_status == fd::fault_status::kHealed) {
         new_severity = existing_severity;  // the fault is not back
       }
 

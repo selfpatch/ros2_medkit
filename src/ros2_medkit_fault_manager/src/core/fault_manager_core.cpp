@@ -596,8 +596,10 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
   }
 
   // Only a per-source record confirms on its stored severity, so only there a report of another severity needs
-  // explaining. The stored severity of a fault that ended decides nothing.
-  if (fault_before && failed && id.owner != kSharedOwner && !fault_has_ended(fault_before->status) &&
+  // explaining. With reset_severity_on_recurrence the stored severity of a fault that ended decides nothing.
+  const bool severity_resets =
+      fault_before && resolved_config.reset_severity_on_recurrence && fault_has_ended(fault_before->status);
+  if (fault_before && failed && id.owner != kSharedOwner && !severity_resets &&
       report.severity != fault_before->severity) {
     warn_severity_mismatch(report, fault_before->severity);
   }
@@ -850,7 +852,7 @@ void FaultManagerCore::decide_report(const CommittedReport & committed, const st
   fd::FaultRecord record = *fault;
   if (committed.report.kind == fd::ReportKind::kFailed) {
     record.severity = committed.before ? severity_after_failed(committed.before->status, committed.before->severity,
-                                                               committed.report.severity)
+                                                               committed.report.severity, committed.config)
                                        : committed.report.severity;
   }
   const bool confirmed =
@@ -1287,11 +1289,12 @@ void FaultManagerCore::warn_severity_mismatch(const fd::FaultReport & report, ui
     return;
   }
   logf(log_, LogLevel::kWarn, config_.logger_name,
-       "Fault '%s' reported with severity %s by '%s', but its record is stored as %s. A record "
-       "keeps the highest severity reported while the fault lasts. Check the reporter's configuration. Logged "
+       "Fault '%s' reported with severity %s by '%s', but its record is stored as %s. A record has one "
+       "severity and keeps the highest %s. Check the reporter's configuration. Logged "
        "once per code, source and severity until the record is cleared or the node restarts.",
        report.fault_code.c_str(), severity_name(report.severity), report.source_id.c_str(),
-       severity_name(stored_severity));
+       severity_name(stored_severity),
+       config_.reset_severity_on_recurrence ? "reported while the fault lasts" : "ever reported");
 }
 
 void FaultManagerCore::warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,

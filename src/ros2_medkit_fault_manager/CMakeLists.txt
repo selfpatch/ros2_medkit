@@ -428,6 +428,12 @@ endif()
   medkit_add_launch_test(test_severity_consistency test/integration/test_severity_consistency.test.py
     TIMEOUT 300 LABELS "integration")
 
+  # reset_severity_on_recurrence: true, on each storage.
+  medkit_add_launch_test(test_severity_recurrence_memory test/integration/test_severity_recurrence.test.py
+    TIMEOUT 120 LABELS "integration" ENV "SEVERITY_RECURRENCE_STORAGE=memory")
+  medkit_add_launch_test(test_severity_recurrence_sqlite test/integration/test_severity_recurrence.test.py
+    TIMEOUT 120 LABELS "integration" ENV "SEVERITY_RECURRENCE_STORAGE=sqlite")
+
   medkit_add_launch_test(test_rosbag_entity_scope test/integration/test_rosbag_entity_scope.test.py TIMEOUT 120
     LABELS "integration")
 
@@ -450,6 +456,9 @@ endif()
 
   # A report PostgreSQL committed is accepted when the read after it fails, and announced later.
   if(POSTGRES_SUPPORT)
+    medkit_add_launch_test(test_severity_recurrence_pg test/integration/test_severity_recurrence.test.py
+      TIMEOUT 120 LABELS "integration" ENV "SEVERITY_RECURRENCE_STORAGE=postgres")
+
     # A database written before the owner column is migrated through the node, every row kept.
     medkit_add_launch_test(test_fault_migration_pg test/integration/test_fault_migration_pg.test.py
       TIMEOUT 180 LABELS "integration")
