@@ -3280,18 +3280,26 @@ TEST_F(PgFaultStorageTest, ASharedRecordConfirmsCriticalOnTheReportsSeverity) {
   ASSERT_TRUE(storage_->clear_fault(shared));
   EXPECT_TRUE(storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", "/b",
                                            clock.now().nanoseconds(), config));
-  EXPECT_EQ(storage_->get_fault(shared)->severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(storage_->get_fault(shared)->severity, Fault::SEVERITY_WARN) << "a new occurrence, a new severity";
   EXPECT_EQ(storage_->get_fault(shared)->status, Fault::STATUS_PREFAILED) << "the report's severity decides";
 
-  storage_->report_fault_event(per_source, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "", "/a",
-                               clock.now().nanoseconds(), config);
-  ASSERT_TRUE(storage_->clear_fault(per_source));
-  storage_->report_fault_event(per_source, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", "/a",
-                               clock.now().nanoseconds(), config);
+  // A CRITICAL record left pending with the bypass off: the next WARN tells the two identities apart.
+  DebounceConfig no_bypass = config;
+  no_bypass.critical_immediate_confirm = false;
+  for (const FaultId & id : {FaultId{"CRIT_PENDING", ros2_medkit_fault_manager::kSharedOwner}, per_source}) {
+    storage_->report_fault_event(id, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "", "/a",
+                                 clock.now().nanoseconds(), no_bypass);
+    ASSERT_EQ(storage_->get_fault(id)->status, Fault::STATUS_PREFAILED);
+    storage_->report_fault_event(id, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", "/a", clock.now().nanoseconds(),
+                                 config);
+  }
+  EXPECT_EQ(storage_->get_fault(FaultId{"CRIT_PENDING", ros2_medkit_fault_manager::kSharedOwner})->status,
+            Fault::STATUS_PREFAILED)
+      << "the report's severity decides";
   EXPECT_EQ(storage_->get_fault(per_source)->status, Fault::STATUS_CONFIRMED) << "the stored severity decides";
 }
 
-TEST_F(PgFaultStorageTest, ACriticalRecordConfirmsOnAnyFailedReportAndAnotherOwnersIsUntouched) {
+TEST_F(PgFaultStorageTest, AFaultComesBackWithItsReportsSeverityAndAnotherOwnersIsUntouched) {
   rclcpp::Clock clock;
   DebounceConfig config;
   config.confirmation_threshold = -3;
@@ -3306,8 +3314,31 @@ TEST_F(PgFaultStorageTest, ACriticalRecordConfirmsOnAnyFailedReportAndAnotherOwn
   EXPECT_TRUE(storage_->report_fault_event(FaultId{"CRIT", a.owner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "",
                                            a.owner, clock.now().nanoseconds(), config))
       << "a report on a CLEARED record is an occurrence";
-  EXPECT_EQ(storage_->get_fault(a)->severity, Fault::SEVERITY_CRITICAL) << "the record keeps its highest severity";
-  EXPECT_EQ(storage_->get_fault(a)->status, Fault::STATUS_CONFIRMED) << "the stored severity decides, not the report's";
+  EXPECT_EQ(storage_->get_fault(a)->severity, Fault::SEVERITY_WARN) << "a new occurrence takes its report's severity";
+  EXPECT_EQ(storage_->get_fault(a)->status, Fault::STATUS_PREFAILED) << "the cleared CRITICAL bypasses nothing";
+
+  // CRITICAL confirms at -1, two PASSED heal at 1, four WARN reach -3.
+  config.healing_enabled = true;
+  config.healing_threshold = 1;
+  const FaultId healed{"CRIT_HEALED", "/a"};
+  auto report = [&](fd::ReportKind kind, uint8_t severity) {
+    storage_->report_fault_event(healed, kind, severity, "", healed.owner, clock.now().nanoseconds(), config);
+  };
+  report(fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL);
+  report(fd::ReportKind::kPassed, 0);
+  report(fd::ReportKind::kPassed, 0);
+  ASSERT_EQ(storage_->get_fault(healed)->status, Fault::STATUS_HEALED);
+  for (int i = 0; i < 3; ++i) {
+    report(fd::ReportKind::kFailed, Fault::SEVERITY_WARN);
+    EXPECT_EQ(storage_->get_fault(healed)->status, Fault::STATUS_HEALED);
+    EXPECT_EQ(storage_->get_fault(healed)->severity, Fault::SEVERITY_CRITICAL) << "still the severity it healed with";
+  }
+  report(fd::ReportKind::kFailed, Fault::SEVERITY_WARN);
+  EXPECT_EQ(storage_->get_fault(healed)->status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(storage_->get_fault(healed)->severity, Fault::SEVERITY_WARN);
+  report(fd::ReportKind::kFailed, Fault::SEVERITY_ERROR);
+  report(fd::ReportKind::kFailed, Fault::SEVERITY_WARN);
+  EXPECT_EQ(storage_->get_fault(healed)->severity, Fault::SEVERITY_ERROR) << "the highest while the fault lasts";
 
   storage_->report_fault_event(FaultId{"CRIT", b.owner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", b.owner,
                                clock.now().nanoseconds(), config);
