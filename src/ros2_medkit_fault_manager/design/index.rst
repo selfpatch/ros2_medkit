@@ -729,10 +729,16 @@ reader without medkit's message packages):
   the store and the graph before any lock. A repeat confirmation of a fault the running
   recording already serves adds neither; that includes a fault past
   ``kMaxAttachedFaults``, tracked in ``recorded_frames_`` for exactly this. The snapshot runs
-  beside the recording, so when it finishes ``on_snapshot_captured()`` writes the freeze-frame
-  record again for every served fault of its code whose stored frame is newer than the one in
-  the bag. It holds ``post_fault_timer_mutex_`` across the write, or the record could land in
-  the bag of a later recording.
+  beside the recording, tracked by a ``SnapshotRun``. When that ends, the freeze-frame record
+  is written again for every served fault of its code whose stored frame differs from the one
+  in the bag, with ``post_fault_timer_mutex_`` held, or the record could land in the bag of a
+  later recording. With ``wait_for_snapshot``, a recording that ends while such a run is in progress moves to
+  ``waiting_recordings_`` with its open writer, in the critical section that ends it. The
+  capture state is free from then on, so the next fault opens its own bag. The last run it
+  waits for closes it and queues it for the store. Its row carries the time and the duration
+  of the window, not of the wait, because retention orders recordings by that time.
+  ``stop()`` closes the waiting ones at once, and ``kMaxWaitingRecordings`` bounds the open
+  writers.
 - ``/medkit/topology`` (phase ``window_end``): built in
   ``finalize_post_fault_recording()`` before the locks and written under
   ``writer_mutex_`` just before the writer changes hands. Written only if

@@ -105,6 +105,7 @@ struct FaultManagerConfig {
   int64_t snapshots_rosbag_max_buffer_mb{256};
   int64_t snapshots_rosbag_max_bags_per_fault{1};
   bool snapshots_rosbag_auto_cleanup{true};
+  bool snapshots_rosbag_wait_for_snapshot{false};
 
   /// Applies the clamps, sign flips and fallbacks in place and returns the lines to log, in order.
   std::vector<ConfigNotice> validate();

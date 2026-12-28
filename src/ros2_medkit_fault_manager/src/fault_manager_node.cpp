@@ -26,6 +26,7 @@
 #include <iomanip>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -611,12 +612,14 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
               bag->on_fault_confirmed(id);
             }
           };
+          // Its end adds the snapshot to the recording, on every way out and after the recording
+          // below. Also for a joined record: the shared capture may finish while it joins the bag.
+          std::optional<RosbagCapture::SnapshotRun> snapshot_run;
+          if (snap && bag) {
+            snapshot_run.emplace(*bag, id.fault_code);
+          }
           if (!take_snapshot) {
             record_bag();
-            if (bag) {
-              // The shared capture may have finished while this fault joined the recording.
-              bag->on_snapshot_captured(id.fault_code);
-            }
             return;
           }
           if (!bag) {
@@ -637,7 +640,6 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
           }
           snap->capture(id);
           recording.get();
-          bag->on_snapshot_captured(id.fault_code);
         },
         config_.logger_name,
         [retention](const std::vector<FaultId> & ids, const std::vector<uint8_t> & severities) {
@@ -1042,6 +1044,8 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
         declare_parameter<int64_t>("snapshots.rosbag.max_bags_per_fault", c.snapshots_rosbag_max_bags_per_fault);
     c.snapshots_rosbag_auto_cleanup =
         declare_parameter<bool>("snapshots.rosbag.auto_cleanup", c.snapshots_rosbag_auto_cleanup);
+    c.snapshots_rosbag_wait_for_snapshot =
+        declare_parameter<bool>("snapshots.rosbag.wait_for_snapshot", c.snapshots_rosbag_wait_for_snapshot);
   } else {
     // Not declared, but the storage check reads it: another type stops the start as the declaration does.
     const auto & overrides = get_node_parameters_interface()->get_parameter_overrides();
@@ -1998,6 +2002,7 @@ SnapshotConfig FaultManagerNode::create_snapshot_config() {
     config.rosbag.max_buffer_mb = static_cast<size_t>(config_.snapshots_rosbag_max_buffer_mb);
     config.rosbag.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
     config.rosbag.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
+    config.rosbag.wait_for_snapshot = config_.snapshots_rosbag_wait_for_snapshot;
 
     RCLCPP_INFO(get_logger(),
                 "Rosbag capture enabled (duration=%.1fs+%.1fs, topics=%s, qos_match=%s, lazy=%s, format=%s, "

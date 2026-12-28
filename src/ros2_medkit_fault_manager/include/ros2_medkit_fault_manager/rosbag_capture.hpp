@@ -192,7 +192,7 @@ class RosbagCapture {
   /// JSON {fault_code, stamp_ns, fault: {...} | null, freeze_frame: {topic: value} |
   /// null, freeze_frame_captured_at_ns}. Read from the fault store at confirm time, so a
   /// bag copied off the robot carries the fault's state without the store. Written again
-  /// when the snapshot capture finishes inside the window (see on_snapshot_captured()).
+  /// when the snapshot capture finishes while the bag is open (see SnapshotRun).
   static constexpr const char * kFreezeFrameTopic = "/medkit/freeze_frame";
 
   /// Topic of the ROS graph snapshot in every recording: one std_msgs/msg/String
@@ -240,11 +240,28 @@ class RosbagCapture {
   void record_fault_report(const std::string & fault_code, bool failed, uint8_t severity,
                            const std::string & description, const std::string & source_id);
 
-  /// The snapshot capture of @p fault_code finished. It runs beside the recording, so the
-  /// confirmation record may lack its freeze frame: write the record again, with the frame, for
-  /// every fault of that code the running recording serves. No-op for a frame the bag already
-  /// has, and once the recording ended. By code: one capture can serve several sources.
-  void on_snapshot_captured(const std::string & fault_code);
+  /// While alive, a snapshot capture of @p fault_code is running. It runs beside the recording, so
+  /// the confirmation record may lack its freeze frame. The end writes the record again, with the
+  /// frame, for every fault of that code the recording serves, unless the bag has that frame. With
+  /// wait_for_snapshot, a recording whose window ends first stays open for it, apart from the
+  /// capture state: the next fault opens its own bag meanwhile. By code: one capture can serve several sources.
+  class SnapshotRun {
+   public:
+    SnapshotRun(RosbagCapture & capture, const std::string & fault_code);
+    ~SnapshotRun();
+    SnapshotRun(const SnapshotRun &) = delete;
+    SnapshotRun & operator=(const SnapshotRun &) = delete;
+    SnapshotRun(SnapshotRun &&) = delete;
+    SnapshotRun & operator=(SnapshotRun &&) = delete;
+
+   private:
+    RosbagCapture & capture_;
+    uint64_t run_{0};
+  };
+
+  /// Most recordings that wait for a snapshot at once. Each holds an open writer; one more closes
+  /// the oldest without its frame.
+  static constexpr size_t kMaxWaitingRecordings = 8;
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -493,6 +510,37 @@ class RosbagCapture {
   /// Hand @p recording to the store worker, starting it the first time.
   void enqueue_closed_recording(ClosedRecording recording);
 
+  /// A recording that ended, with its writer still open.
+  struct EndedRecording {
+    std::unique_ptr<rosbag2_cpp::Writer> writer;
+    ClosedRecording recording;
+    /// As recorded_frames_, for this recording.
+    std::map<FaultId, int64_t> frames;
+    /// Keys of snapshot_runs_ it waits for.
+    std::set<uint64_t> snapshots;
+  };
+
+  /// Keep @p ended open if wait_for_snapshot is set and a snapshot of one of its faults is running. Returns the
+  /// recording to close now: @p ended itself, the oldest waiting one past kMaxWaitingRecordings, or none. The caller
+  /// holds post_fault_timer_mutex_ and closes it after releasing that.
+  std::optional<EndedRecording> hold_for_snapshots_locked(EndedRecording ended);
+
+  /// Keys of the running snapshots of the codes in @p frames, none without wait_for_snapshot. The caller holds
+  /// post_fault_timer_mutex_.
+  std::set<uint64_t> snapshots_running_for_locked(const std::map<FaultId, int64_t> & frames) const;
+
+  /// Write @p record to a recording that waits. The caller holds post_fault_timer_mutex_. Never throws.
+  void write_to_ended(EndedRecording & ended, const BufferedMessage & record);
+
+  /// Close the writer and queue the recording for the store. The caller holds no lock of this class.
+  void close_ended_recording(EndedRecording ended);
+
+  /// Close every waiting recording without its frame (stop()).
+  void close_waiting_recordings();
+
+  /// Write the frames of snapshot @p run and close the recordings that waited for it only.
+  void finish_snapshot(uint64_t run);
+
   /// The store worker: runs store_closed_recording() for each queued recording,
   /// until the destructor asks it to stop and the queue is empty.
   void store_worker_loop();
@@ -718,6 +766,11 @@ class RosbagCapture {
   /// Per code of the in-flight recording, primary and attached, the delete generation it read at
   /// its latest confirmation. Guarded by post_fault_timer_mutex_.
   core::DeleteGenerations recording_generations_;
+  /// Snapshot captures in progress (see SnapshotRun): key to fault code. Guarded by
+  /// post_fault_timer_mutex_, as is waiting_recordings_, oldest first.
+  std::map<uint64_t, std::string> snapshot_runs_;
+  uint64_t last_snapshot_run_{0};
+  std::deque<EndedRecording> waiting_recordings_;
   /// Protects post_fault_timer_, the recording_post_fault_ transitions and the
   /// state above against concurrent access from on_fault_confirmed() (capture-pool
   /// thread) and post_fault_timer_callback() / stop() (executor thread). The
@@ -727,6 +780,7 @@ class RosbagCapture {
   /// Lock order (no cycle; every edge below is one-directional):
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> capture_topics_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> writer_mutex_
+  ///   node rosbag mutex -> post_fault_timer_mutex_ -> pending_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> node_ops_mutex_
   ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota and
   ///   floor checks)

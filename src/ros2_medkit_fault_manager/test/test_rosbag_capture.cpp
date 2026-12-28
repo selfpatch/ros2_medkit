@@ -1560,6 +1560,15 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
     return false;
   }
 
+  void store_frame(const FaultId & id, int64_t captured_at_ns) {
+    ros2_medkit_fault_manager::FreezeFrameData frame;
+    frame.fault_code = id.fault_code;
+    frame.owner = id.owner;
+    frame.data = R"({"/motor/temp":{"data":91.5}})";
+    frame.captured_at_ns = captured_at_ns;
+    storage_->store_freeze_frame(frame);
+  }
+
   /// Publish @p data once and spin until the capture has stamped it. Before a
   /// confirmation only the message callback reads @p clock. @p timeout is
   /// unscaled: wait_until scales it.
@@ -4428,6 +4437,15 @@ std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
   return read_json_channel(bag_path, RosbagCapture::kFreezeFrameTopic);
 }
 
+/// The capture time of the frame in each /medkit/freeze_frame record, null when it holds none.
+std::vector<nlohmann::json> frame_times(const std::string & bag_path) {
+  std::vector<nlohmann::json> times;
+  for (const auto & record : read_freeze_frames(bag_path)) {
+    times.push_back(record["freeze_frame_captured_at_ns"]);
+  }
+  return times;
+}
+
 }  // namespace
 
 TEST_F(RosbagCaptureIntegrationTest, TheConfirmWritesTheFaultAndItsFreezeFrameIntoTheBag) {
@@ -4533,14 +4551,6 @@ TEST_F(RosbagCaptureIntegrationTest, AFaultClearedAndConfirmedAgainInTheWindowGe
 TEST_F(RosbagCaptureIntegrationTest, ASnapshotThatFinishesInsideTheWindowIsInTheBag) {
   // The snapshot runs beside the recording, so the confirmation record is written
   // without its frame. One capture serves every source of a code.
-  const auto store_frame = [this](const FaultId & id, int64_t captured_at_ns) {
-    ros2_medkit_fault_manager::FreezeFrameData frame;
-    frame.fault_code = id.fault_code;
-    frame.owner = id.owner;
-    frame.data = R"({"/motor/temp":{"data":91.5}})";
-    frame.captured_at_ns = captured_at_ns;
-    storage_->store_freeze_frame(frame);
-  };
   const FaultId left{"SAMPLED", "/left"};
   const FaultId right{"SAMPLED", "/right"};
   const FaultId other = rec("NOT_SAMPLED");
@@ -4548,21 +4558,25 @@ TEST_F(RosbagCaptureIntegrationTest, ASnapshotThatFinishesInsideTheWindowIsInThe
   store_frame(right, 5);
 
   auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
   rosbag_config.duration_after_sec = static_cast<double>(scaled(std::chrono::milliseconds(1000)).count()) / 1000.0;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
   capture.on_fault_confirmed(left);
   capture.on_fault_confirmed(right);
   capture.on_fault_confirmed(other);
-  capture.on_snapshot_captured("SAMPLED");  // no new frame yet
+  const auto snapshot_done = [&capture]() {
+    RosbagCapture::SnapshotRun run(capture, "SAMPLED");
+  };
+  snapshot_done();  // no new frame yet
   store_frame(left, 7);
   store_frame(right, 7);
   store_frame(other, 7);
-  capture.on_snapshot_captured("SAMPLED");
-  capture.on_snapshot_captured("SAMPLED");  // a second source of the same capture
+  snapshot_done();
+  snapshot_done();  // a second source of the same capture
   ASSERT_TRUE(wait_for_row(left, scaled(std::chrono::milliseconds(10000))));
   store_frame(left, 9);
-  capture.on_snapshot_captured("SAMPLED");  // too late: no recording is open
+  snapshot_done();  // too late: no recording is open
 
   std::map<std::string, std::vector<nlohmann::json>> captured_at;
   for (const auto & f : read_freeze_frames(storage_->get_rosbag_file(left)->file_path)) {
@@ -4573,6 +4587,139 @@ TEST_F(RosbagCaptureIntegrationTest, ASnapshotThatFinishesInsideTheWindowIsInThe
   EXPECT_EQ(captured_at["SAMPLED/left"], (Times{nullptr, 7}));
   EXPECT_EQ(captured_at["SAMPLED/right"], (Times{5, 7}));
   EXPECT_EQ(captured_at[other.fault_code + other.owner], (Times{nullptr}));
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, ABagWaitsForItsSnapshotAndTheNextFaultKeepsItsHistory) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
+  const auto window = scaled(std::chrono::milliseconds(500));
+  rosbag_config.duration_after_sec = static_cast<double>(window.count()) / 1000.0;
+  rosbag_config.duration_sec = 60.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/wait_probe", 10);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  const FaultId slow = rec("SLOW_SNAPSHOT");
+  const FaultId next = rec("NEXT_FAULT");
+  auto first_run = std::make_unique<RosbagCapture::SnapshotRun>(capture, slow.fault_code);
+  auto second_run = std::make_unique<RosbagCapture::SnapshotRun>(capture, slow.fault_code);
+  RosbagCapture::SnapshotRun unrelated(capture, "UNRELATED");
+  capture.on_fault_confirmed(slow);
+  spin_for(window * 2);
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(storage_->get_rosbag_file(slow).has_value()) << "the bag did not wait for its snapshot";
+
+  ASSERT_TRUE(deliver(pub, clock, "before_next", std::chrono::milliseconds(5000)));
+  capture.on_fault_confirmed(next);
+  ASSERT_TRUE(wait_for_row(next, scaled(std::chrono::milliseconds(10000))));
+  const auto next_row = storage_->get_rosbag_file(next);
+  EXPECT_EQ(bag_strings(*next_row), std::vector<std::string>{"before_next"});
+
+  first_run.reset();
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(storage_->get_rosbag_file(slow).has_value()) << "the bag did not wait for the second snapshot";
+  store_frame(slow, 7);
+  second_run.reset();
+  ASSERT_TRUE(wait_for_row(slow, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(slow);
+  EXPECT_EQ(frame_times(row->file_path), (std::vector<nlohmann::json>{nullptr, 7}));
+  EXPECT_EQ(frame_times(next_row->file_path), std::vector<nlohmann::json>{nullptr});
+  EXPECT_LT(row->created_at_ns, next_row->created_at_ns) << "recordings are ordered by the end of their window";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, ABagWithoutAWindowWaitsForItsSnapshot) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
+  rosbag_config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/no_window_probe");
+  const FaultId id = rec("NO_WINDOW");
+  auto run = std::make_unique<RosbagCapture::SnapshotRun>(capture, id.fault_code);
+  capture.on_fault_confirmed(id);
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(storage_->get_rosbag_file(id).has_value());
+  store_frame(id, 7);
+  run.reset();
+  capture.wait_for_stored_recordings();
+  const auto row = storage_->get_rosbag_file(id);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(frame_times(row->file_path), (std::vector<nlohmann::json>{nullptr, 7}));
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, StopStoresABagThatWaitsForItsSnapshot) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  const FaultId id = rec("STOPPED");
+  RosbagCapture::SnapshotRun run(capture, id.fault_code);
+  capture.on_fault_confirmed(id);
+  capture.stop();
+  const auto row = storage_->get_rosbag_file(id);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(frame_times(row->file_path), std::vector<nlohmann::json>{nullptr});
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AFaultClearedWhileItsBagWaitsLeavesNoBag) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
+  rosbag_config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/cleared_probe");
+  const FaultId id = rec("CLEARED_WAITING");
+  auto run = std::make_unique<RosbagCapture::SnapshotRun>(capture, id.fault_code);
+  capture.on_fault_confirmed(id);
+  const auto bags = [this]() {
+    const std::filesystem::directory_iterator entries(temp_dir_);
+    return std::count_if(begin(entries), end(entries), [](const auto & entry) {
+      return entry.is_directory();
+    });
+  };
+  EXPECT_EQ(bags(), 1);
+  capture.on_fault_cleared(id);
+  run.reset();
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(storage_->get_rosbag_file(id).has_value());
+  EXPECT_EQ(bags(), 0);
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, OnlySoManyBagsWaitForASnapshot) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.wait_for_snapshot = true;
+  rosbag_config.duration_after_sec = 0.0;
+  rosbag_config.duration_sec = 60.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/many_probe", 10);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  auto run = std::make_unique<RosbagCapture::SnapshotRun>(capture, "MANY");
+  const auto fault = [](size_t i) {
+    return FaultId{"MANY", "/source_" + std::to_string(i)};
+  };
+  const auto stored = [&]() {
+    capture.wait_for_stored_recordings();
+    std::vector<size_t> rows;
+    for (size_t i = 0; i <= RosbagCapture::kMaxWaitingRecordings; ++i) {
+      if (storage_->get_rosbag_file(fault(i)).has_value()) {
+        rows.push_back(i);
+      }
+    }
+    return rows;
+  };
+  for (size_t i = 0; i <= RosbagCapture::kMaxWaitingRecordings; ++i) {
+    EXPECT_TRUE(stored().empty()) << "before bag " << i;
+    ASSERT_TRUE(deliver(pub, clock, "history", std::chrono::milliseconds(5000)));
+    capture.on_fault_confirmed(fault(i));
+  }
+  EXPECT_EQ(stored(), std::vector<size_t>{0}) << "the oldest is closed for the one past the cap";
+  run.reset();
+  EXPECT_EQ(stored().size(), RosbagCapture::kMaxWaitingRecordings + 1);
   capture.stop();
 }
 

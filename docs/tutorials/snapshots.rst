@@ -714,6 +714,10 @@ Rosbag Configuration Options
        it. Nothing reconstructs this name - the path is recorded in the
        database when the bag is written - so the shortening is not something
        callers need to reproduce.
+   * - ``snapshots.rosbag.wait_for_snapshot``
+     - ``false``
+     - Keep a bag open after its window until the fault's snapshot is done, so that
+       the bag holds the freeze frame. The recording is listed only then.
    * - ``snapshots.rosbag.auto_cleanup``
      - ``true``
      - Automatically delete a fault's bag when it is cleared. A recording

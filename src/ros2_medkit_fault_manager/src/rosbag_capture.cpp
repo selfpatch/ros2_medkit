@@ -535,6 +535,8 @@ void RosbagCapture::init(StorageProbeFn storage_probe) {
 
 RosbagCapture::~RosbagCapture() {
   stop();
+  // A post-fault timer or a confirmation that ran past stop() can have left one.
+  close_waiting_recordings();
 
   // The worker drains its queue before it exits, so a recording that a post-fault
   // timer closed after stop() is still stored.
@@ -587,6 +589,7 @@ void RosbagCapture::stop() {
   // cleared so a confirmation after a restart opens its own bag rather than
   // attaching to a recording whose timer is gone.
   finalize_post_fault_recording();
+  close_waiting_recordings();
   wait_for_stored_recordings();
 
   if (discovery_retry_timer_) {
@@ -965,6 +968,32 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
       created_topics_.clear();
       recording_span_sec = span_sec_since(recording_started_at_ns_.exchange(0));
     }
+    {
+      std::lock_guard<std::mutex> lock(capture_topics_mutex_);
+      active_capture_topics_.clear();
+    }
+    const int64_t created_at_ns = wall_clock_->now_ns();
+    std::optional<EndedRecording> to_close;
+    bool waits = false;
+    {
+      std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+      std::map<FaultId, int64_t> frames{{id, freeze_frame->captured_at_ns}};
+      waits = !snapshots_running_for_locked(frames).empty();
+      if (waits) {
+        {
+          std::lock_guard<std::mutex> plock(pending_mutex_);
+          pending_bytes_[bag_path] = recording_bytes_.exchange(0);
+        }
+        ClosedRecording recording{bag_path, id, {}, {{id, generation}}, recording_span_sec, created_at_ns};
+        to_close = hold_for_snapshots_locked({std::move(closing_writer), std::move(recording), std::move(frames), {}});
+      }
+    }
+    if (waits) {
+      if (to_close) {
+        close_ended_recording(std::move(*to_close));
+      }
+      return;
+    }
     // Closed outside writer_mutex_ and under plugin_mutex() instead. Both halves
     // of that matter. Keeping the close off writer_mutex_ was the original
     // author's call and the reason still holds: flush + the metadata.yaml write
@@ -980,7 +1009,6 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
     // The size is measured after the close: metadata.yaml exists only once the
     // writer is gone, and nothing here still needs either lock.
 
-    const int64_t created_at_ns = wall_clock_->now_ns();
     write_manifest(bag_path, created_at_ns);
     size_t bag_size = calculate_bag_size(bag_path);
 
@@ -1004,9 +1032,6 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
-
-    std::lock_guard<std::mutex> lock(capture_topics_mutex_);
-    active_capture_topics_.clear();
   }
 }
 
@@ -1385,33 +1410,157 @@ void RosbagCapture::drop_aged_reports_locked(int64_t now_ns) {
   }
 }
 
-void RosbagCapture::on_snapshot_captured(const std::string & fault_code) {
-  std::vector<FaultId> served;
+RosbagCapture::SnapshotRun::SnapshotRun(RosbagCapture & capture, const std::string & fault_code) : capture_(capture) {
+  std::lock_guard<std::mutex> lock(capture_.post_fault_timer_mutex_);
+  run_ = ++capture_.last_snapshot_run_;
+  capture_.snapshot_runs_.emplace(run_, fault_code);
+}
+
+RosbagCapture::SnapshotRun::~SnapshotRun() {
+  try {
+    capture_.finish_snapshot(run_);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(capture_.node_->get_logger(), "Failed to finish a snapshot for its recording: %s", e.what());
+  }
+}
+
+void RosbagCapture::finish_snapshot(uint64_t run) {
+  std::set<FaultId> served;
   {
     std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-    if (!recording_post_fault_.load()) {
-      return;
+    const std::string & code = snapshot_runs_.at(run);
+    const auto add = [&served, &code](const std::map<FaultId, int64_t> & frames) {
+      for (const auto & [id, captured_at_ns] : frames) {
+        if (id.fault_code == code) {
+          served.insert(id);
+        }
+      }
+    };
+    if (recording_post_fault_.load()) {
+      add(recorded_frames_);
     }
-    for (const auto & [id, captured_at_ns] : recorded_frames_) {
-      if (id.fault_code == fault_code) {
-        served.push_back(id);
+    for (const auto & waiting : waiting_recordings_) {
+      if (waiting.snapshots.count(run) > 0) {
+        add(waiting.frames);
       }
     }
   }
-  for (const auto & id : served) {
-    const auto record = make_freeze_frame_record(id);
-    // Held across the write, so the record cannot land in the bag of a later recording.
+  // Reads the store, so with no lock held. A failure must not keep a recording waiting.
+  std::map<FaultId, FreezeFrameRecord> records;
+  try {
+    for (const auto & id : served) {
+      records.emplace(id, make_freeze_frame_record(id));
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Failed to build a freeze-frame record: %s", e.what());
+  }
+
+  std::vector<EndedRecording> complete;
+  {
+    // Held across the writes, so a record cannot land in the bag of a later recording.
     std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-    const auto recorded = recorded_frames_.find(id);
-    if (!recording_post_fault_.load() || recorded == recorded_frames_.end()) {
-      continue;
+    // False when nothing was captured, or the bag has this frame already.
+    const auto is_new = [](std::map<FaultId, int64_t> & frames, const FaultId & id, int64_t captured_at_ns) {
+      const auto recorded = frames.find(id);
+      if (recorded == frames.end() || captured_at_ns == 0 || captured_at_ns == recorded->second) {
+        return false;
+      }
+      recorded->second = captured_at_ns;
+      return true;
+    };
+    for (const auto & [id, record] : records) {
+      if (recording_post_fault_.load() && is_new(recorded_frames_, id, record.captured_at_ns)) {
+        write_record(record.message);
+      }
     }
-    // Nothing captured, or the bag has this frame already.
-    if (record.captured_at_ns == 0 || record.captured_at_ns == recorded->second) {
-      continue;
+    for (auto waiting = waiting_recordings_.begin(); waiting != waiting_recordings_.end();) {
+      if (waiting->snapshots.erase(run) == 0) {
+        ++waiting;
+        continue;
+      }
+      for (const auto & [id, record] : records) {
+        if (is_new(waiting->frames, id, record.captured_at_ns)) {
+          write_to_ended(*waiting, record.message);
+        }
+      }
+      if (waiting->snapshots.empty()) {
+        complete.push_back(std::move(*waiting));
+        waiting = waiting_recordings_.erase(waiting);
+      } else {
+        ++waiting;
+      }
     }
-    recorded->second = record.captured_at_ns;
-    write_record(record.message);
+    snapshot_runs_.erase(run);
+  }
+  for (auto & ended : complete) {
+    close_ended_recording(std::move(ended));
+  }
+}
+
+void RosbagCapture::write_to_ended(EndedRecording & ended, const BufferedMessage & record) {
+  try {
+    // The confirmation record created the topic.
+    auto message = create_bag_message(record.topic, record.timestamp_ns,
+                                      record.serialized_data->get_rcl_serialized_message(), node_->get_logger());
+    if (!message) {
+      return;
+    }
+    ended.writer->write(message);
+    std::lock_guard<std::mutex> plock(pending_mutex_);
+    pending_bytes_[ended.recording.bag_path] += record.serialized_data->size();
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Failed to write a %s record to '%s': %s", record.topic.c_str(),
+                ended.recording.bag_path.c_str(), e.what());
+  }
+}
+
+std::set<uint64_t> RosbagCapture::snapshots_running_for_locked(const std::map<FaultId, int64_t> & frames) const {
+  std::set<uint64_t> runs;
+  if (!config_.wait_for_snapshot) {
+    return runs;
+  }
+  for (const auto & run : snapshot_runs_) {
+    const bool serves = std::any_of(frames.begin(), frames.end(), [&run](const auto & frame) {
+      return frame.first.fault_code == run.second;
+    });
+    if (serves) {
+      runs.insert(run.first);
+    }
+  }
+  return runs;
+}
+
+std::optional<RosbagCapture::EndedRecording> RosbagCapture::hold_for_snapshots_locked(EndedRecording ended) {
+  ended.snapshots = snapshots_running_for_locked(ended.frames);
+  if (ended.snapshots.empty()) {
+    return ended;
+  }
+  RCLCPP_DEBUG(node_->get_logger(), "Recording '%s' ended and waits for its snapshot",
+               ended.recording.bag_path.c_str());
+  waiting_recordings_.push_back(std::move(ended));
+  if (waiting_recordings_.size() <= kMaxWaitingRecordings) {
+    return std::nullopt;
+  }
+  EndedRecording oldest = std::move(waiting_recordings_.front());
+  waiting_recordings_.pop_front();
+  RCLCPP_WARN(node_->get_logger(), "More than %zu recordings wait for a snapshot, closing '%s' without its frame",
+              kMaxWaitingRecordings, oldest.recording.bag_path.c_str());
+  return oldest;
+}
+
+void RosbagCapture::close_ended_recording(EndedRecording ended) {
+  destroy_writer_under_plugin_lock(ended.writer);
+  enqueue_closed_recording(std::move(ended.recording));
+}
+
+void RosbagCapture::close_waiting_recordings() {
+  std::deque<EndedRecording> waiting;
+  {
+    std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+    waiting.swap(waiting_recordings_);
+  }
+  for (auto & ended : waiting) {
+    close_ended_recording(std::move(ended));
   }
 }
 
@@ -2770,13 +2919,10 @@ void RosbagCapture::finalize_post_fault_recording() {
   // a recording that is already being finalised. Testing the guard under the same
   // lock also settles a timer firing concurrently with stop() - the loser sees the
   // recording already claimed and returns.
-  std::set<FaultId> attached;
-  core::DeleteGenerations generations;
-  FaultId fault_id;
-  std::string bag_path;
+  EndedRecording ended;
+  std::string & bag_path = ended.recording.bag_path;
   int64_t started_at_ns = 0;
-  double recording_span_sec = 0.0;
-  std::unique_ptr<rosbag2_cpp::Writer> closing_writer;
+  std::optional<EndedRecording> to_close;
   // The window-end graph snapshot, built before the lock: enumerating the graph
   // under post_fault_timer_mutex_ would hold off every confirmation meanwhile.
   // Written below only if the recording it was built for is still the one being
@@ -2804,10 +2950,10 @@ void RosbagCapture::finalize_post_fault_recording() {
       post_fault_timer_->cancel();
     }
     recording_post_fault_.store(false);
-    attached.swap(attached_fault_ids_);
-    recorded_frames_.clear();
-    generations.swap(recording_generations_);
-    std::swap(fault_id, current_fault_id_);
+    ended.recording.attached_ids.swap(attached_fault_ids_);
+    ended.frames.swap(recorded_frames_);
+    ended.recording.delete_generations.swap(recording_generations_);
+    std::swap(ended.recording.fault_id, current_fault_id_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
     // finalise opens its own recording the moment the guard drops, and would
@@ -2827,7 +2973,7 @@ void RosbagCapture::finalize_post_fault_recording() {
       if (window_end_topology && topology_bag_path == bag_path) {
         write_record_locked(*window_end_topology);
       }
-      closing_writer = std::move(active_writer_);
+      ended.writer = std::move(active_writer_);
       created_topics_.clear();
       {
         // Taken after the last write, which needs this lock, and registered under the lock that
@@ -2841,7 +2987,7 @@ void RosbagCapture::finalize_post_fault_recording() {
       // on whatever the storage happens to be, and neither adds a message to the
       // bag. Charging them to the recording would inflate a stored duration_sec
       // without bound on slow storage.
-      recording_span_sec = span_sec_since(started_at_ns);
+      ended.recording.duration_sec = span_sec_since(started_at_ns);
     }
     {
       // The entity filter belongs to the recording being handed over, so it is
@@ -2861,6 +3007,13 @@ void RosbagCapture::finalize_post_fault_recording() {
       std::lock_guard<std::mutex> tlock(capture_topics_mutex_);
       active_capture_topics_.clear();
     }
+    // The end of the window, not of the wait below: recordings are ordered by it.
+    ended.recording.created_at_ns = wall_clock_->now_ns();
+    // Under the lock that ended the recording, or a snapshot could finish in between.
+    to_close = hold_for_snapshots_locked(std::move(ended));
+  }
+  if (!to_close) {
+    return;
   }
 
   // Closed outside all three of post_fault_timer_mutex_, capture_topics_mutex_ and
@@ -2878,23 +3031,15 @@ void RosbagCapture::finalize_post_fault_recording() {
   // the plugin lock and to nothing else, and a concurrent open_bag_writer() waits
   // behind it. It must also close BEFORE the size is measured below: metadata.yaml
   // is written by the destructor.
-  destroy_writer_under_plugin_lock(closing_writer);
-
+  //
   // Hashing reads every storage file, and the store and the quota sweep wait on the
   // fault store. On the executor thread that would hold every fault manager service
   // and the capture subscriptions for as long as it takes, so the rest is the store
   // worker's. The row is stored only after the manifest is written, so a recording
   // is never listed before its manifest exists.
   RCLCPP_DEBUG(node_->get_logger(), "Post-fault window of '%s' closed, recording '%s' waits for the store",
-               fault_id.fault_code.c_str(), bag_path.c_str());
-  ClosedRecording recording;
-  recording.bag_path = std::move(bag_path);
-  recording.fault_id = std::move(fault_id);
-  recording.attached_ids = std::move(attached);
-  recording.delete_generations = std::move(generations);
-  recording.duration_sec = recording_span_sec;
-  recording.created_at_ns = wall_clock_->now_ns();
-  enqueue_closed_recording(std::move(recording));
+               to_close->recording.fault_id.fault_code.c_str(), to_close->recording.bag_path.c_str());
+  close_ended_recording(std::move(*to_close));
 }
 
 void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {

@@ -221,6 +221,10 @@ rosbag:
   # A retention rule's on_cleared (keep or delete) replaces it for the faults it covers
   auto_cleanup: true
 
+  # Keep a bag open after its window until the fault's snapshot is done, so that
+  # the bag holds the freeze frame. The recording is listed only then
+  wait_for_snapshot: false
+
 # =============================================================================
 # Example Configurations
 # =============================================================================

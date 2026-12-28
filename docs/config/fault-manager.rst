@@ -746,6 +746,7 @@ Capture continuous rosbag recordings around fault events.
            max_total_storage_mb: 500       # Max total storage
            max_bags_per_fault: 1           # Recordings kept per fault record
            auto_cleanup: true              # Auto-delete old bags
+           wait_for_snapshot: false        # Hold a bag open for a slow snapshot
 
 .. list-table::
    :header-rows: 1
@@ -850,6 +851,11 @@ Capture continuous rosbag recordings around fault events.
        an acknowledgement takes away, so the cap governs retention there instead.
        A retention rule's ``on_cleared`` replaces it for the fault codes the rule
        covers (see Rosbag Retention Rules below).
+   * - ``rosbag.wait_for_snapshot``
+     - ``false``
+     - Keep a bag open after its window until the fault's snapshot is done, so that the bag
+       holds the freeze frame. The recording is listed only then. See
+       :ref:`rosbag-medkit-channels`.
 
 .. note::
 
@@ -914,21 +920,24 @@ every topic mode (the ``entity`` filter does not apply to them).
        ``*`` otherwise), the fault as stored at confirmation (``severity``, ``status``, occurrence times
        and count, ``reporting_sources``) and its freeze-frame snapshot. A part the store
        could not return is ``null``. One per fault the recording serves, attached faults
-       included, and a second one when the snapshot finishes after the confirmation and
-       before the recording ends.
+       included, and a second one when the snapshot finishes while the bag is open.
    * - ``/medkit/topology``
      - each confirmation, and window end
      - ``phase`` (``confirm`` or ``window_end``), ``nodes`` (name, publishers,
        subscribers, services) and ``topics`` (name to types), as the fault manager sees
        the ROS graph. Comparing the two phases shows nodes that left during the window.
 
-The recording does not wait for the snapshot. The first ``/medkit/freeze_frame`` record of
-a fault therefore holds ``null``, or the frame of an earlier occurrence, unless the snapshot
-was done by then: use the last record, and compare ``freeze_frame_captured_at_ns`` with
-``stamp_ns``. A snapshot slower than ``duration_after_sec`` is not in the recording, and with
-``duration_after_sec: 0`` only one that was done at the confirmation is. ``timeout_sec`` applies
-to each silent topic, so raise ``duration_after_sec`` or set ``background_capture`` if the frame
-has to travel with the bag.
+The snapshot is taken beside the recording. The first ``/medkit/freeze_frame`` record of a
+fault therefore holds ``null``, or the frame of an earlier occurrence, unless the snapshot was
+done by then: use the last record of the fault. By default, a snapshot slower than
+``duration_after_sec`` is not in the recording. ``timeout_sec`` applies to each silent topic, so
+several of them can delay it by that much each.
+
+With ``wait_for_snapshot: true`` the recording still stops taking topics and reports at the end
+of the window, but its bag stays open until the snapshot is done, and it is listed only then. A
+fault confirmed meanwhile gets its own bag, with its own history. The bag is closed without the
+frame when the fault manager shuts down first. At most 8 bags wait: one more closes the oldest,
+with a warning.
 
 The fault manager's view of the graph is what these record: SOVD apps and components
 are the gateway's model and are not part of the recording.
