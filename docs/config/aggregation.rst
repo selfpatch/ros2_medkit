@@ -520,10 +520,13 @@ on the aggregating gateway:
    gateway the client talks to, on its own entity ids, before anything is
    forwarded. A request the lists refuse never reaches a peer, and a peer needs
    no lists of its own for that. An entity that a peer declares is judged by its
-   id on this gateway: when an id collides with a local one the peer's entity is
-   renamed ``<peer>__<id>``, and an entry names one id or the other. A narrowed
-   role reaches the data of a peer's entity only as far as the peer's data list
-   that this gateway holds for it. A static peer needs ``peer_urls`` and
+   id on this gateway. An app whose id collides with a local app is renamed
+   ``<peer>__<id>``, and an entry names one id or the other; areas, components
+   and functions with the same id are merged into one entity (see
+   `Entity Merge Behavior`_). A narrowed role reaches the data of a peer's
+   entity only as far as the peer's data list that this gateway holds for it;
+   its operations and configurations are forwarded once an entry covers the
+   address. A static peer needs ``peer_urls`` and
    ``peer_names``; a peer that requires authentication needs ``forward_auth`` or
    ``peer_auth_header`` as above.
 

@@ -23,7 +23,6 @@ one entry per spelling and per prefix. Admin is sent to every address first and 
 handler there, so a refusal that follows is the lists and not a missing route.
 """
 
-import time
 import unittest
 
 import launch
@@ -47,6 +46,7 @@ from ros2_medkit_test_utils.role_access import (
     sweep_routes,
 )
 from ros2_medkit_test_utils.role_fixtures import check_rows
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORT_R = get_test_port(0)
 PORT_S = get_test_port(1)
@@ -178,8 +178,7 @@ def generate_test_description():
     nodes = create_demo_nodes(['temp_sensor', 'calibration', 'lidar_sensor'])
     return launch.LaunchDescription([
         *gateways.values(),
-        launch.actions.TimerAction(
-            period=2.0, actions=[*nodes, create_fault_manager_node()]),
+        *nodes, create_fault_manager_node(),
         launch_testing.actions.ReadyToTest(),
     ]), gateways
 
@@ -190,7 +189,7 @@ _observed = {}
 
 def client(name, port):
     if name not in _clients:
-        _clients[name] = RoleClient(port, prefix=name, fixture=name)
+        _clients[name] = RoleClient(port, prefix=name)
     return _clients[name]
 
 
@@ -201,13 +200,14 @@ def universe(name, port):
 
 def wait_for_lidar_faults(c):
     """Wait, as admin, until the lidar app's faults are listed under its area."""
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
+    def codes():
         r = c.request('admin', 'GET', '/areas/perception/faults')
-        if r.status_code == 200 and r.json().get('items'):
-            return {item['fault_code'] for item in r.json()['items']}
-        time.sleep(0.5)
-    raise AssertionError('no fault under /areas/perception after 60 s')
+        if r.status_code != 200:
+            return None
+        return {i['fault_code'] for i in r.json().get('items', [])}
+
+    return wait_until(codes, timeout=60.0, interval=0.5,
+                      message='no fault under /areas/perception')
 
 
 def ready(name, port):

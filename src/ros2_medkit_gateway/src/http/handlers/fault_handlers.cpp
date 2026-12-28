@@ -44,6 +44,7 @@
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/list_filter.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -221,6 +222,66 @@ json extract_primary_value(const std::string & message_type, const json & full_d
   return full_data;
 }
 
+/// Cuts a scoped fault list down to the faults the caller may `GET` and brings the member
+/// fields of its `x-medkit` along: only reporting sources that own a shown fault stay named.
+/// False when a fault has no code and the caller does not hold the whole collection.
+bool filter_scoped_faults(const ListFilter & filter, json & response, json & xm_json) {
+  if (!filter.active()) {
+    return true;
+  }
+  if (!filter.keep_in_json(response["items"], "fault_code")) {
+    return false;
+  }
+  std::set<std::string> shown;
+  const auto collect = [&shown](const json & sources) {
+    if (sources.is_array()) {
+      for (const auto & source : sources) {
+        if (source.is_string()) {
+          shown.insert(source.get<std::string>());
+        }
+      }
+    }
+  };
+  for (const auto & fault : response["items"]) {
+    if (fault.contains("reporting_sources")) {
+      collect(fault["reporting_sources"]);
+    }
+    if (fault.contains("x-medkit") && fault["x-medkit"].is_object() &&
+        fault["x-medkit"].contains("reporting_sources")) {
+      collect(fault["x-medkit"]["reporting_sources"]);
+    }
+  }
+  if (xm_json.contains("aggregation_sources") && xm_json["aggregation_sources"].is_array()) {
+    json kept = json::array();
+    for (const auto & source : xm_json["aggregation_sources"]) {
+      if (source.is_string() && shown.count(source.get<std::string>()) != 0) {
+        kept.push_back(source);
+      }
+    }
+    for (const char * key : {"app_count", "host_count"}) {
+      if (xm_json.contains(key)) {
+        xm_json[key] = static_cast<int64_t>(kept.size());
+      }
+    }
+    if (kept.empty()) {
+      xm_json.erase("aggregation_sources");
+    } else {
+      xm_json["aggregation_sources"] = std::move(kept);
+    }
+  }
+  if (xm_json.contains("peer_dropped_items") && xm_json["peer_dropped_items"].is_array()) {
+    json kept = json::array();
+    for (const auto & dropped : xm_json["peer_dropped_items"]) {
+      const std::string source = dropped.value("source_id", std::string());
+      if (source.empty() || filter.keeps(source)) {
+        kept.push_back(dropped);
+      }
+    }
+    xm_json["peer_dropped_items"] = std::move(kept);
+  }
+  return true;
+}
+
 /// Wrap a built JSON list payload in a typed FaultListResult envelope.
 dto::FaultListResult wrap_list_result(json payload) {
   dto::FaultListResult out;
@@ -314,7 +375,22 @@ FaultHandlers::record_lock_refusal(const http::TypedRequest & req, const json & 
   }
   for (const auto & entity_id : holders) {
     if (auto access = ctx_.validate_lock_access(req, entity_id, "faults"); !access) {
-      return access.error();
+      auto view = ctx_.view(req);
+      if (!view) {
+        return view.error();
+      }
+      const auto types = ctx_.services().entity_cache().entity_types_of(entity_id);
+      const bool named = !view->filtering() || std::any_of(types.begin(), types.end(), [&](SovdEntityType type) {
+        return (type == SovdEntityType::APP && view->sees_entity("apps", entity_id)) ||
+               (type == SovdEntityType::COMPONENT && view->sees_entity("components", entity_id));
+      });
+      if (named) {
+        return access.error();
+      }
+      // The refusal must not name an entity the role does not see, nor its lock.
+      return make_error(access.error().http_status, access.error().code,
+                        "A record of this fault is protected by a lock on another entity",
+                        json{{"collection", "faults"}});
     }
   }
   return std::nullopt;
@@ -802,6 +878,15 @@ http::Result<dto::FaultListResult> FaultHandlers::list_faults(const http::TypedR
     }
     const auto entity_info = *entity_result;
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::make_unexpected(view.error());
+    }
+    const ListFilter role_filter(*view, entity_info.type, entity_id, "faults");
+    const auto unfilterable = []() {
+      return tl::make_unexpected(HandlerContext::rbac_refusal(403, "The list of this collection cannot be filtered"));
+    };
+
     // Delegate to plugin FaultProvider if entity is plugin-owned. Plugins
     // without a FaultProvider report via ReportFault only (the native path):
     // their faults live in the fault_manager, so fall through to the shared
@@ -813,8 +898,12 @@ http::Result<dto::FaultListResult> FaultHandlers::list_faults(const http::TypedR
         try {
           auto result = fault_prov->list_faults(entity_id);
           if (!result) {
-            return tl::make_unexpected(
-                make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
+            return tl::make_unexpected(scrubbed(
+                make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}),
+                role_filter));
+          }
+          if (!filter_list_body(role_filter, result->content, "fault_code")) {
+            return unfilterable();
           }
           return std::move(*result);
         } catch (const std::exception & e) {
@@ -902,6 +991,9 @@ http::Result<dto::FaultListResult> FaultHandlers::list_faults(const http::TypedR
 #pragma GCC diagnostic pop
       merge_peer_items(ctx_.aggregation_manager(), raw_req, response, xm_json, &entity_info.peer_targets,
                        &entity_info.member_routes);
+      if (!filter_scoped_faults(role_filter, response, xm_json)) {
+        return unfilterable();
+      }
       xm_json["count"] = static_cast<int64_t>(response["items"].size());
       response["x-medkit"] = std::move(xm_json);
       return wrap_list_result(std::move(response));
@@ -943,8 +1035,61 @@ http::Result<dto::FaultListResult> FaultHandlers::list_faults(const http::TypedR
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
       const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
+      const size_t local_items = response["items"].size();
       merge_peer_items(ctx_.aggregation_manager(), raw_req, response, xm_json, &entity_info.peer_targets,
                        &entity_info.member_routes);
+      // Faults a peer sent: its sources are peer nodes, whatever local app shares their name.
+      static const char * const kFromPeer = "x-from-peer";
+      for (size_t i = local_items; i < response["items"].size(); ++i) {
+        response["items"][i][kFromPeer] = true;
+      }
+      if (!filter_scoped_faults(role_filter, response, xm_json)) {
+        return unfilterable();
+      }
+      bool peer_sourced = false;
+      for (auto & fault : response["items"]) {
+        peer_sourced = peer_sourced || fault.contains(kFromPeer);
+        fault.erase(kFromPeer);
+      }
+      if (view->filtering() && xm_json.contains("component_count") && peer_sourced) {
+        // The component of a peer fault is not known here; a smaller number would be wrong.
+        xm_json.erase("component_count");
+      }
+      if (view->filtering() && xm_json.contains("component_count")) {
+        // Components that own a fault the caller is shown, whether or not it may see the component.
+        std::set<std::string> shown;
+        for (const auto & fault : response["items"]) {
+          if (fault.contains("reporting_sources") && fault["reporting_sources"].is_array()) {
+            for (const auto & source : fault["reporting_sources"]) {
+              if (source.is_string()) {
+                shown.insert(source.get<std::string>());
+              }
+            }
+          }
+        }
+        std::set<std::string> owners;
+        std::set<std::string> mapped;
+        for (const auto & app : cache.get_apps()) {
+          const std::string fqn = app.external.value_or(false) ? app.id : app.effective_fqn();
+          if (shown.count(fqn) != 0 && !app.component_id.empty()) {
+            owners.insert(app.component_id);
+            mapped.insert(fqn);
+          }
+        }
+        for (const auto & source : shown) {
+          const auto component = cache.get_component(source);
+          if (component && component->external.value_or(false)) {
+            owners.insert(source);
+            mapped.insert(source);
+          }
+        }
+        // A shown source that belongs to no known component cannot be counted: say nothing.
+        if (mapped.size() != shown.size()) {
+          xm_json.erase("component_count");
+        } else {
+          xm_json["component_count"] = static_cast<int64_t>(owners.size());
+        }
+      }
       xm_json["count"] = static_cast<int64_t>(response["items"].size());
       response["x-medkit"] = std::move(xm_json);
       return wrap_list_result(std::move(response));
@@ -983,9 +1128,31 @@ http::Result<dto::FaultListResult> FaultHandlers::list_faults(const http::TypedR
     const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
     merge_peer_items(ctx_.aggregation_manager(), raw_req, response, xm_json, &entity_info.peer_targets);
+    if (!filter_scoped_faults(role_filter, response, xm_json)) {
+      return unfilterable();
+    }
     xm_json["count"] = static_cast<int64_t>(response["items"].size());
     xm_json["muted_count"] = result.data.value("muted_count", static_cast<int64_t>(0));
     xm_json["cluster_count"] = result.data.value("cluster_count", static_cast<int64_t>(0));
+    if (role_filter.active()) {
+      // Muted and clustered faults are counted across the whole fault manager.
+      for (const char * key : {"muted_faults", "clusters"}) {
+        if (xm_json.contains(key) && xm_json[key].is_array()) {
+          json kept = json::array();
+          for (const auto & entry : xm_json[key]) {
+            if (!entry.is_object() || !entry.contains("fault_code") || !entry["fault_code"].is_string() ||
+                role_filter.keeps(entry["fault_code"].get<std::string>())) {
+              kept.push_back(entry);
+            }
+          }
+          xm_json[key] = std::move(kept);
+        }
+      }
+      xm_json["muted_count"] = xm_json.contains("muted_faults") ? static_cast<int64_t>(xm_json["muted_faults"].size())
+                                                                : static_cast<int64_t>(0);
+      xm_json["cluster_count"] =
+          xm_json.contains("clusters") ? static_cast<int64_t>(xm_json["clusters"].size()) : static_cast<int64_t>(0);
+    }
     response["x-medkit"] = std::move(xm_json);
     return wrap_list_result(std::move(response));
   } catch (const std::exception & e) {

@@ -87,7 +87,7 @@ Manual Configuration
    .. code-block:: bash
 
       ros2 launch ros2_medkit_gateway gateway.launch.py \
-        extra_params_file:=tls_params.yaml
+        config_file:=tls_params.yaml
 
 Configuration Options
 ---------------------

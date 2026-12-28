@@ -92,6 +92,19 @@ std::optional<dto::XMedkitArea> area_item_x_medkit(const Area & area) {
   return x_medkit;
 }
 
+/// Keep the capabilities the role may open. A view that hides nothing keeps all of them.
+void keep_capabilities_in_view(std::vector<dto::EntityCapability> & capabilities, const auth::RoleView & view,
+                               const char * entity_type, const std::string & entity_id) {
+  if (!view.filtering()) {
+    return;
+  }
+  capabilities.erase(std::remove_if(capabilities.begin(), capabilities.end(),
+                                    [&](const dto::EntityCapability & cap) {
+                                      return !view.sees_family(entity_type, entity_id, cap.name);
+                                    }),
+                     capabilities.end());
+}
+
 /// Drop a detail URI whose capability the entity does not list, so a link
 /// exists exactly when the entity serves the collection.
 void keep_if_served(const std::vector<dto::EntityCapability> & capabilities, std::optional<std::string> & uri,
@@ -173,8 +186,11 @@ tl::expected<std::string, ErrorInfo> read_path_param(const http::TypedRequest & 
 // =============================================================================
 
 http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_areas(const http::TypedRequest & req) {
-  (void)req;
   try {
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
     const auto & cache = ctx_.services().entity_cache();
     const auto areas = cache.get_areas();
 
@@ -182,7 +198,7 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_areas(co
     for (const auto & area : areas) {
       // Subareas (with parent_area_id) are only visible via
       // GET /areas/{id}/subareas, not in the top-level list.
-      if (!area.parent_area_id.empty()) {
+      if (!area.parent_area_id.empty() || !view->sees_entity("areas", area.id)) {
         continue;
       }
 
@@ -226,6 +242,11 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     auto entity_result = ctx_.validate_entity_for_route(req, area_id);
     if (!entity_result) {
       return tl::unexpected(flatten_validator_error(entity_result.error()));
+    }
+
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
     }
 
     // Local entity - look up full object from cache for detail response.
@@ -279,6 +300,8 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     keep_if_served(area_caps, detail.logs, "logs");
     keep_if_served(area_caps, detail.bulk_data, "bulk-data");
     keep_if_served(area_caps, detail.triggers, "triggers");
+    // The URI fields follow what is served; the role view filters only the capabilities.
+    keep_capabilities_in_view(area_caps, *view, "areas", area.id);
     detail.capabilities = area_caps;
 
     LinksBuilder links;
@@ -323,10 +346,15 @@ DiscoveryHandlers::get_area_components(const http::TypedRequest & req) {
       return tl::unexpected(make_not_found_error("Area", "area_id", area_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     const auto components = cache.get_components();
     dto::Collection<dto::ComponentListItem> response;
     for (const auto & component : components) {
-      if (component.area == area_id) {
+      if (component.area == area_id && view->sees_entity("components", component.id)) {
         dto::ComponentListItem item;
         item.id = component.id;
         item.name = component.name.empty() ? component.id : component.name;
@@ -389,13 +417,18 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_subareas
       return tl::unexpected(make_not_found_error("Area", "area_id", area_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     // Use cache relationship index for subarea IDs, then look up each.
     auto subarea_ids = cache.get_subareas(area_id);
 
     dto::Collection<dto::AreaListItem> response;
     for (const auto & sub_id : subarea_ids) {
       auto subarea_opt = cache.get_area(sub_id);
-      if (!subarea_opt) {
+      if (!subarea_opt || !view->sees_entity("areas", sub_id)) {
         continue;
       }
       const auto & subarea = *subarea_opt;
@@ -483,10 +516,15 @@ DiscoveryHandlers::get_area_contains(const http::TypedRequest & req) {
       area_queue.insert(area_queue.end(), sub_ids.begin(), sub_ids.end());
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     dto::Collection<dto::ComponentListItem> response;
     for (const auto & comp_id : all_comp_ids) {
       auto comp_opt = cache.get_component(comp_id);
-      if (!comp_opt) {
+      if (!comp_opt || !view->sees_entity("components", comp_id)) {
         continue;
       }
       const auto & comp = *comp_opt;
@@ -534,8 +572,11 @@ DiscoveryHandlers::get_area_contains(const http::TypedRequest & req) {
 
 http::Result<dto::Collection<dto::ComponentListItem>>
 DiscoveryHandlers::get_components(const http::TypedRequest & req) {
-  (void)req;
   try {
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
     const auto & cache = ctx_.services().entity_cache();
     const auto components = cache.get_components();
 
@@ -543,7 +584,7 @@ DiscoveryHandlers::get_components(const http::TypedRequest & req) {
     for (const auto & component : components) {
       // Subcomponents (with parent_component_id) are only visible via
       // GET /components/{id}/subcomponents, not in the top-level list.
-      if (!component.parent_component_id.empty()) {
+      if (!component.parent_component_id.empty() || !view->sees_entity("components", component.id)) {
         continue;
       }
 
@@ -620,6 +661,11 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
       if (!entity_result) {
         return tl::unexpected(flatten_validator_error(entity_result.error()));
       }
+    }
+
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
     }
 
     // Local entity - look up full object from cache for detail response.
@@ -739,6 +785,8 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
     keep_if_served(comp_caps, detail.cyclic_subscriptions, "cyclic-subscriptions");
     keep_if_served(comp_caps, detail.scripts, "scripts");
     keep_if_served(comp_caps, detail.locks, "locks");
+    // The URI fields follow what is served; the role view filters only the capabilities.
+    keep_capabilities_in_view(comp_caps, *view, "components", comp.id);
     // Capabilities at root level (SOVD standard) and in x-medkit (vendor extension for tools
     // that only read x-medkit). Apps don't duplicate because they have no vendor extensions block.
     detail.capabilities = comp_caps;
@@ -778,12 +826,17 @@ DiscoveryHandlers::get_subcomponents(const http::TypedRequest & req) {
       return tl::unexpected(make_not_found_error("Component", "component_id", component_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     // Cache has no get_subcomponents(), so filter from all components.
     const auto all_components = cache.get_components();
 
     dto::Collection<dto::ComponentListItem> response;
     for (const auto & sub : all_components) {
-      if (sub.parent_component_id != component_id) {
+      if (sub.parent_component_id != component_id || !view->sees_entity("components", sub.id)) {
         continue;
       }
 
@@ -851,13 +904,18 @@ http::Result<dto::Collection<dto::AppListItem>> DiscoveryHandlers::get_component
       return tl::unexpected(make_not_found_error("Component", "component_id", component_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     // Use cache relationship index for app IDs, then look up each.
     auto app_ids = cache.get_apps_for_component(component_id);
 
     dto::Collection<dto::AppListItem> response;
     for (const auto & aid : app_ids) {
       auto app_opt = cache.get_app(aid);
-      if (!app_opt) {
+      if (!app_opt || !view->sees_entity("apps", aid)) {
         continue;
       }
       const auto & app = *app_opt;
@@ -930,10 +988,18 @@ DiscoveryHandlers::get_component_depends_on(const http::TypedRequest & req) {
       return tl::unexpected(make_not_found_error("Component", "component_id", component_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     const auto & comp = *comp_opt;
 
     dto::Collection<dto::ComponentListItem> response;
     for (const auto & dep_id : comp.depends_on) {
+      if (!view->sees_entity("components", dep_id)) {
+        continue;
+      }
       dto::ComponentListItem item;
       item.id = dep_id;
       item.href = "/api/v1/components/" + dep_id;
@@ -982,14 +1048,20 @@ DiscoveryHandlers::get_component_depends_on(const http::TypedRequest & req) {
 // =============================================================================
 
 http::Result<dto::Collection<dto::AppListItem>> DiscoveryHandlers::get_apps(const http::TypedRequest & req) {
-  (void)req;
   try {
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
     // Use ThreadSafeEntityCache for consistent discovery (avoids race with data endpoints).
     const auto & cache = ctx_.services().entity_cache();
     auto apps = cache.get_apps();
 
     dto::Collection<dto::AppListItem> response;
     for (const auto & app : apps) {
+      if (!view->sees_entity("apps", app.id)) {
+        continue;
+      }
       dto::AppListItem item;
       item.id = app.id;
       item.name = app.name.empty() ? app.id : app.name;
@@ -1048,6 +1120,11 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
     auto entity_result = ctx_.validate_entity_for_route(req, app_id);
     if (!entity_result) {
       return tl::unexpected(flatten_validator_error(entity_result.error()));
+    }
+
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
     }
 
     // Local entity - look up full object from cache for detail response.
@@ -1120,6 +1197,8 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
     keep_if_served(app_caps, detail.fault_triggers, "fault-triggers");
     keep_if_served(app_caps, detail.scripts, "scripts");
     keep_if_served(app_caps, detail.locks, "locks");
+    // The URI fields follow what is served; the role view filters only the capabilities.
+    keep_capabilities_in_view(app_caps, *view, "apps", app.id);
     detail.capabilities = app_caps;
 
     LinksBuilder links;
@@ -1204,8 +1283,16 @@ http::Result<dto::Collection<dto::AppListItem>> DiscoveryHandlers::get_app_depen
       return tl::unexpected(make_not_found_error("App", "app_id", app_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     dto::Collection<dto::AppListItem> response;
     for (const auto & [dep_id, dep_opt] : snapshot.dependencies) {
+      if (!view->sees_entity("apps", dep_id)) {
+        continue;
+      }
       dto::AppListItem item;
       item.id = dep_id;
       item.href = "/api/v1/apps/" + dep_id;
@@ -1288,6 +1375,11 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_app_belo
       return tl::unexpected(make_not_found_error("App", "app_id", app_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     dto::Collection<dto::AreaListItem> response;
     const auto & app = *snapshot.app;
 
@@ -1332,6 +1424,11 @@ http::Result<dto::Collection<dto::AreaListItem>> DiscoveryHandlers::get_app_belo
       // that is a legitimate manifest configuration (component without parent
       // area), not a broken reference.
     }
+    response.items.erase(std::remove_if(response.items.begin(), response.items.end(),
+                                        [&](const dto::AreaListItem & item) {
+                                          return !view->sees_entity("areas", item.id);
+                                        }),
+                         response.items.end());
 
     dto::XMedkitCollection col_ext;
     col_ext.total_count = response.items.size();
@@ -1380,6 +1477,11 @@ DiscoveryHandlers::get_app_is_located_on(const http::TypedRequest & req) {
       return tl::unexpected(make_not_found_error("App", "app_id", app_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     dto::Collection<dto::ComponentListItem> response;
     const auto & app = *snapshot.app;
 
@@ -1407,6 +1509,11 @@ DiscoveryHandlers::get_app_is_located_on(const http::TypedRequest & req) {
                         app.component_id.c_str());
       }
     }
+    response.items.erase(std::remove_if(response.items.begin(), response.items.end(),
+                                        [&](const dto::ComponentListItem & item) {
+                                          return !view->sees_entity("components", item.id);
+                                        }),
+                         response.items.end());
 
     dto::XMedkitCollection col_ext;
     col_ext.total_count = response.items.size();
@@ -1428,14 +1535,20 @@ DiscoveryHandlers::get_app_is_located_on(const http::TypedRequest & req) {
 // =============================================================================
 
 http::Result<dto::Collection<dto::FunctionListItem>> DiscoveryHandlers::get_functions(const http::TypedRequest & req) {
-  (void)req;
   try {
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
     // Use ThreadSafeEntityCache for consistent discovery (avoids race with data endpoints).
     const auto & cache = ctx_.services().entity_cache();
     auto functions = cache.get_functions();
 
     dto::Collection<dto::FunctionListItem> response;
     for (const auto & func : functions) {
+      if (!view->sees_entity("functions", func.id)) {
+        continue;
+      }
       dto::FunctionListItem item;
       item.id = func.id;
       item.name = func.name.empty() ? func.id : func.name;
@@ -1483,6 +1596,11 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     auto entity_result = ctx_.validate_entity_for_route(req, function_id);
     if (!entity_result) {
       return tl::unexpected(flatten_validator_error(entity_result.error()));
+    }
+
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
     }
 
     // The cache holds the Functions the gateway serves, after the
@@ -1535,7 +1653,10 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     keep_if_served(func_caps, detail.bulk_data, "bulk-data");
     keep_if_served(func_caps, detail.triggers, "triggers");
     keep_if_served(func_caps, detail.cyclic_subscriptions, "cyclic-subscriptions");
-    detail.capabilities = func_caps;
+    // The URI fields follow what is served; the role view filters only the capabilities.
+    auto shown_caps = func_caps;
+    keep_capabilities_in_view(shown_caps, *view, "functions", func.id);
+    detail.capabilities = shown_caps;
 
     // Read off the capability list rather than set unconditionally: nothing in
     // the gateway serves `x-medkit-graph`. The route exists only while a
@@ -1565,7 +1686,15 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
       x_medkit_func.source = func.source;
     }
     if (!func.hosts.empty()) {
-      x_medkit_func.hosts = func.hosts;
+      std::vector<std::string> hosts;
+      for (const auto & host_id : func.hosts) {
+        if (view->sees_entity("apps", host_id) || view->sees_entity("components", host_id)) {
+          hosts.push_back(host_id);
+        }
+      }
+      if (!hosts.empty()) {
+        x_medkit_func.hosts = std::move(hosts);
+      }
     }
     if (!func.description.empty()) {
       x_medkit_func.description = func.description;
@@ -1606,13 +1735,18 @@ http::Result<dto::Collection<dto::AppListItem>> DiscoveryHandlers::get_function_
       return tl::unexpected(make_not_found_error("Function", "function_id", function_id));
     }
 
+    auto view = ctx_.view(req);
+    if (!view) {
+      return tl::unexpected(view.error());
+    }
+
     // Use the Function's hosts list directly (includes merged hosts from all peers).
     const auto & host_ids = func_opt->hosts;
 
     dto::Collection<dto::AppListItem> response;
     for (const auto & app_id : host_ids) {
       auto app_opt = cache.get_app(app_id);
-      if (app_opt) {
+      if (app_opt && view->sees_entity("apps", app_id)) {
         dto::AppListItem item;
         item.id = app_opt->id;
         item.name = app_opt->name.empty() ? app_opt->id : app_opt->name;

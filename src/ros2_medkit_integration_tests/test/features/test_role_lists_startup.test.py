@@ -28,7 +28,7 @@ import launch_testing.actions
 import pytest
 import requests
 
-from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
+from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port, get_time_scale
 from ros2_medkit_test_utils.role_fixtures import TREE_MANIFEST, write_manifest
 from ros2_medkit_test_utils.startup_probe import (
     assert_refused,
@@ -58,16 +58,15 @@ OPERATOR_READS_VIEWERS = {
     'auth.roles.operator.DELETE': [''],
 }
 
-RULE1 = 'role lists need authentication on every request'
-RULE2 = 'unknown key under auth.roles'
+RULE1 = 'unknown key under auth.roles'
+RULE2 = 'role lists need authentication on every request'
 RULE3 = 'entry does not parse'
 RULE4 = "entry is above the role's level"
 RULE5 = 'write is wider than read'
 RULE6 = 'list has no effect'
-RULE7 = 'entry form not supported yet'
+RULE7 = 'entry names a family closed to role lists'
 RULE8 = 'hybrid discovery fell back to runtime_only'
-RULE9 = 'hide_inaccessible is not available yet'
-RULE10 = 'public route bypasses the role lists'
+RULE9 = 'public route bypasses the role lists'
 
 OPERATOR_READS_DATA = {
     'auth.roles.operator.GET': ['/**/data'],
@@ -106,19 +105,25 @@ def viewer_get(entry, name, phrase):
 # (name, overrides to BASE, environment, phrase, text the message must name)
 REFUSED = [
     # rule 1
-    case('auth off', {'auth.enabled': False}, RULE1, VG),
-    case('require_auth_for write', {'auth.require_auth_for': 'write'}, RULE1, VG),
-    case('require_auth_for none', {'auth.require_auth_for': 'none'}, RULE1, VG),
-    case('environment turns auth off', {}, RULE1, VG, env={'MEDKIT_AUTH_DISABLED': '1'}),
-    case('flag with auth off', {VG: None, 'auth.enabled': False, FLAG: True}, RULE1, FLAG),
-    # rule 2
-    case('unknown role', {'auth.roles.guest.GET': ['/faults']}, RULE2, 'auth.roles.guest.GET'),
-    case('key under admin', {'auth.roles.admin.GET': ['/faults']}, RULE2, 'auth.roles.admin.GET'),
-    case('method in lower case', {'auth.roles.viewer.get': ['/faults']}, RULE2,
+    case('unknown role', {'auth.roles.guest.GET': ['/faults']}, RULE1, 'auth.roles.guest.GET'),
+    case('key under admin', {'auth.roles.admin.GET': ['/faults']}, RULE1, 'auth.roles.admin.GET'),
+    case('method in lower case', {'auth.roles.viewer.get': ['/faults']}, RULE1,
          'auth.roles.viewer.get'),
-    case('PATCH key', {'auth.roles.viewer.PATCH': ['/faults']}, RULE2, 'auth.roles.viewer.PATCH'),
-    case('role without a method', {'auth.roles.operator': ['/faults']}, RULE2,
+    case('PATCH key', {'auth.roles.viewer.PATCH': ['/faults']}, RULE1, 'auth.roles.viewer.PATCH'),
+    case('role without a method', {'auth.roles.operator': ['/faults']}, RULE1,
          'auth.roles.operator'),
+    # rule 2
+    case('auth off', {'auth.enabled': False}, RULE2, VG),
+    case('require_auth_for write', {'auth.require_auth_for': 'write'}, RULE2, VG),
+    case('require_auth_for none', {'auth.require_auth_for': 'none'}, RULE2, VG),
+    case('environment turns auth off', {}, RULE2, VG, env={'MEDKIT_AUTH_DISABLED': '1'}),
+    case('flag with auth off', {VG: None, 'auth.enabled': False, FLAG: True}, RULE2, FLAG),
+    case('flag with require_auth_for write',
+         {VG: None, 'auth.require_auth_for': 'write', FLAG: True}, RULE2, FLAG),
+    case('flag with require_auth_for none',
+         {VG: None, 'auth.require_auth_for': 'none', FLAG: True}, RULE2, FLAG),
+    case('flag with the environment turning auth off', {VG: None, FLAG: True}, RULE2, FLAG,
+         env={'MEDKIT_AUTH_DISABLED': '1'}),
     # rule 3
     viewer_get('/robots/x/data', 'unknown entity type', RULE3),
     viewer_get('/**/telemetry', 'unknown family', RULE3),
@@ -235,17 +240,26 @@ REFUSED = [
     case('hybrid with a manifest that does not parse', HYBRID_GARBAGE, RULE8, VG),
     case('hybrid without a manifest path', {'discovery.mode': 'hybrid'}, RULE8, VG),
     # rule 9
-    case('flag on', {FLAG: True}, RULE9, FLAG),
-    # rule 10
-    case('public entity list', {PUBLIC: ['GET /api/v1/apps']}, RULE10, 'GET /api/v1/apps',
+    case('public entity list', {PUBLIC: ['GET /api/v1/apps']}, RULE9, 'GET /api/v1/apps',
          entry='GET /api/v1/apps'),
-    case('public main docs', {PUBLIC: ['GET /api/v1/docs']}, RULE10, 'GET /api/v1/docs',
+    case('public main docs', {PUBLIC: ['GET /api/v1/docs']}, RULE9, 'GET /api/v1/docs',
          entry='GET /api/v1/docs'),
-    case('public health with another method', {PUBLIC: ['POST /api/v1/health']}, RULE10,
+    case('public health with another method', {PUBLIC: ['POST /api/v1/health']}, RULE9,
          'POST /api/v1/health', entry='POST /api/v1/health'),
+    case('public entity list with the flag alone',
+         {VG: None, FLAG: True, PUBLIC: ['GET /api/v1/apps']}, RULE9, 'GET /api/v1/apps',
+         entry='GET /api/v1/apps'),
     case('public health next to a fault list',
-         {PUBLIC: ['GET /api/v1/health', 'GET /api/v1/faults']}, RULE10, 'GET /api/v1/faults',
+         {PUBLIC: ['GET /api/v1/health', 'GET /api/v1/faults']}, RULE9, 'GET /api/v1/faults',
          entry='GET /api/v1/faults'),
+    # A docs address of a server route is answered by the docs route, not by the server route.
+    case('public docs address of the root', {PUBLIC: ['GET /api/v1//docs']}, RULE9,
+         'GET /api/v1//docs', entry='GET /api/v1//docs'),
+    case('public docs address of health', {PUBLIC: ['GET /api/v1/health/docs']}, RULE9,
+         'GET /api/v1/health/docs', entry='GET /api/v1/health/docs'),
+    case('public docs address of the root with the flag alone',
+         {VG: None, FLAG: True, PUBLIC: ['GET /api/v1//docs']}, RULE9, 'GET /api/v1//docs',
+         entry='GET /api/v1//docs'),
 ]
 
 ENV_CLOSING = {
@@ -297,6 +311,10 @@ STARTS = [
      {VG: ['/faults'], OG: [''], OPOST: [''], OPUT: [''], ODEL: [''],
       CG: ['/apps/x/status'], 'auth.roles.configurator.POST': [''],
       CPUT: ['/apps/x/status/restart'], 'auth.roles.configurator.DELETE': ['']}, None),
+    # The configuration routes are above operator's level, so the inherited default does not
+    # already cover what this list narrows.
+    ('configurator PUT on one app with operator PUT at its default',
+     {VG: None, CPUT: ['/apps/x/configurations']}, None),
     ('entry naming an entity that does not exist', {VG: ['/apps/nobody', '/areas/nowhere']}, None),
     ('hybrid with a manifest that loads and a narrowed list',
      {'discovery.mode': 'hybrid', 'discovery.manifest_path': write_manifest(TREE_MANIFEST),
@@ -309,6 +327,10 @@ STARTS = [
     ('environment forces all over write',
      {'auth.enabled': False, 'auth.require_auth_for': 'write', 'auth.clients': ['']},
      ENV_CLOSING),
+    ('flag alone with every request authenticated', {VG: None, FLAG: True}, None),
+    ('flag next to a narrowed list', {FLAG: True}, None),
+    ('flag with a closed list and public health',
+     {VG: [''], FLAG: True, PUBLIC: ['GET /api/v1/health']}, None),
     ('no lists with auth off', {VG: None, 'auth.enabled': False}, None),
     ('no lists with require_auth_for write', {VG: None, 'auth.require_auth_for': 'write'}, None),
 ]
@@ -371,12 +393,13 @@ class TestStartupRules(unittest.TestCase):
         with running_gateway(params_for(overrides), PORT, env=ENV_CLOSING):
             for path in ('/apps', '/health', '/faults'):
                 response = requests.get(
-                    f'http://127.0.0.1:{PORT}{API_BASE_PATH}{path}', timeout=5)
+                    f'http://127.0.0.1:{PORT}{API_BASE_PATH}{path}', timeout=5 * get_time_scale())
                 self.assertEqual(response.status_code, 401, path)
 
     def test_public_health_answers_without_a_credential_and_nothing_else_does(self):
         health = f'http://127.0.0.1:{PORT}{API_BASE_PATH}/health'
         with running_gateway(params_for({PUBLIC: ['GET /api/v1/health']}), PORT):
-            self.assertEqual(requests.get(health, timeout=5).status_code, 200)
-            apps = requests.get(f'http://127.0.0.1:{PORT}{API_BASE_PATH}/apps', timeout=5)
+            self.assertEqual(requests.get(health, timeout=5 * get_time_scale()).status_code, 200)
+            apps = requests.get(f'http://127.0.0.1:{PORT}{API_BASE_PATH}/apps',
+                                timeout=5 * get_time_scale())
             self.assertEqual(apps.status_code, 401)

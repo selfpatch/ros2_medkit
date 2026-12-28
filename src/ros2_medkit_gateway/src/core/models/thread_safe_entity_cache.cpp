@@ -1148,6 +1148,46 @@ ThreadSafeEntityCache::get_lineage(SovdEntityType type, const std::string & enti
   return visited;
 }
 
+std::vector<ThreadSafeEntityCache::TopologyNode> ThreadSafeEntityCache::get_topology() const {
+  std::shared_lock lock(mutex_);
+  std::vector<TopologyNode> nodes;
+  nodes.reserve(areas_.live_count() + components_.live_count() + apps_.live_count() + functions_.live_count());
+  const auto add_parent = [](TopologyNode & node, SovdEntityType type, const std::string & id, bool live) {
+    if (live && !id.empty()) {
+      node.parents.emplace_back(type, id);
+    }
+  };
+  const auto live_area = [&](const std::string & id) {
+    const uint32_t * slot = id.empty() ? nullptr : area_index_.find(id);
+    return slot != nullptr && areas_.is_live(*slot);
+  };
+  const auto live_component = [&](const std::string & id) {
+    const uint32_t * slot = id.empty() ? nullptr : component_index_.find(id);
+    return slot != nullptr && components_.is_live(*slot);
+  };
+  areas_.for_each_live([&](uint32_t, const Area & area) {
+    TopologyNode node{SovdEntityType::AREA, area.id, {}};
+    add_parent(node, SovdEntityType::AREA, area.parent_area_id, live_area(area.parent_area_id));
+    nodes.push_back(std::move(node));
+  });
+  components_.for_each_live([&](uint32_t, const Component & component) {
+    TopologyNode node{SovdEntityType::COMPONENT, component.id, {}};
+    add_parent(node, SovdEntityType::AREA, component.area, live_area(component.area));
+    add_parent(node, SovdEntityType::COMPONENT, component.parent_component_id,
+               live_component(component.parent_component_id));
+    nodes.push_back(std::move(node));
+  });
+  apps_.for_each_live([&](uint32_t, const App & app) {
+    TopologyNode node{SovdEntityType::APP, app.id, {}};
+    add_parent(node, SovdEntityType::COMPONENT, app.component_id, live_component(app.component_id));
+    nodes.push_back(std::move(node));
+  });
+  functions_.for_each_live([&](uint32_t, const Function & function) {
+    nodes.push_back(TopologyNode{SovdEntityType::FUNCTION, function.id, {}});
+  });
+  return nodes;
+}
+
 std::vector<MemberRef> ThreadSafeEntityCache::get_members(SovdEntityType type, const std::string & entity_id) const {
   std::shared_lock lock(mutex_);
   std::vector<MemberRef> members;

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Order and repetition of entries change nothing; the two entity wildcards agree.
+"""Order and repetition of entries change nothing, and a key removed restores access.
 
 Gateways here are run one after another as child processes, on a domain no other
 gateway shares, with no demo nodes: a decision depends on the route, not on what
@@ -37,15 +37,6 @@ from ros2_medkit_test_utils.startup_probe import closed_params, running_gateway
 
 PORT = get_test_port()
 
-ENTITY_TYPES = ('areas', 'components', 'apps', 'functions')
-SINGULAR = {'areas': 'area', 'components': 'component', 'apps': 'app', 'functions': 'function'}
-
-# The data family on every entity, and the docs of a data item that follow it.
-EXPECTED_DATA_ONLY = SERVER_ROUTES | {
-    f'GET /{etype}/{{{SINGULAR[etype]}_id}}{suffix}'
-    for etype in ENTITY_TYPES for suffix in ('/data', '/data/{data_id}')
-} | {'GET /apps/{app_id}/data/{data_id}/docs'}
-
 
 @pytest.mark.launch_test
 def generate_test_description():
@@ -59,20 +50,11 @@ def viewer_allowed(entries):
     """Return the routes a viewer with ``viewer.GET = entries`` is let through on."""
     params = closed_params(PORT, **{'auth.roles.viewer.GET': entries})
     with running_gateway(params, PORT):
-        c = RoleClient(PORT, prefix='probe', fixture='order')
+        c = RoleClient(PORT, prefix='probe')
         try:
             return {k for k, allowed in sweep(c, 'viewer', c.route_list()).items() if allowed}
         finally:
             c.close()
-
-
-class TestEntityWildcards(unittest.TestCase):
-
-    def test_both_spellings_of_a_family_allow_the_same_routes(self):
-        double_star = viewer_allowed(['/**/data'])
-        per_type_wildcard = viewer_allowed(['/*/*/data'])
-        self.assertEqual(double_star, EXPECTED_DATA_ONLY)
-        self.assertEqual(per_type_wildcard, EXPECTED_DATA_ONLY)
 
 
 class TestEntryOrderAndScale(unittest.TestCase):

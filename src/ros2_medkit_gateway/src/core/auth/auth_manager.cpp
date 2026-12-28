@@ -393,14 +393,40 @@ const auth::RolePolicy * AuthManager::role_policy() const {
   return role_policy_.get();
 }
 
-AuthorizationResult AuthManager::apply_role_policy(UserRole role, const std::string & method,
-                                                   const std::string & path) const {
+auth::VisibilityPtr AuthManager::request_view(const void * request_id) const {
+  std::lock_guard<std::mutex> lock(request_views_mutex_);
+  const auto found = request_views_.find(request_id);
+  return found == request_views_.end() ? nullptr : found->second;
+}
+
+void AuthManager::release_request_view(const void * request_id) const {
+  // Only a decision of a policy in force stores a view.
+  if (role_policy_ == nullptr || role_policy_->is_default()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(request_views_mutex_);
+  request_views_.erase(request_id);
+}
+
+AuthorizationResult AuthManager::apply_role_policy(UserRole role, const std::string & method, const std::string & path,
+                                                   const void * request_id) const {
   AuthorizationResult result;
   result.authorized = true;
   if (role_policy_ == nullptr || role_policy_->is_default()) {
     return result;
   }
-  if (!role_policy_->allows(role, method, role_policy_->classify(method, path), role_tree_)) {
+  auth::VisibilityPtr shared;
+  const bool allowed = role_policy_->allows(role, method, role_policy_->classify(method, path), role_tree_, &shared);
+  if (request_id != nullptr) {
+    // Every decision replaces the entry of its request id; no decision leaves another's view behind.
+    std::lock_guard<std::mutex> lock(request_views_mutex_);
+    if (shared != nullptr) {
+      request_views_[request_id] = shared;
+    } else {
+      request_views_.erase(request_id);
+    }
+  }
+  if (!allowed) {
     result.authorized = false;
     result.error = "Insufficient permissions";
     result.required_permission = method + ":" + path;
@@ -409,7 +435,7 @@ AuthorizationResult AuthManager::apply_role_policy(UserRole role, const std::str
 }
 
 AuthorizationResult AuthManager::check_authorization(UserRole role, const std::string & method,
-                                                     const std::string & path) const {
+                                                     const std::string & path, const void * request_id) const {
   AuthorizationResult result;
 
   auto it = permissions_.find(role);
@@ -431,7 +457,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
   // Check exact match first
   if (permissions.count(permission_key) > 0) {
-    return apply_role_policy(role, method, table_path);
+    return apply_role_policy(role, method, table_path, request_id);
   }
 
   // Check wildcard patterns
@@ -452,7 +478,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
     // Check path pattern
     if (matches_path(pattern_path, table_path)) {
-      return apply_role_policy(role, method, table_path);
+      return apply_role_policy(role, method, table_path, request_id);
     }
   }
 

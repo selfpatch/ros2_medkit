@@ -27,6 +27,7 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -126,7 +127,14 @@ class AuthManager {
    * @param path Request path (e.g., /api/v1/components/engine/data)
    * @return AuthorizationResult indicating if authorized
    */
-  AuthorizationResult check_authorization(UserRole role, const std::string & method, const std::string & path) const;
+  AuthorizationResult check_authorization(UserRole role, const std::string & method, const std::string & path,
+                                          const void * request_id = nullptr) const;
+
+  /// The role's view of the tree that the decision of request `request_id` read, or null.
+  /// It lives until `release_request_view`, so the handler of that request filters with the
+  /// state the decision used.
+  auth::VisibilityPtr request_view(const void * request_id) const;
+  void release_request_view(const void * request_id) const;
 
   /**
    * @brief Merge permission entries into the table check_authorization reads.
@@ -340,7 +348,11 @@ class AuthManager {
   const ThreadSafeEntityCache * role_tree_{nullptr};
 
   // The role lists, asked once the built-in table has allowed the request.
-  AuthorizationResult apply_role_policy(UserRole role, const std::string & method, const std::string & path) const;
+  AuthorizationResult apply_role_policy(UserRole role, const std::string & method, const std::string & path,
+                                        const void * request_id) const;
+
+  mutable std::mutex request_views_mutex_;
+  mutable std::unordered_map<const void *, auth::VisibilityPtr> request_views_;
 
   // Auth requirement policy (created from config)
   std::unique_ptr<IAuthRequirementPolicy> auth_policy_;

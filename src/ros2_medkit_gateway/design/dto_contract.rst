@@ -1356,6 +1356,11 @@ whole ``AllDtos`` pool on every entity page is the alternative;
 ``CapabilityGeneratorTest.SubDocumentCarriesTheSchemasItReferences`` walks every
 ``$ref`` in five scoped documents and fails on one that resolves to nothing.
 
+With ``auth.hide_inaccessible`` on, a document served to any role but ``admin``
+has paths and operations removed after it is built (:doc:`role_lists`). Its
+``components`` section stays the one built for the full slice, so every ``$ref``
+still resolves; it may also ship schemas only the removed operations reached.
+
 Optional fields are now emitted as ``anyOf: [<inner>, {type: "null"}]``
 (OpenAPI 3.1 idiom) so generated clients see ``T | null`` rather than
 ``T | undefined``. That matches the wire reality of the gateway: optional

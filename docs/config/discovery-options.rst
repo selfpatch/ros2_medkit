@@ -74,8 +74,10 @@ Component.
    In ``runtime_only`` an App id is the bare node name, so it can move to
    another node when the node is renamed, and there are no Areas. Role list
    entries (:ref:`role-lists`) that name an App or an Area are accepted and
-   logged as a warning at start. Groups of entities - areas, sub-components and
-   functions - exist only in a manifest (``manifest_only`` or ``hybrid``). A
+   logged as a warning at start. Areas and sub-components exist only in a
+   manifest (``manifest_only`` or ``hybrid``). Functions exist in
+   ``runtime_only`` too, one per top-level namespace, while
+   ``create_functions_from_namespaces`` is true (see below). A
    narrowed role list with ``hybrid`` discovery that fell back to
    ``runtime_only`` because the manifest is missing or does not load stops the
    gateway at start.

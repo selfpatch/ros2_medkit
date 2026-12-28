@@ -855,8 +855,13 @@ built-in role may call, across all entities, for example
 `auth.roles.viewer.GET: ["/faults"]`. A list only removes access. It needs
 `auth.enabled: true` and `auth.require_auth_for: "all"`. A refused request is
 HTTP 403 with the OAuth2 `insufficient_scope` body. The gateway exits at start
-with one `FATAL` line when a list is wrong. See the authentication tutorial and
-the role lists design page.
+with one `FATAL` line when a list is wrong. With `auth.hide_inaccessible: true`
+a role is also shown only what its `GET` lists grant and the way to it: entity
+lists, relation lists, `capabilities`, member fields and the data, operation,
+configuration and fault lists (with their `x-medkit` member fields and counts) are
+filtered, a configuration list does not query a member that no entry names, and the
+`/docs` documents describe only the paths and operations the role may use. See the
+authentication tutorial and the role lists design page.
 
 ### Authentication Endpoints
 

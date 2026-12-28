@@ -57,7 +57,8 @@ AuthMiddlewareResult AuthMiddleware::process(const AuthRequest & request) const 
 
   auto result = make_success();
   if (required) {
-    auto authorization = auth_manager_->check_authorization(validation.claims->role, request.method, request.path);
+    auto authorization =
+        auth_manager_->check_authorization(validation.claims->role, request.method, request.path, request.request_id);
     if (!authorization.authorized) {
       result = make_forbidden(authorization.error);
     }
@@ -98,6 +99,7 @@ AuthRequest AuthMiddleware::from_httplib_request(const httplib::Request & req) {
   AuthRequest auth_req;
   auth_req.method = req.method;
   auth_req.path = req.path;
+  auth_req.request_id = &req;
 
   std::string auth_header = req.get_header_value("Authorization");
   if (!auth_header.empty()) {

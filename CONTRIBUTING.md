@@ -121,10 +121,11 @@ regression rather than as instrumentation overhead. Those budgets read
 `MEDKIT_TEST_TIME_SCALE`, which the sanitizer jobs export with the same factor.
 
 Set it when reproducing a sanitizer failure locally, or the run you get is not
-the run CI got:
+the run CI got. Leave out the tests labelled `timing_budget` as the sanitizer
+jobs do (see [CI/CD](#cicd)):
 
 ```bash
-MEDKIT_TEST_TIME_SCALE=3 colcon test --ctest-args -LE linter
+MEDKIT_TEST_TIME_SCALE=3 colcon test --ctest-args -LE "linter|timing_budget"
 ```
 
 It is honoured by both suites - Python integration tests via
@@ -182,7 +183,7 @@ WS="${PWD}"   # gcov records the path the compiler was given, not the resolved o
 
 colcon build --packages-skip ros2_medkit_opcua \
   --cmake-args -DCMAKE_BUILD_TYPE=Debug -DENABLE_COVERAGE=ON
-colcon test --packages-skip ros2_medkit_opcua --ctest-args -LE linter
+colcon test --packages-skip ros2_medkit_opcua --ctest-args -LE "linter|timing_budget"
 
 lcov --capture --directory build --output-file coverage.raw.info \
   --ignore-errors mismatch,negative,empty,gcov
@@ -234,6 +235,8 @@ build.
 #### CI/CD
 
 Every PR that changes code is tested on Ubuntu 24.04 (Jazzy), where build and tests run in a single job, plus Humble and Lyrical. Linters and clang-tidy run in the Quality workflow. Coverage is uploaded to Codecov on push to main. ccache is configured in the CI and Quality workflows and in the OPC-UA workflow's colcon jobs. The Pixi workflow and the Docker image builds compile the workspace without it, so a slow build there is expected rather than a cache problem.
+
+The role-list integration tests carry the CTest label `role_lists`. They run in `role-lists` in `ci.yml`, on Humble, Jazzy and Lyrical from a Release build, and the workspace test sweeps of `build-and-test` and `jazzy-test` leave them out. The sanitizer jobs run them in their shards. Two of them also carry `timing_budget`: they compare the viewer's response time with admin's, and that ratio holds only in an optimized build without instrumentation. They run only in `role-lists`; the coverage and sanitizer jobs leave them out.
 
 In the CI and Quality workflows, a pull request that changes only documentation skips the build, test, PostgreSQL, clang-tidy and sanitizer jobs. `scripts/ci_code_changed.sh` makes that call. Documentation there means `.md` and `.rst` files anywhere, and images, stylesheets, fonts, `.txt` files, `conf.py` and `Doxyfile` under `docs/`. A symlink or a `CMakeLists.txt` never counts, because colcon builds packages it finds under `docs/` and follows links. `format-lint` still runs, because some of its `linter` tests read `docs/api` and the gateway design docs. A new test that reads documentation needs the `linter` label too, or a docs-only pull request will not run it. Branch rules require two checks, `ci-ok` (CI workflow) and `quality-ok` (Quality workflow). Each passes when every job in its `needs` list passed, or was skipped on a docs-only change. A new job that must block a merge goes into one of those `needs` lists.
 

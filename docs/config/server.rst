@@ -1252,11 +1252,18 @@ default for local development.
    * - ``auth.roles.<role>.<METHOD>``
      - string[]
      - ``["/**"]``
-     - Narrows what ``viewer``, ``operator`` or ``configurator`` may call with ``GET``, ``POST``, ``PUT`` or ``DELETE``. Twelve keys, read at start. An entry is an address relative to ``/api/v1``. Absent or ``["/**"]`` means everything the role's level allows; ``[""]`` allows nothing for that method. A list only takes access away from the built-in table. ``admin`` takes no list. See :ref:`role-lists`.
+     - Narrows what ``viewer``, ``operator`` or ``configurator`` may call with ``GET``, ``POST``, ``PUT`` or ``DELETE``. Twelve keys, read at start. An entry is an address relative to ``/api/v1``. Absent or ``["/**"]`` means everything the role's level allows; ``[""]`` adds no entries, so for that method the role keeps only what a weaker role is allowed. A list only takes access away from the built-in table. ``admin`` takes no list. See :ref:`role-lists`.
    * - ``auth.hide_inaccessible``
      - bool
      - ``false``
-     - Reserved. ``true`` stops the gateway at start.
+     - Shows a role only what it may ``GET``, plus the way to it: entity lists, relation
+       lists, the ``capabilities`` array and the member fields of an entity are filtered
+       to the entities the role sees, resource lists to the resources it may read, and
+       the ``/docs`` documents to the paths and operations it may use. Needs
+       ``auth.enabled`` true and ``require_auth_for`` ``"all"``. ``admin``, and a role
+       whose ``GET`` list is the default, see every entity and resource. Every role
+       but ``admin`` gets the ``/docs`` documents cut, its lists at their defaults or not.
+       See :ref:`role-view`.
 
 .. _role-list-refusals:
 
@@ -1264,7 +1271,11 @@ Role lists that stop the gateway
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A configuration the gateway cannot honour ends the process with exit code 1 and
-one ``FATAL`` line that names the parameter, the entry and the rule. The first
+one ``FATAL`` line. The line names the parameter and carries the phrase of the
+rule below. A rule about one entry also names that entry: ``entry does not
+parse``, ``entry is above the role's level``, ``write is wider than read``,
+``entry names a family closed to role lists`` and ``public route bypasses the
+role lists``. ``list has no effect`` names every entry of the list. The first
 rule that fires decides.
 
 .. list-table::
@@ -1273,21 +1284,23 @@ rule that fires decides.
 
    * - Phrase in the message
      - Cause
+   * - ``unknown key under auth.roles``
+     - Any key under ``auth.roles`` other than the twelve list keys: a role other
+       than ``viewer``, ``operator`` or ``configurator``, any key under ``admin``,
+       a method other than the four in upper case, or a role without a method.
    * - ``role lists need authentication on every request``
-     - A list is narrowed and authentication is not in force for every request:
-       ``auth.enabled`` is false, ``require_auth_for`` is not ``all``, or
+     - A list is narrowed or ``auth.hide_inaccessible`` is true, and authentication
+       is not in force for every request: ``auth.enabled`` is false, ``require_auth_for`` is not ``all``, or
        ``MEDKIT_AUTH_DISABLED`` turned authentication off. The state in force is
        judged, so a gateway whose environment forces ``all`` starts.
-   * - ``unknown key under auth.roles``
-     - A role other than ``viewer``, ``operator`` or ``configurator``, any key
-       under ``admin``, or a method other than the four in upper case.
    * - ``entry does not parse``
      - Unknown entity type, family or global route; a server route (``/health``,
        ``/version-info``, ``/docs``, ``/auth/...``); ``/`` alone; an entity list
        without an id pattern such as ``/apps`` (``/apps/*`` is accepted); an
        entity id with a character other than a letter, a digit, ``_``, ``-`` or
        ``*``; an empty segment or trailing ``/`` (also after a resource id); an
-       entry that starts with ``/api/v1``.
+       entry that does not start with ``/``; an entry that starts with
+       ``/api/v1``.
    * - ``entry is above the role's level``
      - No route of that method at or below the role's level can match the entry,
        for example any ``POST`` entry on ``viewer``. For an entry that names a
@@ -1308,21 +1321,23 @@ rule that fires decides.
    * - ``list has no effect``
      - A narrowed list on a role that already inherits every route of that
        method at its level from a weaker role.
-   * - ``entry form not supported yet``
-     - An entry that names a family that has not been opened to lists, with or
-       without a resource (``bulk-data``, ``triggers``, ``cyclic-subscriptions``,
-       ``locks``, ``scripts``, ``fault-triggers``, ``/updates``).
+   * - ``entry names a family closed to role lists``
+     - An entry that names a family outside the landed families (see
+       :ref:`role-lists`), with or without a resource: for example
+       ``bulk-data``, ``triggers``, ``cyclic-subscriptions``, ``locks``,
+       ``scripts``, ``fault-triggers`` or ``/updates``.
    * - ``hybrid discovery fell back to runtime_only``
      - A list is narrowed and ``discovery.mode`` is ``hybrid`` but the manifest
        is missing (``discovery.manifest_path`` is empty) or does not load. The
        entities the lists name would not be the ones declared. Fix the manifest
        or leave the lists at their defaults.
-   * - ``hide_inaccessible is not available yet``
-     - ``auth.hide_inaccessible`` is true.
    * - ``public route bypasses the role lists``
-     - A list is narrowed and ``auth.public_routes`` names a route other than
-       ``/``, ``/health`` or ``/version-info``. A public route is answered with
-       no role, so on any other route it would be a hole through the lists.
+     - A list is narrowed or ``auth.hide_inaccessible`` is true, and ``auth.public_routes`` names a route other than
+       ``/``, ``/health`` or ``/version-info`` (each with or without the one
+       trailing ``/`` the router accepts), or the ``/docs`` address of one of
+       them (``GET /api/v1//docs``, ``GET /api/v1/health/docs``), which the docs
+       route answers. A public route is answered with no role, so on any other
+       route it would be a hole through the lists.
 
 A scalar where a list is expected is refused by ROS 2 itself when the parameter
 is declared; the message names the parameter.
@@ -1403,6 +1418,12 @@ client named in ``sub`` exists in this gateway's ``auth.clients`` and is
 enabled. The role it grants is the one **this** gateway's ``auth.clients``
 gives that client. The ``role`` claim in the token is not read: any value, or
 none, is accepted.
+
+That role is checked against the built-in table for the request's method and
+path. The path is looked up with one trailing ``/`` dropped, because the router
+serves ``<route>/`` as ``<route>``: ``GET /api/v1/apps/`` needs what
+``GET /api/v1/apps`` needs, and role lists judge the same path. A path that ends
+in ``//`` is looked up as written.
 
 The gateway keeps a record of the refresh tokens it issues, in process memory;
 at ``auth.max_refresh_tokens_per_client`` a login drops the client's oldest

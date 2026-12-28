@@ -22,7 +22,6 @@ the lists and not a missing entity.
 """
 
 import os
-import time
 import unittest
 
 from ament_index_python.packages import get_package_prefix
@@ -33,7 +32,7 @@ import launch_testing.actions
 import pytest
 import requests
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, get_test_port
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, get_test_port, get_time_scale
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
     create_fault_manager_node,
@@ -53,6 +52,7 @@ from ros2_medkit_test_utils.role_fixtures import (
     wait_for_data,
     write_manifest,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORTS = {name: get_test_port(i)
          for i, name in enumerate(('t', 'f', 'w', 'b', 'n', 'p', 'x', 'y', 'z', 'q'))}
@@ -95,8 +95,12 @@ LISTS_B = {
     ('operator', 'DELETE'): [''],
 }
 
-# Plugin entity: the provider decides what its entity serves.
-LISTS_P = {('viewer', 'GET'): ['/apps/test_plc_app']}
+# Plugin entity: the provider decides what its entity serves. Tree edges: `both` sits in the
+# area yard and under the component rack, and the viewer holds yard alone; `plugin_orphan`
+# names a parent component that exists nowhere, and the viewer holds that parent's name.
+LISTS_P = {('viewer', 'GET'): [
+    '/apps/test_plc_app', '/areas/yard', '/components/list_plugin_ghost',
+    '/apps/plugin_orphan/operations']}
 
 # Resource entries: the prefix pair `battery` / `battery/cell/voltage` and the topic whose name
 # holds collection words, the parameters that differ in one character a pattern could read as
@@ -221,6 +225,21 @@ ROWS_F = [
     ('viewer', 'GET', '/components/loose/data/a-probe:probe/battery', False),
 ]
 
+# `both` through its area edge only; `plugin_orphan` through its own family entry only.
+ROWS_P = [
+    ('viewer', 'GET', '/areas/yard', True),
+    ('viewer', 'GET', '/components/both', True),
+    ('viewer', 'GET', '/components/both/data', True),
+    ('viewer', 'GET', '/apps/a-calib/data', True),
+    ('viewer', 'GET', '/apps/plugin_orphan/operations', True),
+    ('viewer', 'GET', '/areas/plant', False),
+    ('viewer', 'GET', '/components/rack/data', False),
+    ('viewer', 'GET', '/components/shelf', False),
+    ('viewer', 'GET', '/apps/a-temp/data', False),
+    ('viewer', 'GET', '/apps/plugin_orphan', False),
+    ('viewer', 'GET', '/apps/plugin_orphan/data', False),
+]
+
 ROWS_W = [
     ('operator', 'DELETE', '/apps/a-temp/faults/NOT_THERE', True),
     ('operator', 'DELETE', '/apps/a-probe/faults/NOT_THERE', False),
@@ -274,9 +293,15 @@ def plugin_path():
         'libtest_data_provider_plugin.so')
 
 
-def _gateway(name, lists, extra=None):
+def list_plugin_path():
+    return os.path.join(
+        get_package_prefix('ros2_medkit_integration_tests'), 'lib',
+        'ros2_medkit_integration_tests', 'liblist_test_plugin.so')
+
+
+def _gateway(name, lists, extra=None, env=None):
     return create_gateway_node(
-        port=PORTS[name], name=f'en_{name}',
+        port=PORTS[name], name=f'en_{name}', extra_env=env,
         extra_params=gateway_params(
             lists, prefix=f'en_{name}',
             extra={'discovery.manifest_path': MANIFEST, 'discovery.mode': 'hybrid',
@@ -297,15 +322,17 @@ def generate_test_description():
         'gw_q': _gateway('q', LISTS_Q),
         'gw_p': _gateway(
             'p', LISTS_P,
-            {'plugins': ['test_data_provider'], 'plugins.test_data_provider.path': plugin_path()}),
+            {'plugins': ['test_data_provider', 'list_test'],
+             'plugins.test_data_provider.path': plugin_path(),
+             'plugins.list_test.path': list_plugin_path()},
+            env={'LIST_TEST_PLUGIN_ORPHAN_ENTITY': '1'}),
     }
     nodes = create_demo_nodes(TREE_NODES) + [launch_ros.actions.Node(
         package='ros2_medkit_integration_tests', executable='demo_role_probe_node',
         name='dup', namespace='/dupns', output='screen')]
     return launch.LaunchDescription([
         *gateways.values(),
-        launch.actions.TimerAction(
-            period=2.0, actions=[*nodes, create_fault_manager_node()]),
+        *nodes, create_fault_manager_node(),
         launch_testing.actions.ReadyToTest(),
     ]), gateways
 
@@ -315,7 +342,7 @@ _clients = {}
 
 def client(name):
     if name not in _clients:
-        c = RoleClient(PORTS[name], prefix=f'en_{name}', fixture=f'en_{name}')
+        c = RoleClient(PORTS[name], prefix=f'en_{name}')
         if name not in ('n', 'p'):
             c.wait_for_discovery(required_apps=TREE_APPS, required_areas=TREE_AREAS)
             wait_for_data(c, {**TREE_TOPICS, 'dup': {'/dupns/battery'}})
@@ -340,8 +367,20 @@ class TestTreeCoverage(unittest.TestCase):
     def test_deepest_app_is_answered_within_the_request_timeout(self):
         c = client('t')
         # plant > line > cell > rack > shelf > a-temp
-        response = c.request('viewer', 'GET', '/apps/a-temp/data', timeout=5)
+        response = c.request('viewer', 'GET', '/apps/a-temp/data', timeout=5 * get_time_scale())
         self.assertEqual(response.status_code, 200)
+
+    def test_an_area_edge_covers_a_component_with_two_parents_and_a_missing_parent_nothing(self):
+        c = client('p')
+        c.wait_for_discovery(required_apps={'a-calib', 'a-temp', 'plugin_orphan'},
+                             required_areas={'yard', 'plant'})
+        self.assertEqual(c.request('admin', 'GET', '/components/list_plugin_ghost').status_code,
+                         404)
+        both = c.request('admin', 'GET', '/components/both').json()
+        self.assertEqual(both['x-medkit']['parentComponentId'], 'rack')
+        self.assertEqual(both['x-medkit']['area'], 'yard')
+        allowed, refused = check_rows(self, c, ROWS_P)
+        self.assertEqual((allowed, refused), (5, 6))
 
 
 class TestLandedFamilies(unittest.TestCase):
@@ -388,10 +427,9 @@ def listed(c, path):
 class TestPluginEntity(unittest.TestCase):
 
     def test_a_narrowed_role_reads_through_the_provider_of_a_plugin_entity(self):
-        c = RoleClient(PORTS['p'], prefix='en_p', fixture='en_p')
-        deadline = time.monotonic() + 60
-        while 'test_plc_app' not in listed(c, '/apps') and time.monotonic() < deadline:
-            time.sleep(0.5)
+        c = RoleClient(PORTS['p'], prefix='en_p')
+        wait_until(lambda: {'test_plc_app', 'en_p'} <= listed(c, '/apps'), timeout=60.0,
+                   interval=0.5, message='the plugin app is not listed')
         path = '/apps/test_plc_app/data/temperature'
         admin = c.request('admin', 'GET', path)
         self.assertEqual(admin.status_code, 200, admin.text)
@@ -402,8 +440,10 @@ class TestPluginEntity(unittest.TestCase):
         missing = '/apps/test_plc_app/data/no_such_item'
         self.assertEqual(c.request('viewer', 'GET', missing).json(),
                          c.request('admin', 'GET', missing).json())
-        other = c.request('viewer', 'GET', '/apps/ros2_medkit_gateway/data')
-        self.assertTrue(is_rbac_denied(other))
+        # The gateway's own node is an app the viewer holds no entry for.
+        other = '/apps/en_p/data'
+        admin_reaches(c, 'GET', other)
+        self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', other)))
 
 
 class TestDataBoundToTheEntity(unittest.TestCase):
@@ -486,8 +526,10 @@ class TestDataBoundToTheEntity(unittest.TestCase):
         base = f'http://127.0.0.1:{PORTS["n"]}/api/v1'
         for path in (OWN_PUB, *FOREIGN_SPELLINGS):
             with self.subTest(path=path):
-                self.assertEqual(requests.get(f'{base}{path}', timeout=15).status_code, 200)
-        put = requests.put(f'{base}{FOREIGN_SPELLINGS[3]}', json=BATTERY_BODY, timeout=15)
+                answer = requests.get(f'{base}{path}', timeout=15 * get_time_scale())
+                self.assertEqual(answer.status_code, 200)
+        put = requests.put(f'{base}{FOREIGN_SPELLINGS[3]}', json=BATTERY_BODY,
+                           timeout=15 * get_time_scale())
         self.assertEqual(put.status_code, 200, put.text)
 
     def test_an_entity_that_is_named_but_absent_is_answered_by_the_validator(self):

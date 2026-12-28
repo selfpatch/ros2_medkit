@@ -157,7 +157,8 @@ Generating Coverage
 
    colcon build --packages-skip ros2_medkit_opcua \
      --cmake-args -DCMAKE_BUILD_TYPE=Debug -DENABLE_COVERAGE=ON
-   colcon test --packages-skip ros2_medkit_opcua --ctest-args -LE linter
+   colcon test --packages-skip ros2_medkit_opcua \
+     --ctest-args -LE "linter|timing_budget"
 
    lcov --capture --directory build --output-file coverage.raw.info \
      --ignore-errors mismatch,negative,empty,gcov
@@ -173,7 +174,9 @@ Generating Coverage
 
 Open ``coverage_html/index.html`` in a browser. This mirrors the measurement
 pipeline of the CI coverage job, so the number is comparable to the published
-one; ``.github/workflows/ci.yml`` is the authoritative version. See
+one; ``.github/workflows/ci.yml`` is the authoritative version. The tests
+labelled ``timing_budget`` compare response times, which a coverage build
+distorts, so the job and this command leave them out. See
 ``CONTRIBUTING.md`` for why the last step exists and why ``ros2_medkit_opcua``
 is skipped.
 

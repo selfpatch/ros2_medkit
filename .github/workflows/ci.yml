@@ -177,6 +177,7 @@ jobs:
           # takes every package still running down and reports no test name doing it.
           # ros2_medkit_cmake's allocator tests hold ports across the whole domain band, so they
           # run alone, before every other package. A failure of the first run does not skip the second.
+          # Tests labelled role_lists run in role-lists below.
           rc=0
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_cmake \
@@ -184,7 +185,7 @@ jobs:
             --event-handlers console_direct+ || rc=$?
           colcon test --return-code-on-test-failure \
             --packages-skip ros2_medkit_opcua ros2_medkit_graph_watchdog ros2_medkit_cmake \
-            --ctest-args -LE linter --output-junit test_results/ctest.junit \
+            --ctest-args -LE "linter|role_lists" --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           exit "$rc"
 
@@ -382,6 +383,136 @@ jobs:
           name: ctest-junit-graph-watchdog-${{ matrix.ros_distro }}-a${{ github.run_attempt }}
           # Read by this run's test-ledger-rows job; kept a few days to look into.
           # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
+          path: build/*/test_results/ctest.junit
+
+  # Tests labelled role_lists (ros2_medkit_integration_tests) on every distro, in a job of its own.
+  # Release build, so the tests labelled timing_budget run here and in no other job.
+  role-lists:
+    name: role_lists (${{ matrix.ros_distro }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ros_distro: humble
+            os_image: ros:humble-ros-base
+            # Same cache and flags as graph-watchdog.
+            ccache_prefix: ccache-humble-
+            cmake_flags: -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+          - ros_distro: lyrical
+            os_image: ros:lyrical-ros-base
+            ccache_prefix: ccache-lyrical-
+          - ros_distro: jazzy
+            os_image: ros:jazzy-ros-base
+            # Not ccache-jazzy-: see graph-watchdog.
+            ccache_prefix: ccache-jazzy-test-
+    container:
+      image: ${{ matrix.os_image }}
+      # See graph-watchdog for both options.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ccache and eu-stack
+        run: |
+          .github/scripts/apt-retry.sh install -y ccache elfutils
+
+      - name: Restore ccache
+        # Restore, never save, as in graph-watchdog.
+        uses: actions/cache/restore@v4
+        with:
+          path: /root/.cache/ccache
+          key: ${{ matrix.ccache_prefix }}${{ github.sha }}
+          restore-keys: |
+            ${{ matrix.ccache_prefix }}
+
+      - name: Install dependencies
+        run: |
+          source /opt/ros/${{ matrix.ros_distro }}/setup.bash
+          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          # Same retry unit as graph-watchdog.
+          install_deps() {
+            # Upgrade the image to the apt sync rosdep installs from: packages from two syncs can be ABI-incompatible.
+            apt-get upgrade -y
+            apt-get install -y ros-${{ matrix.ros_distro }}-test-msgs
+            if [ "${{ matrix.ros_distro }}" = "humble" ] || [ "${{ matrix.ros_distro }}" = "jazzy" ]; then
+              apt-get install -y ros-${{ matrix.ros_distro }}-rmw-cyclonedds-cpp
+            fi
+            # Same skip-keys as build-and-test: the linters run only in the Jazzy quality job.
+            rosdep install --from-paths src --ignore-src -y \
+              --skip-keys "ament_cmake_clang_tidy ament_cmake_clang_format"
+          }
+          export -f install_deps
+          .github/scripts/apt-retry.sh -- bash -ec install_deps
+
+      - name: Build packages
+        env:
+          CCACHE_DIR: /root/.cache/ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+        run: |
+          source /opt/ros/${{ matrix.ros_distro }}/setup.bash
+          ccache -z
+          # The chain to the integration tests holds the gateway, the fault manager and the demo nodes.
+          colcon build --symlink-install \
+            --packages-up-to ros2_medkit_integration_tests \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_flags }} \
+            --event-handlers console_direct+
+          ccache -s
+          ./scripts/ccache_report.sh "${{ matrix.ros_distro }}-role-lists"
+
+      - name: Record the test step start
+        run: echo "TEST_STEP_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Run role list tests
+        timeout-minutes: 30
+        env:
+          # The DDS choice belongs to the distro, as in graph-watchdog.
+          RMW_IMPLEMENTATION: ${{ (matrix.ros_distro == 'humble' || matrix.ros_distro == 'jazzy') && 'rmw_cyclonedds_cpp' || '' }}
+        run: |
+          source /opt/ros/${{ matrix.ros_distro }}/setup.bash
+          # One test at a time: the timing_budget tests compare response times.
+          colcon test --return-code-on-test-failure \
+            --packages-select ros2_medkit_integration_tests \
+            --ctest-args -L role_lists --output-junit test_results/ctest.junit \
+            --event-handlers console_direct+
+
+      - name: Check the run completed, and record the environment
+        if: always()
+        uses: ./.github/actions/test-margin-and-environment
+        with:
+          start: ${{ env.TEST_STEP_START }}
+          cap-minutes: '30'
+
+      - name: Show test results
+        if: always()
+        run: colcon test-result --verbose
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-role-lists-${{ matrix.ros_distro }}
+          retention-days: 7
+          path: |
+            log/
+            build/*/test_results/
+
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-role-lists-${{ matrix.ros_distro }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job, as in graph-watchdog.
           retention-days: 7
           path: build/*/test_results/ctest.junit
 
@@ -652,6 +783,7 @@ jobs:
           # Its end-to-end suite is long, so it has a job of its own.
           # ros2_medkit_cmake's allocator tests hold ports across the whole domain band, so they
           # run alone, before every other package. A failure of the first run does not skip the second.
+          # Tests labelled role_lists run in role-lists.
           rc=0
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_cmake \
@@ -659,7 +791,7 @@ jobs:
             --event-handlers console_direct+ || rc=$?
           colcon test --return-code-on-test-failure \
             --packages-skip ros2_medkit_opcua ros2_medkit_graph_watchdog ros2_medkit_cmake \
-            --ctest-args -LE linter --output-junit test_results/ctest.junit \
+            --ctest-args -LE "linter|role_lists" --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           exit "$rc"
 
@@ -762,7 +894,7 @@ jobs:
   # always(), not !cancelled(): a skipped gate would count as passed.
   ci-ok:
     if: always()
-    needs: [changes, build-and-test, graph-watchdog, jazzy-test, cores-without-ros, postgres]
+    needs: [changes, build-and-test, graph-watchdog, role-lists, jazzy-test, cores-without-ros, postgres]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -941,9 +1073,10 @@ jobs:
           # tests did, so this job ran the full Jazzy suite under a coverage
           # build and could not fail CI on a failure - it read as a gate
           # without being one.
+          # Tests labelled timing_budget compare response times, which the coverage build distorts.
           colcon test --return-code-on-test-failure \
             ${{ matrix.select }} \
-            --ctest-args -LE linter --output-junit test_results/ctest.junit \
+            --ctest-args -LE "linter|timing_budget" --output-junit test_results/ctest.junit \
             --event-handlers console_direct+
 
           # colcon WARNS and exits 0 on a --packages-select name that does not
@@ -1170,6 +1303,7 @@ jobs:
       - changes
       - build-and-test
       - graph-watchdog
+      - role-lists
       - postgres
       - jazzy-test
       - cores-without-ros

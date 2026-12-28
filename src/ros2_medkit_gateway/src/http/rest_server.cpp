@@ -415,10 +415,14 @@ void RESTServer::setup_pre_routing_handler() {
     return httplib::Server::HandlerResponse::Handled;
   };
 
-  if (auth_middleware_ || request_audit_) {
+  if (auth_manager_ || auth_middleware_ || request_audit_) {
     // cpp-httplib calls this for early errors as well as routed responses, after status
     // and ranges are resolved and before streaming a body or writing response headers.
     srv->set_post_routing_handler([this](const httplib::Request & req, httplib::Response & res) {
+      // The view a role-list decision read is dropped when the response is written.
+      if (auth_manager_) {
+        auth_manager_->release_request_view(&req);
+      }
       auto & active = http::detail::request_context;
       auto context = std::exchange(active, {});
       if (!request_audit_) {

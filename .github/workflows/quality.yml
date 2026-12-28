@@ -534,17 +534,18 @@ jobs:
           # file and is printed as one block, in package order, when the package
           # is done.
           # This shard's tests are positions shard_index, shard_index + shard_count, ... of the
-          # non-linter list. Positions are listed out because ctest -I n,,k runs every test when
+          # list without linters and timing_budget tests, which compare response times the
+          # sanitizers distort. Positions are listed out because ctest -I n,,k runs every test when
           # n is past the last one. exec keeps the ctest process the one the trap kills.
           shard_index=${SHARD%/*}
           shard_count=${SHARD#*/}
           run_shard() {
             local total list="" i
-            total=$(ctest -N -LE "linter" | sed -n 's/^Total Tests: //p')
+            total=$(ctest -N -LE "linter|timing_budget" | sed -n 's/^Total Tests: //p')
             [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
             for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
             if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+            exec ctest -LE "linter|timing_budget" -I "0,0,0$list" --output-on-failure \
               --output-junit test_results/ctest.junit
           }
           max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))
@@ -744,17 +745,18 @@ jobs:
           # file and is printed as one block, in package order, when the package
           # is done.
           # This shard's tests are positions shard_index, shard_index + shard_count, ... of the
-          # non-linter list. Positions are listed out because ctest -I n,,k runs every test when
+          # list without linters and timing_budget tests, which compare response times the
+          # sanitizers distort. Positions are listed out because ctest -I n,,k runs every test when
           # n is past the last one. exec keeps the ctest process the one the trap kills.
           shard_index=${SHARD%/*}
           shard_count=${SHARD#*/}
           run_shard() {
             local total list="" i
-            total=$(ctest -N -LE "linter" | sed -n 's/^Total Tests: //p')
+            total=$(ctest -N -LE "linter|timing_budget" | sed -n 's/^Total Tests: //p')
             [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
             for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
             if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+            exec ctest -LE "linter|timing_budget" -I "0,0,0$list" --output-on-failure \
               --output-junit test_results/ctest.junit
           }
           max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))

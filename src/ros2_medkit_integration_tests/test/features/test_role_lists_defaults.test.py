@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A gateway without role lists behaves as it always did, and `/**` changes nothing.
+"""A gateway without role lists answers by the built-in table alone, and `/**` changes nothing.
 
 Four gateways on the same fixture: no lists under each of `require_auth_for`
 `none`, `write` and `all`, and one with all twelve lists written out as `/**`.
@@ -25,7 +25,6 @@ The shipped parameter file must start.
 
 import itertools
 import os
-import time
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
@@ -40,6 +39,7 @@ from ros2_medkit_test_utils.constants import (
     API_BASE_PATH,
     GATEWAY_STARTUP_TIMEOUT,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
@@ -52,6 +52,7 @@ from ros2_medkit_test_utils.role_access import (
     RoleClient,
     sweep,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORT_NONE = get_test_port(0)
 PORT_WRITE = get_test_port(1)
@@ -138,7 +139,7 @@ def generate_test_description():
     nodes = create_demo_nodes(['temp_sensor', 'calibration'])
     return launch.LaunchDescription([
         *gateways.values(),
-        launch.actions.TimerAction(period=2.0, actions=[*nodes, create_fault_manager_node()]),
+        *nodes, create_fault_manager_node(),
         launch_testing.actions.ReadyToTest(),
     ]), gateways
 
@@ -148,7 +149,7 @@ _clients = {}
 
 def client(name, port):
     if name not in _clients:
-        c = RoleClient(port, prefix=name, fixture='demo')
+        c = RoleClient(port, prefix=name)
         c.wait_for_discovery(required_apps={'engine-temp-sensor', 'engine-calibration-service'})
         _clients[name] = c
     return _clients[name]
@@ -228,15 +229,16 @@ class TestWidestConfiguration(unittest.TestCase):
 class TestShippedParameterFile(unittest.TestCase):
 
     def test_gateway_loaded_from_it_starts(self):
-        deadline = time.monotonic() + GATEWAY_STARTUP_TIMEOUT
-        status = None
-        while time.monotonic() < deadline and status != 200:
+        url = f'http://127.0.0.1:{PORT_SHIPPED}{API_BASE_PATH}/health'
+
+        def healthy():
             try:
-                url = f'http://127.0.0.1:{PORT_SHIPPED}{API_BASE_PATH}/health'
-                status = requests.get(url, timeout=2).status_code
+                return requests.get(url, timeout=2 * get_time_scale()).status_code == 200
             except requests.RequestException:
-                time.sleep(0.5)
-        self.assertEqual(status, 200)
+                return False
+
+        wait_until(healthy, timeout=GATEWAY_STARTUP_TIMEOUT, interval=0.5, scale=False,
+                   message='the gateway on the shipped file is not healthy')
 
 
 @launch_testing.post_shutdown_test()
