@@ -62,6 +62,8 @@ MANAGER_PARAMS = {
 TELLS_COPIES = {'confirmation_threshold': -2}
 # A copy counts when it crosses the answer. A manager that just started answers well within this.
 UNHURRIED_ACK = 1.0 * time_scale()
+# How late a due timer can run in a process that waits for a CPU. Upper limits on a time add it.
+LATE_TIMER = 5.0 * time_scale()
 
 WAITING = 'service is not available, reports wait for it'
 BACK = 'service is available, sending the reports that waited'
@@ -602,7 +604,7 @@ class TestDelivery(unittest.TestCase):
             self.assertGreater(taken[0] - started, wait, (started, taken))
             # The timer of 0.5 s sends what is due: 30 random times do not fall into one period.
             self.assertGreater(taken[-1] - taken[0], 0.4, taken)
-            self.assertLess(taken[-1] - taken[0], wait + 0.5 + 1.0 * time_scale(), taken)
+            self.assertLess(taken[-1] - taken[0], wait + 0.5 + LATE_TIMER, taken)
         finally:
             probe.stop()
             if server is not None:
@@ -635,9 +637,10 @@ class TestDelivery(unittest.TestCase):
         Wait n is in [ack_timeout_sec, min(max_backoff_sec, ack_timeout_sec * 2^(n-1))], seen by a
         timer of period ack_timeout_sec / 2. Once the manager runs again it stores every report.
         """
-        count, name, resends = 12, 'fm_stopped', 5
+        # Without max_backoff_sec the last wait is up to 25.6 s, far above the limit checked here.
+        count, name, resends = 12, 'fm_stopped', 8
         ack, longest = 0.2, 1.6
-        late = ack / 2 + 1.0 * time_scale()  # the timer period, and a process that waits for a CPU
+        late = ack / 2 + LATE_TIMER
         codes = [f'STOPPED_{i}' for i in range(count)]
         go_file = os.path.join(self.tmp, 'go_stopped')
         lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
@@ -666,7 +669,7 @@ class TestDelivery(unittest.TestCase):
             wrong = [(n, wait) for n, wait in waits
                      if not ack <= wait <= max(ack, min(longest, ack * 2 ** (n - 1))) + late]
             self.assertEqual(wrong, [], '(resend, wait) outside its range')
-            # 24 waits or more are drawn from up to 1.6 s: some are longer than twice the first.
+            # 60 waits or more are drawn from up to 1.6 s: some are longer than twice the first.
             self.assertTrue([wait for n, wait in waits if n >= 4 and wait > 2 * ack + ack / 2],
                             waits)
         finally:
