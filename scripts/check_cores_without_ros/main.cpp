@@ -501,6 +501,9 @@ class NoActionTransport : public gw::ActionTransport {
   }
   void unsubscribe_status(const std::string & /*action_path*/) override {
   }
+  bool is_goal_served(const std::string & /*action_path*/, const std::string & /*goal_id*/) const override {
+    return false;
+  }
 };
 
 class EmptyDiscovery : public gw::EntityDiscovery {
