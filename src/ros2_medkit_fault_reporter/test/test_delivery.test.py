@@ -30,13 +30,23 @@ from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
 import launch_ros.actions
 import launch_testing.actions
-from medkit_test_harness import ManagedProcess, time_scale
+from medkit_test_harness import ManagedProcess, time_scale, wait_until
 from rcl_interfaces.srv import SetParameters
 import rclpy
 from rclpy.node import Node, NodeNameNonExistentError
 from rclpy.parameter import Parameter
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ListFaults
+
+# Loopback UDP only: this test is about delivery, and a kill or a stop can break shared memory.
+# FASTDDS_BUILTIN_TRANSPORTS has no effect with the LOCALHOST range that the domain wrapper sets.
+if 'fastrtps' in rclpy.get_rmw_implementation_identifier():
+    os.environ.pop('ROS_LOCALHOST_ONLY', None)
+    os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'SYSTEM_DEFAULT'
+    fast_dds_2 = os.environ.get('ROS_DISTRO') in ('humble', 'jazzy')
+    os.environ['FASTRTPS_DEFAULT_PROFILES_FILE' if fast_dds_2 else
+               'FASTDDS_DEFAULT_PROFILES_FILE'] = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'loopback_udp.xml')
 
 ALL_STATUSES = [Fault.STATUS_PREFAILED, Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED]
 # Outlasts the probe's 60 s readiness limit plus its 60 s warm-up limit.
@@ -52,10 +62,6 @@ MANAGER_PARAMS = {
 TELLS_COPIES = {'confirmation_threshold': -2}
 # A copy counts when it crosses the answer. A manager that just started answers well within this.
 UNHURRIED_ACK = 1.0 * time_scale()
-
-# For a server the test kills. A SIGKILL can cut off a peer that shares Fast DDS shared memory with
-# the killed process, for good. Other middlewares ignore the variable.
-NO_SHARED_MEMORY = {**os.environ, 'FASTDDS_BUILTIN_TRANSPORTS': 'UDPv4'}
 
 WAITING = 'service is not available, reports wait for it'
 BACK = 'service is available, sending the reports that waited'
@@ -113,7 +119,7 @@ class Output(ManagedProcess):
 class Manager(Output):
     """A fault_manager_node process named name, so its services are /<name>/..."""
 
-    def __init__(self, name, log_level=None, env=None, **params):
+    def __init__(self, name, log_level=None, **params):
         args = [os.path.join(get_package_prefix('ros2_medkit_fault_manager'),
                              'lib', 'ros2_medkit_fault_manager', 'fault_manager_node'),
                 '--ros-args', '-r', f'__node:={name}']
@@ -121,7 +127,7 @@ class Manager(Output):
             args += ['--log-level', log_level]
         for key, value in {**MANAGER_PARAMS, **params}.items():
             args += ['-p', f'{key}:={value}']
-        super().__init__(args, name=name, env=env)
+        super().__init__(args, name=name)
 
     def answers_lost(self):
         """Count the answers it could not send: it had not discovered the client's reader yet."""
@@ -141,11 +147,11 @@ class Silent(Output):
     and stores nothing.
     """
 
-    def __init__(self, name, answer=False, answer_delay_sec=0.0, env=None):
+    def __init__(self, name, answer=False, answer_delay_sec=0.0):
         super().__init__(
             [node_path('silent_manager_node'), '--ros-args', '-r', f'__node:={name}',
              '-p', f'answer:={str(answer).lower()}',
-             '-p', f'answer_delay_sec:={answer_delay_sec}'], env=env)
+             '-p', f'answer_delay_sec:={answer_delay_sec}'])
 
     def taken(self, code):
         """Count the requests for code this server took."""
@@ -231,25 +237,51 @@ class TestDelivery(unittest.TestCase):
         cls.node.destroy_node()
         rclpy.shutdown()
 
+    def ask(self, client, request):
+        """
+        Call client and return the answer. Asks again when none comes.
+
+        A request or its answer is lost while a server or a client that just started is not known
+        to the other side, also after wait_for_service.
+        """
+        answers = []
+
+        def answered():
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(self.node, future, timeout_sec=2.0 * time_scale())
+            if future.done():
+                answers.append(future.result())
+            else:
+                client.remove_pending_request(future)
+            return bool(answers)
+
+        self.assertTrue(wait_until(answered, 30.0), f'no answer from {client.srv_name}')
+        return answers[0]
+
     def faults(self, prefix, lister=None):
-        lister = lister or self.lister
+        """Return the faults the manager lists now whose code starts with prefix, by code."""
         req = ListFaults.Request()
         req.filter_by_severity = False
         req.statuses = ALL_STATUSES
-        fut = lister.call_async(req)
-        rclpy.spin_until_future_complete(self.node, fut, timeout_sec=5.0)
-        result = fut.result()
-        found = result.faults if result is not None else []
-        return {f.fault_code: f for f in found if f.fault_code.startswith(prefix)}
+        return {f.fault_code: f for f in self.ask(lister or self.lister, req).faults
+                if f.fault_code.startswith(prefix)}
 
     def wait_faults(self, prefix, predicate, timeout=30.0, lister=None):
-        deadline = time.time() + timeout
+        """Return the listed faults of prefix once predicate holds for them, or at the deadline."""
         found = {}
-        while time.time() < deadline:
+
+        def listed():
+            nonlocal found
             found = self.faults(prefix, lister)
-            if predicate(found):
-                break
-            time.sleep(0.2)
+            return predicate(found)
+
+        wait_until(listed, timeout, interval=0.2)
+        return found
+
+    def wait_codes(self, prefix, codes, lister=None):
+        """Return the listed faults of prefix once their codes are exactly codes."""
+        found = self.wait_faults(prefix, lambda f: set(f) == set(codes), lister=lister)
+        self.assertEqual(sorted(found), sorted(codes))
         return found
 
     def assert_stored_once(self, found, codes, manager):
@@ -314,7 +346,7 @@ class TestDelivery(unittest.TestCase):
         """
         codes = [f'{prefix}_{i}' for i in range(count)]
         lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
-        first = Silent(name, env=NO_SHARED_MEMORY)
+        first = Silent(name)
         second = None
         probe = None
         try:
@@ -420,7 +452,7 @@ class TestDelivery(unittest.TestCase):
             manager = Manager(name, **TELLS_COPIES)
             probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            found = self.faults('LATE_', lister)
+            found = self.wait_codes('LATE_', codes, lister)
             manager.stop()
             self.assert_stored_once(found, codes, manager)
             # One line when the wait starts and one when it ends, however many reports wait.
@@ -445,7 +477,7 @@ class TestDelivery(unittest.TestCase):
         codes = [f'KILLED_{p}_{i}' for p in range(processes) for i in range(count)]
         go_file = os.path.join(self.tmp, 'go_killed')
         lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
-        first = Manager(name, env=NO_SHARED_MEMORY)
+        first = Manager(name)
         second = None
         probes = []
         try:
@@ -470,10 +502,10 @@ class TestDelivery(unittest.TestCase):
             for probe in probes:
                 probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            found = self.faults('KILLED_', lister)
+            found = self.wait_codes('KILLED_', codes, lister)
             second.stop()
             self.assert_stored_once(found, codes, second)
-            taken = second.requests_taken() - 1  # all but the one ListFaults are reports
+            taken = second.requests_taken() - 1  # one request or more is a ListFaults
             self.assertGreaterEqual(taken, len(codes))
             self.assertLessEqual(taken, 2 * len(codes))
         finally:
@@ -507,7 +539,7 @@ class TestDelivery(unittest.TestCase):
             manager = Manager(name)
             probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            self.assertEqual(list(self.faults('ABSENT_', lister)), ['ABSENT_0'])
+            self.wait_codes('ABSENT_', ['ABSENT_0'], lister)
             self.assertEqual(probe.count('dropping '), 0, probe.lines())
         finally:
             probe.stop()
@@ -629,7 +661,7 @@ class TestDelivery(unittest.TestCase):
                      for m in map(RESENT.search, probe.lines()) if m]
             manager.send_signal(signal.SIGCONT)
             probe.wait_for(lambda line: line == 'PENDING 0')
-            self.assertEqual(sorted(self.faults('STOPPED_', lister)), sorted(codes))
+            self.wait_codes('STOPPED_', codes, lister)
             self.assertEqual(probe.count('dropping '), 0, probe.lines())
             wrong = [(n, wait) for n, wait in waits
                      if not ack <= wait <= max(ack, min(longest, ack * 2 ** (n - 1))) + late]
@@ -696,8 +728,8 @@ class TestDelivery(unittest.TestCase):
         try:
             probe.wait_for(lambda line: line == 'PENDING 0', timeout=PROBE_START_WAIT)
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            found = self.faults('REFUSED', lister)
-            self.assertEqual({c: f.severity for c, f in found.items()}, {'REFUSED': 2})
+            found = self.wait_codes('REFUSED', ['REFUSED'], lister)
+            self.assertEqual(found['REFUSED'].severity, 2)
             self.assertEqual(probe.count("refused the report for 'REFUSED'"), 1, probe.lines())
             manager.stop()  # its output is read to the end
             self.assertEqual(manager.count('ReportFault rejected: invalid severity 99'), 1)
@@ -720,7 +752,7 @@ class TestDelivery(unittest.TestCase):
             for p in load:
                 p.kill()
                 p.wait()
-        found = self.faults('BURST_')
+        found = self.wait_faults('BURST_', lambda f: len(f) == rounds * count)
         self.assertEqual(
             len(found), rounds * count,
             f'{rounds * count - len(found)} of {rounds * count} reports never reached the manager')
@@ -800,10 +832,7 @@ class TestDelivery(unittest.TestCase):
             req = SetParameters.Request()
             depth = Parameter('report_fault_queue_depth', Parameter.Type.INTEGER, 5)
             req.parameters = [depth.to_parameter_msg()]
-            fut = setter.call_async(req)
-            rclpy.spin_until_future_complete(self.node, fut, timeout_sec=10.0)
-            result = fut.result()
-            self.assertIsNotNone(result)
+            result = self.ask(setter, req)
             self.assertFalse(result.results[0].successful)
             self.assertIn('read-only', result.results[0].reason)
         finally:
@@ -916,7 +945,7 @@ class TestDelivery(unittest.TestCase):
             manager = Manager(name)
             probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            found = self.faults('FLOOD', lister)
+            found = self.wait_faults('FLOOD', lambda f: len(f) == 4, lister=lister)
             self.assertEqual({c: f.status for c, f in found.items()}, {
                 'FLOOD': Fault.STATUS_CONFIRMED, 'FLOOD_OTHER': Fault.STATUS_CONFIRMED,
                 'FLOOD_RAISED': Fault.STATUS_CONFIRMED, 'FLOOD_HEALED': Fault.STATUS_HEALED})
@@ -1001,7 +1030,7 @@ class TestDelivery(unittest.TestCase):
                 re.search(r"dropping 1 report\(s\) for '(\w+)'", line)
                 for line in probe.lines()) if m}
             self.assertEqual(len(dropped), len(codes) - cap, probe.lines())
-            self.assertEqual(set(self.faults('ORPHAN_', lister)), codes - dropped)
+            self.wait_codes('ORPHAN_', codes - dropped, lister)
         finally:
             probe.stop()
             if manager is not None:

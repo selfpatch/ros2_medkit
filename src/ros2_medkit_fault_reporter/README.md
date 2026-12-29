@@ -164,10 +164,14 @@ FaultManager answers it, also while no FaultManager runs.
   The first answer to any of the last 4 attempts counts, so a FaultManager that answers later than `ack_timeout_sec`
   does not hold up the reports behind.
 - **After a crash** the dead FaultManager can look visible for some seconds, until its DDS lease ends. A new one that
-  starts in that time gets the waiting reports at their next resend, within `max_backoff_sec`. With Fast DDS a
-  killed FaultManager can also break the shared memory it used with a reporter: the reporter and the next FaultManager
-  then see each other, but requests or answers do not arrive until one of the two restarts. UDP only
-  (`FASTDDS_BUILTIN_TRANSPORTS=UDPv4`) avoids it.
+  starts in that time gets the waiting reports at their next resend, within `max_backoff_sec`.
+- **Fast DDS shared memory:** a FaultManager that is killed, or stopped for some seconds and resumed (SIGSTOP, a
+  debugger, a starved machine), can leave a process with a shared memory port that nobody writes to any more. The
+  reporter and the running FaultManager then still see each other, but requests or answers do not arrive, and this can
+  last until that process restarts. UDP only avoids it: `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` for all processes. That
+  variable has no effect with `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` or `ROS_LOCALHOST_ONLY=1`: rmw_fastrtps then adds
+  shared memory itself. For this host only, use a Fast DDS XML profile with a UDP transport on `127.0.0.1`, and leave
+  the discovery range at `SYSTEM_DEFAULT` (example: `test/loopback_udp.xml`).
 - **Refused:** an answer `accepted=false` drops the report with a warning that names the fault code. The reason is in
   the FaultManager log.
 - **Order:** per fault code only one request is in flight, and later ones wait behind it. The manager
