@@ -75,8 +75,8 @@ class DeliveryQueue {
   Pushed push(ros2_medkit::fault_detection::FaultReport report);
 
   /// Takes whether the caller sees the manager. Returns the codes whose request in flight is lost because
-  /// the manager is gone. A manager that comes back gets the front of each code after a random part of
-  /// ack_timeout_sec.
+  /// the manager is gone. A manager that comes back gets the front of each code after a random time in
+  /// [ack_timeout_sec, 2 * ack_timeout_sec].
   std::vector<std::string> set_visible(bool visible, TimePoint now);
 
   /// The fronts to send now. Nothing is due while the manager is not visible.

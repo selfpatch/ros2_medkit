@@ -270,7 +270,7 @@ box_start() {
     # resends a report it has no answer for after ack_timeout_sec (0.5 s by default). On a loaded
     # runner the gateway handles the answers to a burst of reports later than that, and the relay
     # counts the resends as requests. The relay answers at once, so 10 s otherwise only delays the
-    # first send of a report that waited for the relay to start, by up to 10 s.
+    # first send of a report that waited for the relay to start, by 10 to 20 s.
     if [ "$RELAY_V" = 1 ]; then
       echo "    fault_reporter.delivery.ack_timeout_sec: 10.0"
     fi

@@ -83,7 +83,9 @@ std::vector<std::string> DeliveryQueue::set_visible(bool visible, TimePoint now)
   visible_ = visible;
   for (auto & [code, queue] : queues_) {
     if (visible) {
-      queue.due = now + to_ticks(random_() * config_.ack_timeout_sec);
+      // At least ack_timeout_sec: a manager that just started loses its answer to a client it has not
+      // discovered yet, and counts the report again when it is resent.
+      queue.due = now + to_ticks((1.0 + random_()) * config_.ack_timeout_sec);
     } else if (queue.in_flight) {
       queue.in_flight = false;
       --queue.attempts;

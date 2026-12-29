@@ -236,7 +236,8 @@ Known limits:
 
 - An answer lost in flight counts once more: the reporter sends a report that is already stored.
   This can happen just after a start: the node can get a request before it has discovered the
-  reporter that waits for the answer (``failed to send response`` in the log).
+  reporter that waits for the answer (``failed to send response`` in the log). A FaultReporter waits
+  ``ack_timeout_sec`` or more after the node appears before it sends, which makes this rare.
 - A resend of one record that crosses a ``ClearFault`` of another record of its code counts once
   more: the clear's record is known only when it runs, so it ends the merges of every record of
   its code.

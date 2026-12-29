@@ -154,8 +154,9 @@ is NaN, infinite or not positive becomes 1.0. These last two are not logged.
 FaultManager answers it, also while no FaultManager runs.
 
 - **FaultManager absent:** while the service is not visible the reporter sends nothing and the reports wait. When the
-  service appears, the first report of each fault code goes out after a random part of `ack_timeout_sec`, so that many
-  reporters do not send at the same moment. A request that was in flight when the service vanished is sent again too.
+  service appears, the first report of each fault code goes out after a random time between `ack_timeout_sec` and twice
+  that. So many reporters do not send at the same moment, and the FaultManager has time to discover them. A request that
+  was in flight when the service vanished is sent again the same way.
   One warning is logged when reports start to wait and one info line when the service is back.
 - **No answer:** the reporter sends the report again. The first wait is `ack_timeout_sec`. Each later wait is random
   between `ack_timeout_sec` and an upper limit that doubles every time, up to `max_backoff_sec`. A client can see the
@@ -184,7 +185,8 @@ FaultManager answers it, also while no FaultManager runs.
   reporter's newest request of that fault code and counts once, while the manager has not sent that
   answer and no `ClearFault` of the code arrived after it. A copy sent after a lost response, or
   after a `ClearFault` of its code, counts once more toward the manager's debounce. A FaultManager that just started
-  loses the answer to a reporter it has not discovered yet.
+  loses its answer to a reporter it has not discovered yet. The wait before the first send makes this rare. A longer
+  `ack_timeout_sec` makes it rarer when many reporters wait.
 - **Spinning:** responses and retries need the node to be spun. Every constructor puts the retry
   timer on the node; the raw interfaces constructor without a timers interface uses the node's
   default callback group.

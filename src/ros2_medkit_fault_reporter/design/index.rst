@@ -262,9 +262,12 @@ answers. A timer drives it while reports wait. Its period is half of ``ack_timeo
 0.5 s, so a long ``ack_timeout_sec`` does not delay noticing the manager.
 
 While the service is not visible nothing is sent and no attempt is counted. When it appears, the first
-report of each fault code goes out after a random time in [0, ``ack_timeout_sec``], so the reporters of
-a system do not send at the same moment. A request in flight when the service vanished is lost: the
-client forgets it and the report is sent again the same way, without counting that attempt.
+report of each fault code goes out after a random time in [``ack_timeout_sec``, 2 x
+``ack_timeout_sec``]. The random part keeps the reporters of a system from sending at the same moment.
+The fixed part gives the manager time to discover them: it can take a request before it has matched the
+client's response reader, its answer is lost then, and the resend counts twice. A request in flight
+when the service vanished is lost: the client forgets it and the report is sent again the same way,
+without counting that attempt.
 
 A visible manager that does not answer gets the report again. The wait before resend n is random in
 [``ack_timeout_sec``, max(``ack_timeout_sec``, min(``max_backoff_sec``, ``ack_timeout_sec`` x

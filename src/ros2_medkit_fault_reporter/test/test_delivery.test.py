@@ -158,6 +158,10 @@ class Silent(Output):
         events = (line[len(start):] for line in self.lines() if line.startswith(start))
         return [event for event, _ in itertools.groupby(events)]
 
+    def taken_at(self, code):
+        """Return the steady clock time, in seconds, at which this server first took code."""
+        return float(self.wait_for(lambda line: line.startswith(f'AT {code} ')).split()[2])
+
     def wait_taken(self, codes, attempts=1):
         """Wait until this server has taken at least attempts requests for each code."""
         for code in codes:
@@ -538,7 +542,7 @@ class TestDelivery(unittest.TestCase):
                 second.stop()
 
     def test_waiting_codes_are_spread_over_the_ack_timeout(self):
-        """A manager that appears gets the waiting codes over ack_timeout_sec, not all at once."""
+        """A manager that appears gets the waiting codes 1 to 2 ack_timeout_sec later, spread."""
         count, name, wait = 30, 'fm_spread', 2.0
         codes = [f'SPREAD_{i}' for i in range(count)]
         server = None
@@ -547,15 +551,13 @@ class TestDelivery(unittest.TestCase):
                       fault_reporter__delivery__ack_timeout_sec=wait)
         try:
             probe.wait_for(lambda line: line == f'REPORTED pending={count}')
+            started = time.monotonic()  # the steady clock of the server
             server = Silent(name, answer=True)
-            probe.wait_for(lambda line: line == 'PENDING 0')
-            server.wait_taken(codes)
-            back = probe.wait_for_line(lambda line: BACK in line, 1.0).at
-            taken = sorted(server.wait_for_line(f'^TAKEN {code}$', 1.0).at - back
-                           for code in codes)
+            taken = sorted(server.taken_at(code) for code in codes)
+            self.assertGreater(taken[0] - started, wait, (started, taken))
             # The timer of 0.5 s sends what is due: 30 random times do not fall into one period.
             self.assertGreater(taken[-1] - taken[0], 0.4, taken)
-            self.assertLess(taken[-1], wait + 0.5 + 1.0 * time_scale(), taken)
+            self.assertLess(taken[-1] - taken[0], wait + 0.5 + 1.0 * time_scale(), taken)
         finally:
             probe.stop()
             if server is not None:
