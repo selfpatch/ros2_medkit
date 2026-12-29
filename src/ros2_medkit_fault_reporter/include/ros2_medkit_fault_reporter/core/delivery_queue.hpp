@@ -96,6 +96,11 @@ class DeliveryQueue {
     return pending_;
   }
 
+  /// Whether a report of code waits.
+  bool holds(const std::string & code) const {
+    return queues_.count(code) > 0;
+  }
+
  private:
   struct Entry {
     uint64_t id;

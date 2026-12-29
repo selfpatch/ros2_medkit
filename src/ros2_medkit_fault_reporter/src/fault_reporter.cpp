@@ -15,6 +15,7 @@
 #include "ros2_medkit_fault_reporter/fault_reporter.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -38,6 +39,10 @@ using ros2_medkit::fault_detection::ReportKind;
 
 /// The longest time a manager that comes or goes stays unnoticed while reports wait.
 constexpr double kMaxTimerPeriodSec = 0.5;
+
+/// The requests of one report that may still be answered. An older one is given up for a new one, so a
+/// manager that never answers does not grow the client's list.
+constexpr size_t kMaxRequestsPerReport = 4;
 
 std::function<double()> random_unit() {
   return [engine = std::mt19937_64(std::random_device{}()),
@@ -185,19 +190,19 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
       RCLCPP_WARN(logger,
                   "Too many reports of destroyed reporters wait for the FaultManager, dropping %zu report(s) for '%s'",
                   count, code.c_str());
+      if (!queue.holds(code)) {
+        forget_requests_locked(code);
+      }
     }
   }
 
   // Drops every pending report, with a warning per fault code.
   void drop_pending() {
     std::lock_guard<std::mutex> lock(mutex);
-    for (const auto & [code, request_id] : in_flight) {
-      client->remove_pending_request(request_id);
-    }
-    in_flight.clear();
     for (const auto & [code, count] : queue.shrink(0)) {
       RCLCPP_WARN(logger, "Shut down before the FaultManager answered, dropping %zu report(s) for '%s'", count,
                   code.c_str());
+      forget_requests_locked(code);
     }
     stop_timer_locked();
   }
@@ -209,7 +214,7 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
       if (!queue.answered(code, report_id)) {
         return;  // the report left the queue before its answer came
       }
-      in_flight.erase(code);
+      forget_requests_locked(code);
       if (!accepted) {
         RCLCPP_WARN(logger, "The FaultManager refused the report for '%s', see the FaultManager log", code.c_str());
       }
@@ -263,7 +268,7 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
 
   void look_for_manager_locked(Clock::time_point now) {
     for (const auto & code : queue.set_visible(client->service_is_ready(), now)) {
-      forget_request_locked(code);
+      forget_requests_locked(code);
     }
   }
 
@@ -280,19 +285,23 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
     }
   }
 
-  void forget_request_locked(const std::string & code) {
-    const auto it = in_flight.find(code);
-    if (it != in_flight.end()) {
-      client->remove_pending_request(it->second);
-      in_flight.erase(it);
+  // The front report of code leaves the queue, or the manager is gone: no answer to it is awaited.
+  void forget_requests_locked(const std::string & code) {
+    const auto it = requests.find(code);
+    if (it == requests.end()) {
+      return;
     }
+    for (const int64_t request_id : it->second) {
+      client->remove_pending_request(request_id);
+    }
+    requests.erase(it);
   }
 
   void send_locked(const core::DeliveryQueue::Due & due) {
     for (const auto & code : due.gave_up) {
       RCLCPP_WARN(logger, "No response from the FaultManager after %d attempts, dropping the report for '%s'",
                   config.max_attempts, code.c_str());
-      forget_request_locked(code);
+      forget_requests_locked(code);
     }
     for (const auto & send : due.send) {
       const std::string & code = send.report.fault_code;
@@ -300,9 +309,14 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
         RCLCPP_DEBUG(logger, "No response for the report for '%s' after %.3f s, sending attempt %d", code.c_str(),
                      send.unanswered_for->count(), send.attempt);
       }
-      forget_request_locked(code);
+      // The requests before this one stay: the first answer to any of them counts.
+      auto & sent = requests[code];
+      if (sent.size() == kMaxRequestsPerReport) {
+        client->remove_pending_request(sent.front());
+        sent.pop_front();
+      }
       std::weak_ptr<Delivery> weak = weak_from_this();
-      in_flight[code] =
+      sent.push_back(
           client
               ->async_send_request(to_request(send.report),
                                    [weak, code,
@@ -312,7 +326,7 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
                                        self->on_response(code, id, answer.get()->accepted);
                                      }
                                    })
-              .request_id;
+              .request_id);
     }
   }
 
@@ -322,7 +336,7 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
   std::weak_ptr<rclcpp::Context> context;
   std::weak_ptr<Orphans> orphans;
   core::DeliveryQueue queue;
-  std::map<std::string, int64_t> in_flight;  // the client's request id per fault code
+  std::map<std::string, std::deque<int64_t>> requests;  // the client's ids of the front report's requests
 };
 
 FaultReporter::FaultReporter(const rclcpp::node_interfaces::NodeBaseInterface::SharedPtr & node_base,

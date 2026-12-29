@@ -270,8 +270,11 @@ A visible manager that does not answer gets the report again. The wait before re
 [``ack_timeout_sec``, max(``ack_timeout_sec``, min(``max_backoff_sec``, ``ack_timeout_sec`` x
 2\ :sup:`n-1`))]. The lower limit is not 0: a resend a few milliseconds after a send crosses the answer,
 and the manager counts that copy as a second event. ``max_attempts`` above 0 drops the report after
-that many attempts, with a warning. An answer ``accepted=false`` drops it at once, with a warning: the
-manager decides a commit of unknown outcome itself, so a resend adds nothing.
+that many attempts, with a warning. The client keeps the requests of the last 4 attempts of a report,
+and the first answer to any of them counts: a manager that needs longer than one wait to answer still
+gets the next report. All of them are removed from the client when the report leaves the queue. An
+answer ``accepted=false`` drops the report at once, with a warning: the manager decides a commit of
+unknown outcome itself, so a resend adds nothing.
 
 Per fault code the reports form a queue and only the front is in flight, so the manager receives the
 events of one code in the order they were reported. At most ``max_pending`` reports wait, all codes

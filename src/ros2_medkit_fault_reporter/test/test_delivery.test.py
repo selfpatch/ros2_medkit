@@ -15,6 +15,7 @@
 
 """FaultReporter delivery against a real fault_manager_node."""
 
+import itertools
 import os
 import re
 import shutil
@@ -129,25 +130,33 @@ class Manager(Output):
 
 class Silent(Output):
     """
-    A silent_manager_node named name: takes /<name>/report_fault requests, answers none.
+    A silent_manager_node named name: takes /<name>/report_fault requests, answers no report.
 
-    kill() is SIGKILL: the process ends with no goodbye to its peers. With answer it accepts every
-    request, and stores nothing.
+    kill() is SIGKILL: the process ends with no goodbye to its peers. It accepts the warm-up
+    reports of a probe. With answer it accepts every request answer_delay_sec after it took it,
+    and stores nothing.
     """
 
-    def __init__(self, name, answer=False):
+    def __init__(self, name, answer=False, answer_delay_sec=0.0):
         super().__init__(
             [node_path('silent_manager_node'), '--ros-args', '-r', f'__node:={name}',
-             '-p', f'answer:={str(answer).lower()}'])
+             '-p', f'answer:={str(answer).lower()}',
+             '-p', f'answer_delay_sec:={answer_delay_sec}'])
 
     def taken(self, code):
         """Count the requests for code this server took."""
         return self.count_lines(f'TAKEN {code}')
 
     def events(self, code):
-        """Return the events of code this server took, in order, as '<kind> <severity> <text>'."""
+        """
+        Return the events of code this server took, in order, as '<kind> <severity> <text>'.
+
+        All of them only once stop() has read the output to its end. Equal events in a row are
+        copies of one report, sent again when an answer was lost or late, and stand here once.
+        """
         start = f'EVENT {code} '
-        return [line[len(start):] for line in self.lines() if line.startswith(start)]
+        events = (line[len(start):] for line in self.lines() if line.startswith(start))
+        return [event for event, _ in itertools.groupby(events)]
 
     def wait_taken(self, codes, attempts=1):
         """Wait until this server has taken at least attempts requests for each code."""
@@ -618,6 +627,23 @@ class TestDelivery(unittest.TestCase):
             probe.stop()
             manager.stop()
             self.node.destroy_client(lister)
+
+    def test_a_late_answer_counts(self):
+        """An answer to an attempt counts after the next attempt was sent: 100 ms against 50 ms."""
+        name = 'fm_late_answer'
+        recorder = Silent(name, answer=True, answer_delay_sec=0.1)
+        probe = Probe(mode='stalled', script='SLOW:2 SLOW-', service=f'/{name}/report_fault',
+                      fault_reporter__local_filtering__enabled='false',
+                      fault_reporter__delivery__ack_timeout_sec=0.05,
+                      fault_reporter__delivery__max_backoff_sec=0.05)
+        try:
+            probe.wait_reported(2)
+            probe.wait_for(lambda line: line == 'PENDING 0', timeout=20.0)
+            recorder.stop()
+            self.assertEqual(recorder.events('SLOW'), ['FAILED 2 #1', 'PASSED 0'])
+        finally:
+            probe.stop()
+            recorder.stop()
 
     def test_a_refused_report_is_not_sent_again(self):
         """A report the manager refuses leaves the queue with one warning, the next is stored."""

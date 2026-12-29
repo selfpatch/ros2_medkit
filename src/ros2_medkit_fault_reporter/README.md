@@ -160,6 +160,8 @@ FaultManager answers it, also while no FaultManager runs.
 - **No answer:** the reporter sends the report again. The first wait is `ack_timeout_sec`. Each later wait is random
   between `ack_timeout_sec` and an upper limit that doubles every time, up to `max_backoff_sec`. A client can see the
   service before the server has matched it, and a request sent then is lost: the resend covers that gap.
+  The first answer to any of the last 4 attempts counts, so a FaultManager that answers later than `ack_timeout_sec`
+  does not hold up the reports behind.
 - **After a crash** the dead FaultManager can look visible for some seconds, until its DDS lease ends. A new one that
   starts in that time gets the waiting reports at their next resend, within `max_backoff_sec`.
 - **Refused:** an answer `accepted=false` drops the report with a warning that names the fault code. The reason is in
