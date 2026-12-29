@@ -18,7 +18,10 @@ each against its own issue, and their fault codes are already reserved in the fr
 
 ## Build
 
-With the gateway built and sourced:
+Source an installation of `ros2_medkit_gateway` that exports
+`ros2_medkit_gateway::plugin_support`. The plugin builds in a workspace
+containing only this package once its dependencies are installed. For tests,
+also install the test dependencies, including `ros2_medkit_integration_tests`.
 
     colcon build --packages-select ros2_medkit_graph_watchdog
     colcon test --packages-select ros2_medkit_graph_watchdog && colcon test-result --verbose
