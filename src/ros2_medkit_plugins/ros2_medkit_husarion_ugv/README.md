@@ -13,7 +13,8 @@ configuration, report load, the virtual UGV) is the design page:
 
 The package needs `ros-<distro>-husarion-ugv-msgs` (Humble 2.2.2, Jazzy 2.3.2).
 That package is not released for Lyrical: there the package declares no
-dependency on it and builds nothing.
+dependency on it and builds nothing. The ros2_medkit images for Humble and Jazzy
+contain `ros-<distro>-husarion-ugv-msgs`.
 
 ## Build
 

@@ -1,5 +1,6 @@
 # Builds the gateway image for amd64 and runs the image smoke on a pull request that
-# touches what the image is made of: the Dockerfile, docker/ and the smoke script.
+# touches what the image is made of: the Dockerfile, docker/, the smoke scripts and the
+# dependencies a package declares.
 # The publish workflow runs the same smoke after a merge; this one stops a change
 # that breaks the entrypoint or the config layers before it lands.
 
@@ -12,7 +13,9 @@ on:
         paths:
             - Dockerfile
             - docker/**
+            - src/**/package.xml
             - scripts/smoke_image_auth_posture.sh
+            - scripts/smoke_image_plugins.sh
             - .github/workflows/docker-image-smoke.yml
 
 concurrency:
@@ -40,6 +43,9 @@ jobs:
                   build-args: ROS_DISTRO=jazzy
                   load: true
                   tags: ros2_medkit-smoke:pr
+
+            - name: Check that every shipped library loads
+              run: scripts/smoke_image_plugins.sh ros2_medkit-smoke:pr
 
             - name: Check the image's auth posture
               run: |

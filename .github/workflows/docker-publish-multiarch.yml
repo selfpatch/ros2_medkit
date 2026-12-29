@@ -118,6 +118,14 @@ jobs:
                   python3 src/ros2_medkit_plugins/ros2_medkit_opcua/test/inspect_build_variant.py \
                     "$RUNNER_TEMP/plugin-from-image.so" --expect read-only
 
+            # A plugin whose dependency is missing from the runtime stage builds
+            # and ships, and fails at its first load.
+            - name: Check that every shipped library loads
+              run: |
+                  set -euo pipefail
+                  img=${{ env.REGISTRY }}/${{ github.repository_owner }}/ros2_medkit-${{ matrix.ros_distro }}@${{ steps.build.outputs.digest }}
+                  scripts/smoke_image_plugins.sh "$img"
+
             # The entrypoint and the config layers are shell and Dockerfile, which
             # no colcon test reaches. Runs on every architecture's own runner,
             # because each digest is a separate image that the merge job tags.

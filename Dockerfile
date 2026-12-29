@@ -151,7 +151,11 @@ ENV COLCON_WS=/home/medkit/ws
 # stage never gets /opt/ros from the builder - only the colcon workspace
 # install/ - so without these two the image would advertise mcap-by-default
 # and silently have no working black-box storage backend at all.
+# husarion-ugv-msgs is loaded by the Husarion plugin. It is not released for
+# lyrical, where the plugin builds nothing.
+# scripts/smoke_image_plugins.sh checks that every shipped library loads.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    $([ "${ROS_DISTRO}" = lyrical ] || echo "ros-${ROS_DISTRO}-husarion-ugv-msgs") \
     ros-${ROS_DISTRO}-yaml-cpp-vendor \
     ros-${ROS_DISTRO}-example-interfaces \
     ros-${ROS_DISTRO}-rmw-cyclonedds-cpp \
