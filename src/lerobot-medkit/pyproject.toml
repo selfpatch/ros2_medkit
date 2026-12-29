@@ -33,7 +33,8 @@ Example = "https://github.com/selfpatch/ros2_medkit/tree/main/examples/lerobot-s
 [project.optional-dependencies]
 # rclpy and the ROS messages come from a sourced ROS 2 workspace, not from PyPI.
 # lerobot-medkit-rollout wraps lerobot-rollout's internals: tested with 0.7 only.
-lerobot = ["lerobot>=0.7,<0.8"]
+# lerobot-rollout imports LeRobot's dataset extra.
+lerobot = ["lerobot[dataset]>=0.7,<0.8"]
 test = ["pytest"]
 
 [project.scripts]
