@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -143,6 +144,13 @@ class MockActionTransport : public ActionTransport {
     unsubscribed_paths_.push_back(action_path);
     callbacks_.erase(action_path);
   }
+
+  bool is_goal_served(const std::string & /*action_path*/, const std::string & goal_id) const override {
+    return served_goals_.count(goal_id) > 0;
+  }
+
+  /// Goals whose action server is still there. None by default.
+  std::set<std::string> served_goals_;
 
   /// Runs once, inside the next unsubscribe_status call, before it erases.
   std::function<void()> reentry_;
@@ -358,6 +366,33 @@ TEST(OperationManagerRoutingTest, CleanupOldGoalsRemovesCompletedAndUnsubscribes
   EXPECT_TRUE(mgr.list_tracked_goals().empty());
   ASSERT_EQ(act->unsubscribed_paths_.size(), 1u);
   EXPECT_EQ(act->unsubscribed_paths_[0], "/p/a");
+}
+
+// An action server says nothing while a goal keeps executing, so silence alone
+// does not mean the goal is lost.
+TEST(OperationManagerRoutingTest, CleanupOldGoalsKeepsASilentGoalWhileItsServerRunsIt) {
+  auto svc = std::make_shared<MockServiceTransport>();
+  auto act = std::make_shared<MockActionTransport>();
+  OperationManager mgr(svc, act, nullptr, /*timeout=*/2);
+  auto sent = mgr.send_action_goal("/p/a", "example_interfaces/action/Fibonacci", json{}, "");
+  ASSERT_TRUE(sent.success);
+  auto info = mgr.get_tracked_goal(sent.goal_id);
+  ASSERT_TRUE(info.has_value());
+  info->last_update = std::chrono::system_clock::now() - std::chrono::seconds(25);  // > 2 * 10s
+  mgr.inject_tracked_goal_for_testing(*info);
+
+  act->served_goals_.insert(sent.goal_id);
+  mgr.cleanup_old_goals(std::chrono::seconds(10));
+
+  EXPECT_TRUE(mgr.get_tracked_goal(sent.goal_id).has_value());
+  EXPECT_TRUE(act->unsubscribed_paths_.empty());
+
+  // The server goes away without a terminal status: the goal is evicted.
+  act->served_goals_.clear();
+  mgr.cleanup_old_goals(std::chrono::seconds(10));
+
+  EXPECT_FALSE(mgr.get_tracked_goal(sent.goal_id).has_value());
+  EXPECT_EQ(act->unsubscribed_paths_, std::vector<std::string>{"/p/a"});
 }
 
 TEST(OperationManagerRoutingTest, ShutdownClearsTrackedGoals) {

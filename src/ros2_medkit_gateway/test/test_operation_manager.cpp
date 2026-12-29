@@ -14,9 +14,15 @@
 
 #include <gtest/gtest.h>
 
+#include <action_msgs/msg/goal_status_array.hpp>
+#include <chrono>
+#include <cstdint>
+#include <medkit_test/wait_until.hpp>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/discovery/discovery_manager.hpp"
@@ -305,6 +311,137 @@ TEST_F(TestOperationManager, test_cleanup_old_goals_evicts_stuck_non_terminal) {
   auto remaining = operation_manager_->list_tracked_goals();
   ASSERT_EQ(remaining.size(), 1u);
   EXPECT_EQ(remaining[0].goal_id, fresh.goal_id);
+}
+
+// The three tests below stand in for an action server with a publisher on the
+// status topic: a server publishes there only when one of its goals changes
+// state, and each message lists every goal it knows.
+class SilentGoalTest : public TestOperationManager {
+ protected:
+  using GoalStatus = action_msgs::msg::GoalStatus;
+  using GoalStatusArray = action_msgs::msg::GoalStatusArray;
+
+  static constexpr std::chrono::seconds kMaxAge{10};
+
+  void SetUp() override {
+    TestOperationManager::SetUp();
+    executor_.add_node(node_);
+    server_node_ = std::make_shared<rclcpp::Node>("test_silent_goal_server");
+  }
+
+  void TearDown() override {
+    executor_.remove_node(node_);
+    server_node_.reset();
+    TestOperationManager::TearDown();
+  }
+
+  rclcpp::Publisher<GoalStatusArray>::SharedPtr start_server() {
+    return server_node_->create_publisher<GoalStatusArray>(
+        kPath + "/_action/status", rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
+  }
+
+  bool wait_for_status_publishers(size_t count) {
+    return medkit_test::wait_until(
+        [&] {
+          return node_->count_publishers(kPath + "/_action/status") == count;
+        },
+        std::chrono::seconds(10));
+  }
+
+  void track(const std::string & goal_id, ActionGoalStatus status, std::chrono::seconds silent_for) {
+    ActionGoalInfo info;
+    info.goal_id = goal_id;
+    info.action_path = kPath;
+    info.action_type = "example_interfaces/action/Fibonacci";
+    info.entity_id = "test_entity";
+    info.status = status;
+    info.last_update = std::chrono::system_clock::now() - silent_for;
+    info.created_at = info.last_update;
+    operation_manager_->inject_tracked_goal_for_testing(info);
+  }
+
+  /// Publish one status message and wait until the manager has read it: the
+  /// tracked goal `watched` goes from ACCEPTED to EXECUTING.
+  bool publish_and_wait(rclcpp::Publisher<GoalStatusArray> & server,
+                        const std::vector<std::pair<uint8_t, int8_t>> & goals, const std::string & watched) {
+    GoalStatusArray msg;
+    for (const auto & [id_byte, status] : goals) {
+      GoalStatus entry;
+      entry.goal_info.goal_id.uuid.fill(id_byte);
+      entry.status = status;
+      msg.status_list.push_back(entry);
+    }
+    server.publish(msg);
+    return medkit_test::wait_until(
+        [&] {
+          executor_.spin_some();
+          auto goal = operation_manager_->get_tracked_goal(watched);
+          return goal.has_value() && goal->status == ActionGoalStatus::EXECUTING;
+        },
+        std::chrono::seconds(10));
+  }
+
+  const std::string kPath = "/test/silent_action";
+  const std::string kGoal = "11111111111111111111111111111111";   // uuid bytes 0x11
+  const std::string kOther = "22222222222222222222222222222222";  // uuid bytes 0x22
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  std::shared_ptr<rclcpp::Node> server_node_;
+};
+
+TEST_F(SilentGoalTest, goal_is_kept_while_its_server_runs_it) {
+  auto server = start_server();
+  operation_manager_->subscribe_to_action_status(kPath);
+  ASSERT_TRUE(wait_for_status_publishers(1));
+  track(kGoal, ActionGoalStatus::ACCEPTED, std::chrono::seconds(0));
+  ASSERT_TRUE(publish_and_wait(*server, {{0x11, GoalStatus::STATUS_EXECUTING}}, kGoal));
+
+  track(kGoal, ActionGoalStatus::EXECUTING, 2 * kMaxAge + std::chrono::seconds(5));
+  operation_manager_->cleanup_old_goals(kMaxAge);
+
+  EXPECT_TRUE(operation_manager_->get_tracked_goal(kGoal).has_value());
+  EXPECT_TRUE(has_live_status_subscription(kPath));
+
+  // The server crashes: no terminal status will ever come.
+  server.reset();
+  ASSERT_TRUE(wait_for_status_publishers(0));
+  operation_manager_->cleanup_old_goals(kMaxAge);
+
+  EXPECT_FALSE(operation_manager_->get_tracked_goal(kGoal).has_value());
+  EXPECT_FALSE(has_live_status_subscription(kPath));
+}
+
+TEST_F(SilentGoalTest, goal_of_a_restarted_server_is_evicted) {
+  auto server = start_server();
+  operation_manager_->subscribe_to_action_status(kPath);
+  ASSERT_TRUE(wait_for_status_publishers(1));
+  track(kGoal, ActionGoalStatus::ACCEPTED, std::chrono::seconds(0));
+  ASSERT_TRUE(publish_and_wait(*server, {{0x11, GoalStatus::STATUS_EXECUTING}}, kGoal));
+
+  server.reset();
+  ASSERT_TRUE(wait_for_status_publishers(0));
+  server = start_server();
+  ASSERT_TRUE(wait_for_status_publishers(1));
+
+  track(kGoal, ActionGoalStatus::EXECUTING, 2 * kMaxAge + std::chrono::seconds(5));
+  operation_manager_->cleanup_old_goals(kMaxAge);
+
+  EXPECT_FALSE(operation_manager_->get_tracked_goal(kGoal).has_value());
+}
+
+TEST_F(SilentGoalTest, goal_the_server_no_longer_runs_is_evicted) {
+  auto server = start_server();
+  operation_manager_->subscribe_to_action_status(kPath);
+  ASSERT_TRUE(wait_for_status_publishers(1));
+  track(kOther, ActionGoalStatus::ACCEPTED, std::chrono::seconds(0));
+  ASSERT_TRUE(publish_and_wait(
+      *server, {{0x11, GoalStatus::STATUS_SUCCEEDED}, {0x22, GoalStatus::STATUS_EXECUTING}}, kOther));
+
+  // Tracked only after its terminal status had already gone by.
+  track(kGoal, ActionGoalStatus::EXECUTING, 2 * kMaxAge + std::chrono::seconds(5));
+  operation_manager_->cleanup_old_goals(kMaxAge);
+
+  EXPECT_FALSE(operation_manager_->get_tracked_goal(kGoal).has_value());
+  EXPECT_TRUE(operation_manager_->get_tracked_goal(kOther).has_value());
 }
 
 TEST_F(TestOperationManager, test_forwarded_goal_records_drop_the_oldest_past_the_cap) {

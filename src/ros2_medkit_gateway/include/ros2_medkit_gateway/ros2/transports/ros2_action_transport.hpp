@@ -15,12 +15,15 @@
 #pragma once
 
 #include <action_msgs/msg/goal_status_array.hpp>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
+#include <set>
 #include <shared_mutex>
 #include <string>
 
@@ -79,6 +82,8 @@ class Ros2ActionTransport : public ActionTransport {
 
   void unsubscribe_status(const std::string & action_path) override;
 
+  bool is_goal_served(const std::string & action_path, const std::string & goal_id) const override;
+
  private:
   /// Cached internal-service clients for one action path.
   struct ActionClientSet {
@@ -87,6 +92,20 @@ class Ros2ActionTransport : public ActionTransport {
     compat::GenericServiceClient::SharedPtr cancel_goal_client;
     std::string action_type;
   };
+
+  using EndpointGid = std::array<uint8_t, RMW_GID_STORAGE_SIZE>;
+
+  /// What the last status message of one action path said, and who was
+  /// publishing on the topic when it arrived. A restarted server publishes
+  /// under a new GID.
+  struct LastStatus {
+    std::set<std::string> unfinished_goals;
+    std::set<EndpointGid> publishers;
+  };
+
+  /// GIDs of the publishers on the status topic of an action path. Empty when
+  /// the graph cannot be read, for example during shutdown.
+  std::set<EndpointGid> status_publishers(const std::string & action_path) const;
 
   ActionClientSet & get_or_create_clients(const std::string & action_path, const std::string & action_type);
 
@@ -113,6 +132,7 @@ class Ros2ActionTransport : public ActionTransport {
   mutable std::mutex subscriptions_mutex_;
   std::map<std::string, rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr> status_subscriptions_;
   std::map<std::string, StatusCallback> status_callbacks_;
+  std::map<std::string, LastStatus> last_status_;
 };
 
 }  // namespace ros2_medkit_gateway::ros2

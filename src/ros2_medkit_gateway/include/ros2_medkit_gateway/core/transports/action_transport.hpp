@@ -52,6 +52,14 @@ class ActionTransport {
   virtual void subscribe_status(const std::string & action_path, StatusCallback callback) = 0;
 
   virtual void unsubscribe_status(const std::string & action_path) = 0;
+
+  /// True while the action server that runs the goal is still there: the last
+  /// status message received for the path lists the goal as not finished, and
+  /// the server that sent it is still in the graph. A server publishes a
+  /// status only when a goal changes state, so this tells a goal that has been
+  /// running for a long time from one whose server crashed or restarted.
+  /// False when no status for the goal was received.
+  virtual bool is_goal_served(const std::string & action_path, const std::string & goal_id) const = 0;
 };
 
 }  // namespace ros2_medkit_gateway

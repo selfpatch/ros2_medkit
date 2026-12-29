@@ -124,6 +124,7 @@ Ros2ActionTransport::~Ros2ActionTransport() {
     std::lock_guard<std::mutex> lock(subscriptions_mutex_);
     status_subscriptions_.clear();
     status_callbacks_.clear();
+    last_status_.clear();
   }
 
   // Drop cached service clients to release outstanding promise references
@@ -513,12 +514,54 @@ void Ros2ActionTransport::unsubscribe_status(const std::string & action_path) {
   if (it != status_subscriptions_.end()) {
     status_subscriptions_.erase(it);
     status_callbacks_.erase(action_path);
+    last_status_.erase(action_path);
     RCLCPP_INFO(node_->get_logger(), "Unsubscribed from action status: %s/_action/status", action_path.c_str());
   }
 }
 
+std::set<Ros2ActionTransport::EndpointGid>
+Ros2ActionTransport::status_publishers(const std::string & action_path) const {
+  std::set<EndpointGid> gids;
+  try {
+    for (const auto & info : node_->get_publishers_info_by_topic(action_path + "/_action/status")) {
+      gids.insert(info.endpoint_gid());
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_DEBUG(node_->get_logger(), "Could not read the status publishers of '%s': %s", action_path.c_str(),
+                 e.what());
+    gids.clear();
+  }
+  return gids;
+}
+
+bool Ros2ActionTransport::is_goal_served(const std::string & action_path, const std::string & goal_id) const {
+  const auto present = status_publishers(action_path);
+
+  std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+  auto it = last_status_.find(action_path);
+  if (it == last_status_.end() || it->second.unfinished_goals.count(goal_id) == 0) {
+    return false;
+  }
+  const auto & seen = it->second.publishers;
+  return std::any_of(seen.begin(), seen.end(), [&present](const EndpointGid & gid) {
+    return present.count(gid) > 0;
+  });
+}
+
 void Ros2ActionTransport::on_status_msg(const std::string & action_path,
                                         const action_msgs::msg::GoalStatusArray::ConstSharedPtr & msg) {
+  // Every status message lists all the goals the server knows, so the last one
+  // replaces the one before.
+  LastStatus last_status;
+  last_status.publishers = status_publishers(action_path);
+  for (const auto & status : msg->status_list) {
+    const auto value = from_status_byte(status.status);
+    if (value == ActionGoalStatus::ACCEPTED || value == ActionGoalStatus::EXECUTING ||
+        value == ActionGoalStatus::CANCELING) {
+      last_status.unfinished_goals.insert(uuid_bytes_to_hex(status.goal_info.goal_id.uuid));
+    }
+  }
+
   StatusCallback callback;
   {
     std::lock_guard<std::mutex> lock(subscriptions_mutex_);
@@ -527,6 +570,7 @@ void Ros2ActionTransport::on_status_msg(const std::string & action_path,
       return;
     }
     callback = it->second;
+    last_status_[action_path] = std::move(last_status);
   }
 
   if (!callback) {
