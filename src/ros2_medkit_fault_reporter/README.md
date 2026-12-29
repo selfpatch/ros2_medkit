@@ -192,8 +192,8 @@ FaultManager answers it, also while no FaultManager runs.
   reporter's newest request of that fault code and counts once, while the manager has not sent that
   answer and no `ClearFault` of the code arrived after it. A copy sent after a lost response, or
   after a `ClearFault` of its code, counts once more toward the manager's debounce. A FaultManager that just started
-  loses its answer to a reporter it has not discovered yet. The wait before the first send makes this rare. A longer
-  `ack_timeout_sec` makes it rarer when many reporters wait.
+  loses its answer to a reporter it has not discovered yet. The delay of the reports that waited for it makes this
+  rare, and a longer `ack_timeout_sec` makes it rarer when many reporters wait. A new fault code is sent at once.
 - **Spinning:** responses and retries need the node to be spun. Every constructor puts the retry
   timer on the node; the raw interfaces constructor without a timers interface uses the node's
   default callback group.

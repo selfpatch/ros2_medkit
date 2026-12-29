@@ -229,6 +229,7 @@ class TestDelivery(unittest.TestCase):
         rclpy.init()
         cls.node = Node('delivery_test_client')
         cls.lister = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
+        cls.asked = 0  # requests sent by ask()
         assert cls.lister.wait_for_service(timeout_sec=20.0)
         # Go files of this run only: runs in other worktrees share /tmp.
         cls.tmp = tempfile.mkdtemp(prefix='delivery_')
@@ -249,6 +250,7 @@ class TestDelivery(unittest.TestCase):
         answers = []
 
         def answered():
+            self.asked += 1
             future = client.call_async(request)
             rclpy.spin_until_future_complete(self.node, future, timeout_sec=2.0 * time_scale())
             if future.done():
@@ -504,12 +506,14 @@ class TestDelivery(unittest.TestCase):
             for probe in probes:
                 probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
+            self.asked = 0
             found = self.wait_codes('KILLED_', codes, lister)
             second.stop()
             self.assert_stored_once(found, codes, second)
-            taken = second.requests_taken() - 1  # one request or more is a ListFaults
-            self.assertGreaterEqual(taken, len(codes))
-            self.assertLessEqual(taken, 2 * len(codes))
+            # The manager took at least one of the ListFaults requests too, at most all of them.
+            taken = second.requests_taken()
+            self.assertGreaterEqual(taken, len(codes) + 1)
+            self.assertLessEqual(taken, 2 * len(codes) + self.asked)
         finally:
             for probe in probes:
                 probe.stop()
