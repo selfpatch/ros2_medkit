@@ -170,8 +170,8 @@ FaultManager answers it, also while no FaultManager runs.
   reporter and the running FaultManager then still see each other, but requests or answers do not arrive, and this can
   last until that process restarts. UDP only avoids it: `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` for all processes. That
   variable has no effect with `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` or `ROS_LOCALHOST_ONLY=1`: rmw_fastrtps then adds
-  shared memory itself. For this host only, use a Fast DDS XML profile with a UDP transport on `127.0.0.1`, and leave
-  the discovery range at `SYSTEM_DEFAULT` (example: `test/loopback_udp.xml`).
+  shared memory itself. For this host only, load a Fast DDS XML profile with a UDP transport on `127.0.0.1` (example:
+  `test/loopback_udp.xml`), set `ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT` and leave `ROS_LOCALHOST_ONLY` unset.
 - **Refused:** an answer `accepted=false` drops the report with a warning that names the fault code. The reason is in
   the FaultManager log.
 - **Order:** per fault code only one request is in flight, and later ones wait behind it. The manager
