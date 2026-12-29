@@ -303,9 +303,11 @@ A copy that arrives after the answer was sent, crosses a ClearFault, or follows 
 of the same code counts again, and a repeated FAILED moves the manager's debounce.
 
 A destroyed reporter leaves its pending reports to its delivery, which the ROS context holds until
-the last one is confirmed or dropped. The deliveries held by one context keep at most ``max_pending``
-reports together, the setting of the reporter being destroyed: its repeats go first, then whole codes.
-When the context shuts down, the reports still waiting are dropped with one warning per fault code.
+the last one is confirmed or dropped. The reports of a destroyed reporter are kept only while all
+reports held in the context fit its own ``max_pending``; of the rest its repeats go first, then whole
+codes. The nodes of one context can have different settings: reports held before are not dropped for a
+smaller ``max_pending``. When the context shuts down, the reports still waiting are dropped with one
+warning per fault code.
 
 Thread Safety
 ~~~~~~~~~~~~~

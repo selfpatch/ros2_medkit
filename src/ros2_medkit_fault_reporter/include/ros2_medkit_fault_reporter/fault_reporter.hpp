@@ -95,9 +95,9 @@ class FaultReporter {
                 const rclcpp::Logger & logger, const std::string & source_id,
                 const std::string & service_name = "/fault_manager/report_fault");
 
-  /// Reports still waiting for a response are kept and sent until confirmed or dropped. The destroyed
-  /// reporters of one context keep at most max_pending reports together. At context shutdown the ones
-  /// left are dropped with a warning per fault code.
+  /// Reports still waiting for a response are kept and sent until confirmed or dropped, as many as fit
+  /// this reporter's max_pending together with the reports the context holds for destroyed reporters
+  /// already. At context shutdown the ones left are dropped with a warning per fault code.
   ~FaultReporter();
   FaultReporter(const FaultReporter &) = delete;
   FaultReporter & operator=(const FaultReporter &) = delete;

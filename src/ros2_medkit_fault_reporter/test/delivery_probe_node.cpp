@@ -25,6 +25,8 @@
 #include <thread>
 #include <vector>
 
+#include <medkit_test/wait_until.hpp>
+
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_fault_reporter/fault_reporter.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
@@ -119,8 +121,47 @@ bool warm_up(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultRep
   return false;
 }
 
-// Reports script through reporter, in order. A token is <code>:<severity> for a FAILED or <code>- for a
-// PASSED, with *<n> behind it to report it n times. Report i of the script, from 1, is described as "#<i>".
+// Waits until the test creates go_file, without spinning. Past kLimit prints NOT_READY and returns false.
+bool wait_go(const std::string & go_file) {
+  const bool go = medkit_test::wait_until(
+      [&]() {
+        return !rclcpp::ok() || std::ifstream(go_file).good();
+      },
+      kLimit);
+  if (!go) {
+    std::printf("NOT_READY no go file %s\n", go_file.c_str());
+  }
+  return go;
+}
+
+// Each reporter reports WARM_<prefix>_<i>, again whenever it has nothing pending, until the test creates
+// go_file. The test does so once the server took one of each: the server then knows every client, also
+// when a first request was lost and max_attempts dropped it. Past kLimit prints NOT_READY and returns false.
+bool warm_up_until_go(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
+                      const std::string & prefix, const std::string & go_file) {
+  bool go = false;
+  poll_until(exec, kLimit, [&]() {
+    go = std::ifstream(go_file).good();
+    for (size_t i = 0; !go && i < reporters.size(); ++i) {
+      if (reporters[i]->pending_reports() == 0) {
+        reporters[i]->report("WARM_" + prefix + "_" + std::to_string(i), ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
+                             "warm-up");
+      }
+    }
+    return go && total_pending(reporters) == 0;
+  });
+  const size_t pending = total_pending(reporters);
+  if (!go || pending != 0) {
+    std::printf("NOT_READY go file %s %s, %zu warm-up reports pending\n", go_file.c_str(), go ? "seen" : "missing",
+                pending);
+    return false;
+  }
+  return true;
+}
+
+// Reports script through reporter, in order. A token is <code>:<severity> for a FAILED, <code>- for a
+// PASSED or <code>! for a PASSED past the local filter, with *<n> behind it to report it n times. Report i
+// of the script, from 1, is described as "#<i>". For <code>! prints UNFILTERED <code> <queued|dropped>.
 void report_script(FaultReporter & reporter, const std::string & script) {
   std::istringstream tokens(script);
   std::string token;
@@ -132,11 +173,14 @@ void report_script(FaultReporter & reporter, const std::string & script) {
     const auto colon = event.find(':');
     for (size_t i = 0; i < times; ++i) {
       ++number;
-      if (colon == std::string::npos) {
-        reporter.report_passed(event.substr(0, event.size() - 1));
+      const std::string code = event.substr(0, colon == std::string::npos ? event.size() - 1 : colon);
+      if (event.back() == '!') {
+        const bool queued = reporter.report_passed_unfiltered(code);
+        std::printf("UNFILTERED %s %s\n", code.c_str(), queued ? "queued" : "dropped");
+      } else if (colon == std::string::npos) {
+        reporter.report_passed(code);
       } else {
-        reporter.report(event.substr(0, colon), static_cast<uint8_t>(std::stoul(event.substr(colon + 1))),
-                        "#" + std::to_string(number));
+        reporter.report(code, static_cast<uint8_t>(std::stoul(event.substr(colon + 1))), "#" + std::to_string(number));
       }
     }
   }
@@ -243,14 +287,16 @@ int run(int argc, char * argv[]) {
     }
     std::printf("REPORTED pending=%zu\n", total_pending(reporters));
     std::fflush(stdout);
-    const auto deadline = Clock::now() + kLimit;
-    while (rclcpp::ok() && !std::ifstream(go_file).good() && Clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!wait_go(go_file)) {
+      rclcpp::shutdown();
+      return 1;
     }
     spin_printing_pending(exec, reporters, total_pending(reporters));
   } else if (mode == "stalled") {
     // Reports once every reporter sees the service, then logs the pending count as it changes. With
     // `wait_service` false it reports at once; with `go_file` it reports when the test creates that file.
+    // With `warm_up` every client first exchanges warm-up reports with the server: until they are answered,
+    // or with `go_file` until the test creates it.
     // Code i goes to reporter i % reporters. With `script` the first reporter reports the script instead.
     // With `destroy` the reporters are destroyed after reporting.
     // With `fence`, once nothing is pending, reporter i reports <prefix>_FENCE_<i>. Requests of one
@@ -263,6 +309,7 @@ int run(int argc, char * argv[]) {
     const bool fence = node->declare_parameter<bool>("fence", false);
     const bool wait_service = node->declare_parameter<bool>("wait_service", true);
     const auto go_file = node->declare_parameter<std::string>("go_file", "");
+    const bool warm = node->declare_parameter<bool>("warm_up", false);
     const auto script = node->declare_parameter<std::string>("script", "");
     auto reporters = fresh_reporters(node, reporter_count, ctor, service);
     if (wait_service && !wait_ready(exec, reporters, service)) {
@@ -271,10 +318,13 @@ int run(int argc, char * argv[]) {
     }
     std::printf("READY\n");
     std::fflush(stdout);
-    if (!go_file.empty()) {
-      poll_until(exec, kLimit, [&]() {
-        return std::ifstream(go_file).good();
-      });
+    const bool go = go_file.empty() ? !warm || warm_up(exec, reporters, prefix, service)
+                    : warm          ? warm_up_until_go(exec, reporters, prefix, go_file)
+                                    : wait_go(go_file);
+    if (!go) {
+      std::fflush(stdout);
+      rclcpp::shutdown();
+      return 1;
     }
     if (!script.empty()) {
       report_script(*reporters.front(), script);

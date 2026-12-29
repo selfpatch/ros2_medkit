@@ -85,7 +85,8 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
       });
     }
 
-    // The deliveries held here have at most max_pending reports together, the setting of the new one.
+    // The new delivery keeps what fits its own max_pending together with the reports held already.
+    // Those stay, also when they came from a node with a larger max_pending.
     void adopt(const std::shared_ptr<Delivery> & delivery) {
       std::lock_guard<std::mutex> lock(mutex);
       size_t waiting = 0;

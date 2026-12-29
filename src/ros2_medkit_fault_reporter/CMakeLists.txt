@@ -118,6 +118,7 @@ if(BUILD_TESTING)
   # Test node of the delivery tests.
   add_executable(delivery_probe_node test/delivery_probe_node.cpp)
   target_link_libraries(delivery_probe_node fault_reporter_lib)
+  medkit_test_use_helpers(delivery_probe_node)
   medkit_target_dependencies(delivery_probe_node rclcpp ros2_medkit_msgs)
   # A report_fault server that never answers, or accepts everything, at once or late.
   add_executable(silent_manager_node test/silent_manager_node.cpp)

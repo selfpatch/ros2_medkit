@@ -164,7 +164,10 @@ FaultManager answers it, also while no FaultManager runs.
   The first answer to any of the last 4 attempts counts, so a FaultManager that answers later than `ack_timeout_sec`
   does not hold up the reports behind.
 - **After a crash** the dead FaultManager can look visible for some seconds, until its DDS lease ends. A new one that
-  starts in that time gets the waiting reports at their next resend, within `max_backoff_sec`.
+  starts in that time gets the waiting reports at their next resend, within `max_backoff_sec`. With Fast DDS a
+  killed FaultManager can also break the shared memory it used with a reporter: the reporter and the next FaultManager
+  then see each other, but requests or answers do not arrive until one of the two restarts. UDP only
+  (`FASTDDS_BUILTIN_TRANSPORTS=UDPv4`) avoids it.
 - **Refused:** an answer `accepted=false` drops the report with a warning that names the fault code. The reason is in
   the FaultManager log.
 - **Order:** per fault code only one request is in flight, and later ones wait behind it. The manager
@@ -191,9 +194,10 @@ FaultManager answers it, also while no FaultManager runs.
   timer on the node; the raw interfaces constructor without a timers interface uses the node's
   default callback group.
 - **Destroyed reporter:** destroying a reporter does not cancel its reports. The ones still waiting
-  are sent like any other, as long as the node is spun. The destroyed reporters of one ROS context keep at most
-  `max_pending` reports together, the setting of the reporter being destroyed; the rest is dropped with a warning per
-  fault code.
+  are sent like any other, as long as the node is spun. They are kept only while all reports held for the destroyed
+  reporters of the ROS context fit its own `max_pending`; the rest of its reports is dropped with a warning per fault
+  code. Reports already held for other reporters stay, also when they are more than its `max_pending`: the nodes of one
+  context can have different settings.
 - **Shutdown:** when the ROS context shuts down, the reports still waiting are dropped with one warning per fault code.
 
 A report can still be lost when:
