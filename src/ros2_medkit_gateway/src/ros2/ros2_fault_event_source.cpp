@@ -15,14 +15,22 @@
 #include "ros2_medkit_gateway/ros2/ros2_fault_event_source.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include "ros2_medkit_gateway/ros2/conversions/fault_msg_conversions.hpp"
 
 namespace ros2_medkit_gateway {
 
+static_assert(RMW_GID_STORAGE_SIZE <= FaultEventReplayDeduplicator::kGidSize,
+              "FaultEventReplayDeduplicator::kGidSize must fit RMW_GID_STORAGE_SIZE");
+
 Ros2FaultEventSource::Ros2FaultEventSource(rclcpp::Node & node, std::string topic, const rclcpp::QoS & qos)
-  : node_(node), topic_(std::move(topic)), qos_(qos) {
+  : node_(node)
+  , topic_(std::move(topic))
+  , qos_(qos)
+  , deduplicate_replays_(qos_.durability() == rclcpp::DurabilityPolicy::TransientLocal) {
 }
 
 Ros2FaultEventSource::~Ros2FaultEventSource() {
@@ -42,10 +50,20 @@ FaultEventSubscription Ros2FaultEventSource::subscribe(Callback callback) {
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);
     if (!subscription_) {
+      rclcpp::SubscriptionOptions options;
+      options.event_callbacks.incompatible_qos_callback =
+          [logger = node_.get_logger(), topic = topic_](rclcpp::QOSRequestedIncompatibleQoSInfo & event) {
+            RCLCPP_WARN(logger,
+                        "Fault event subscription on '%s' has incompatible QoS with a publisher "
+                        "(last_policy_kind=%d, total_count=%d)",
+                        topic.c_str(), static_cast<int>(event.last_policy_kind), event.total_count);
+          };
       subscription_ = node_.create_subscription<ros2_medkit_msgs::msg::FaultEvent>(
-          topic_, qos_, [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg) {
-            on_message(*msg);
-          });
+          topic_, qos_,
+          [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg, const rclcpp::MessageInfo & info) {
+            on_message(*msg, info);
+          },
+          options);
     }
     // Registered after the ROS subscription exists, so a failed create leaves no callback behind.
     subscribers_.push_back(subscriber);
@@ -66,7 +84,7 @@ void Ros2FaultEventSource::remove(const std::shared_ptr<Subscriber> & subscriber
   subscriber->callback = nullptr;
 }
 
-void Ros2FaultEventSource::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg) {
+void Ros2FaultEventSource::on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info) {
   std::vector<std::shared_ptr<Subscriber>> targets;
   {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);
@@ -76,6 +94,24 @@ void Ros2FaultEventSource::on_message(const ros2_medkit_msgs::msg::FaultEvent & 
     return;
   }
   const auto record = ros2::conversions::from_msg(msg);
+  if (deduplicate_replays_) {
+    const auto & rmw_info = info.get_rmw_message_info();
+    FaultEventReplayDeduplicator::PublisherGid gid{};
+    std::memcpy(gid.data(), rmw_info.publisher_gid.data, RMW_GID_STORAGE_SIZE);
+    const uint64_t pub_seq = rmw_info.publication_sequence_number;
+    const bool has_pub_seq = pub_seq != RMW_MESSAGE_INFO_SEQUENCE_NUMBER_UNSUPPORTED;
+    const int64_t source_ts = rmw_info.source_timestamp;
+    bool duplicate = false;
+    {
+      std::lock_guard<std::mutex> dedup_lock(dedup_mutex_);
+      duplicate = deduplicator_.is_duplicate_and_record(gid, has_pub_seq, pub_seq, source_ts, record);
+    }
+    if (duplicate) {
+      RCLCPP_DEBUG(node_.get_logger(), "Dropping duplicate replayed fault event '%s' on '%s'",
+                   record.fault.fault_code.c_str(), topic_.c_str());
+      return;
+    }
+  }
   for (const auto & subscriber : targets) {
     std::lock_guard<std::mutex> lock(subscriber->mutex);
     if (subscriber->callback) {

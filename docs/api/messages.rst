@@ -135,7 +135,8 @@ additional namespace, both topics follow the same prefix (for example
   ``TRANSIENT_LOCAL`` QoS (depth 100) so late-joining or restarted subscribers such as
   the gateway SSE fault stream recover up to the last 100 events without mixing
   durabilities on one topic (which causes CycloneDDS 0.10.x to leak transient-local
-  history into volatile readers in the same process).
+  history into volatile readers in the same process). Both ``ros2_medkit_gateway`` and
+  ``ros2_medkit_fault_manager`` must come from the same release.
 
 .. code-block:: text
 

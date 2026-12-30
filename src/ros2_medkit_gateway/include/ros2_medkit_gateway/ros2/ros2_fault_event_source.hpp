@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_event_replay_deduplicator.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 
@@ -51,12 +52,16 @@ class Ros2FaultEventSource final : public FaultEventSource {
     Callback callback;  ///< Null once removed. Guarded by `mutex`.
   };
 
-  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg);
+  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info);
   void remove(const std::shared_ptr<Subscriber> & subscriber);
 
   rclcpp::Node & node_;
   std::string topic_;
   rclcpp::QoS qos_;
+  bool deduplicate_replays_{false};
+  /// Guards deduplicator_. Never held while a subscriber callback runs.
+  std::mutex dedup_mutex_;
+  FaultEventReplayDeduplicator deduplicator_;
   /// Guards subscribers_ and subscription_. Never held while a callback runs.
   std::mutex subscribers_mutex_;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

@@ -117,6 +117,10 @@ class FaultEventPublisherProcess {
   FaultEventPublisherProcess(FaultEventPublisherProcess &&) = delete;
   FaultEventPublisherProcess & operator=(FaultEventPublisherProcess &&) = delete;
 
+  pid_t pid() const noexcept {
+    return pid_;
+  }
+
   bool publish(const std::string & code, const std::string & source, const std::string & owner = "*",
                int32_t timestamp_sec = 0, std::chrono::milliseconds timeout = std::chrono::milliseconds{5000}) {
     const uint64_t seq = next_seq_++;
@@ -167,6 +171,8 @@ class FaultEventPublisherProcess {
         stdout_fd_ = -1;
       }
       if (pid_ > 0) {
+        // Resume if a test left the helper SIGSTOPped so it can observe EOF and exit cleanly.
+        kill(pid_, SIGCONT);
         int status = 0;
         auto reaped = [&]() {
           const pid_t w = waitpid(pid_, &status, WNOHANG);

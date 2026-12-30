@@ -26,9 +26,9 @@ records, a code configured shared means its shared record; any other code fails 
 beginning `ambiguous:` that lists the owners and changes nothing. With no active record, a shared code
 means its shared record and a code with one record means that one.
 
-Every `Fault` the node sends (`~/list_faults`, `~/get_fault`, `~/list_faults_for_entity` and
-`~/events`) carries the record's `owner`: the reporting source of a per-source record, `*` for a
-shared one. It is the `source_id` that addresses exactly that record.
+Every `Fault` the node sends (`~/list_faults`, `~/get_fault`, `~/list_faults_for_entity`,
+`~/events`, and `~/events_history`) carries the record's `owner`: the reporting source of a
+per-source record, `*` for a shared one. It is the `source_id` that addresses exactly that record.
 
 ### Identity per fault code
 
@@ -369,7 +369,7 @@ What each surface carries:
 | Surface | Severity |
 |---|---|
 | `~/list_faults`, `~/get_fault`, the gateway's `GET /faults` and fault detail | stored |
-| `FaultEvent` on `~/events`, the gateway's `/faults/stream` frames and fault trigger payloads | stored, the same value a read of the record returns after the report |
+| `FaultEvent` on `~/events` and `~/events_history`, the gateway's `/faults/stream` frames and fault trigger payloads | stored, the same value a read of the record returns after the report |
 | Audit rows (`occurred`, `confirmed`, `healed`, `cleared`) | stored, at the moment of the transition |
 | Near-miss entries | the severity that report carried |
 

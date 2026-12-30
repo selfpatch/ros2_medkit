@@ -2,6 +2,10 @@
 Changelog for package ros2_medkit_fault_manager
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+Forthcoming
+-----------
+* **Breaking:** Fault events are now published on two topics: ``~/events`` keeps ``RELIABLE`` + ``VOLATILE`` QoS (depth 100) for live listeners, and ``~/events_history`` publishes the same ``FaultEvent`` messages with ``RELIABLE`` + ``TRANSIENT_LOCAL`` QoS (depth 100) for gateway SSE restart recovery without leaking transient-local history to volatile readers in the same process. Broad rosbag discovery skips ``~/events_history`` to avoid duplicate recordings, and ``RosbagCapture`` keeps ``FaultEvent`` subscriptions volatile. **Upgrade:** the fault manager and the gateway must come from the same release (`#1015 <https://github.com/selfpatch/ros2_medkit/pull/1015>`_)
+
 0.8.0 (2026-12-22)
 ------------------
 * Per-source fault records. A code set to ``per_source: true`` in ``fault_thresholds.config_file`` gets one record for each source that reports it, owned by the ``source_id`` of that source. Each record has its own debounce counter, status, severity, snapshots, freeze frame, rosbag recordings, retention and near-miss series, and is cleared on its own. A code without the flag keeps one record that all its sources share (owner ``*``). A CRITICAL fault skips debounce. For a ``per_source`` record this check reads its stored severity, the highest ever reported for the record. For a shared record it reads the severity of the report. Retention caps (``max_per_fault``, ``max_bags_per_fault``, near misses) count per record. At start the fault manager warns when an active record (any status other than CLEARED) does not match the mode of its code. A bad ``per_source`` value names the key and drops the file, and ``per_source`` in an entity thresholds file is ignored with a warning (`#1004 <https://github.com/selfpatch/ros2_medkit/pull/1004>`_, `#1006 <https://github.com/selfpatch/ros2_medkit/pull/1006>`_)

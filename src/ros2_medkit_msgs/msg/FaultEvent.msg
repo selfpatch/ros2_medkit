@@ -14,8 +14,8 @@
 #
 # FaultEvent.msg - Real-time fault event notifications.
 #
-# Published by FaultManager on /fault_manager/events when fault state changes occur.
-# Used for SSE (Server-Sent Events) streaming via the gateway REST API.
+# Published by FaultManager on /fault_manager/events (volatile, for live listeners)
+# and /fault_manager/events_history (transient_local, for gateway SSE streaming).
 
 # Event type identifier (use EVENT_* constants)
 string event_type

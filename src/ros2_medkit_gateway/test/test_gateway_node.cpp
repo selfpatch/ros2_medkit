@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 #include <httplib.h>  // NOLINT(build/include_order)
+#include <medkit_test/wait_until.hpp>
 
 #include <chrono>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
+#include "ros2_medkit_msgs/msg/fault_event.hpp"
 
 using namespace std::chrono_literals;
 
@@ -242,6 +244,93 @@ TEST_F(TestGatewayNode, test_fault_manager_namespace_configures_event_subscriber
   auto res = client.Get(std::string(API_BASE_PATH) + "/health");
   ASSERT_TRUE(res);
   EXPECT_EQ(res->status, 200);
+}
+
+TEST_F(TestGatewayNode, test_faults_disabled_skips_events_history_subscription_and_mismatch_warning) {
+  node_.reset();
+
+  const std::string events_topic = "/faults_off_test/fault_manager/events";
+  const std::string history_topic = "/faults_off_test/fault_manager/events_history";
+
+  // Start the legacy ~/events publisher BEFORE GatewayNode so GatewayNode's
+  // constructor refresh_cache() sees it while faults_enabled_ is disabled.
+  auto pub_node = std::make_shared<rclcpp::Node>("test_faults_off_pub");
+  auto events_pub = pub_node->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(events_topic, rclcpp::QoS(10));
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return pub_node->count_publishers(events_topic) >= 1u;
+      },
+      5s));
+
+  create_node_with_overrides({
+      rclcpp::Parameter("server.port", 0),
+      rclcpp::Parameter("faults.enabled", false),
+      rclcpp::Parameter("fault_manager.namespace", "faults_off_test"),
+  });
+  node_->stop_discovery_refresh_for_testing();
+
+  EXPECT_EQ(node_->fault_events(), nullptr);
+  EXPECT_EQ(node_->count_subscribers(history_topic), 0u);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return node_->count_publishers(events_topic) >= 1u;
+      },
+      5s));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0));
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0 + 10s));
+}
+
+TEST_F(TestGatewayNode, test_events_history_mismatch_warning_after_grace_and_recovery) {
+  node_.reset();
+
+  create_node_with_overrides({
+      rclcpp::Parameter("server.port", 0),
+      rclcpp::Parameter("fault_manager.namespace", "mismatch_warn_test"),
+  });
+  node_->stop_discovery_refresh_for_testing();
+
+  ASSERT_NE(node_->fault_events(), nullptr);
+
+  const std::string events_topic = ros2_medkit_gateway::build_fault_manager_events_topic(node_.get());
+  const std::string history_topic = ros2_medkit_gateway::build_fault_manager_events_history_topic(node_.get());
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Neither publisher present: no mismatch.
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0));
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0 + 10s));
+
+  // Publish only ~/events (simulates an older fault_manager release).
+  auto pub_node = std::make_shared<rclcpp::Node>("test_mismatch_warn_pub");
+  auto events_pub =
+      pub_node->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(events_topic, rclcpp::QoS(100).reliable());
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return node_->count_publishers(events_topic) >= 1u;
+      },
+      5s));
+
+  // Inside the 2s grace period: no warning yet.
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0));
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0 + 1s));
+
+  // At and past the 2s grace period: warning fires once and stays active.
+  EXPECT_TRUE(node_->check_fault_events_history_publisher_for_testing(t0 + 2s));
+  EXPECT_TRUE(node_->check_fault_events_history_publisher_for_testing(t0 + 5s));
+
+  // Once ~/events_history appears, warning clears cleanly.
+  auto history_pub = pub_node->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(
+      history_topic, rclcpp::QoS(100).reliable().transient_local());
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return node_->count_publishers(history_topic) >= 1u;
+      },
+      5s));
+
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0 + 6s));
+  EXPECT_FALSE(node_->check_fault_events_history_publisher_for_testing(t0 + 10s));
 }
 
 // `service_call_timeout_sec` is the whole cancel budget since the 15s floor

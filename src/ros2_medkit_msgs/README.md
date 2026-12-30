@@ -73,7 +73,7 @@ CONFIRMED → CLEARED (manual)
 
 ### FaultEvent.msg
 
-Real-time fault event notification for SSE streaming (published on `/fault_manager/events`).
+Real-time fault event notification published on `/fault_manager/events` (`RELIABLE` + `VOLATILE`, for live consumers such as triggers and freeze-frames) and `/fault_manager/events_history` (`RELIABLE` + `TRANSIENT_LOCAL`, depth 100, for gateway SSE restart recovery). `ros2_medkit_gateway` and `ros2_medkit_fault_manager` must come from the same release so the gateway's SSE subscription matches `/fault_manager/events_history`.
 
 | Field | Type | Description |
 |-------|------|-------------|

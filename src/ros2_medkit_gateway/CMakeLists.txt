@@ -538,6 +538,15 @@ if(BUILD_TESTING)
     TEST_FAULT_EVENT_PUBLISHER_BIN="$<TARGET_FILE:test_fault_event_publisher_helper>"
   )
 
+  # Standalone 2-process CycloneDDS lease-expiry rematch dedup test (sets 1s LeaseDuration before rclcpp::init)
+  medkit_add_gtest(test_fault_event_rematch test/test_fault_event_rematch.cpp)
+  target_link_libraries(test_fault_event_rematch gateway_ros2)
+  medkit_target_dependencies(test_fault_event_rematch rclcpp ros2_medkit_msgs rmw)
+  add_dependencies(test_fault_event_rematch test_fault_event_publisher_helper)
+  target_compile_definitions(test_fault_event_rematch PRIVATE
+    TEST_FAULT_EVENT_PUBLISHER_BIN="$<TARGET_FILE:test_fault_event_publisher_helper>"
+  )
+
   # Add error info tests
   medkit_add_gtest(test_error_info test/test_error_info.cpp)
   target_link_libraries(test_error_info gateway_ros2)
