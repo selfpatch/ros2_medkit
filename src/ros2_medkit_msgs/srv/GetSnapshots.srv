@@ -14,13 +14,19 @@
 #
 # GetSnapshots.srv - Retrieve topic snapshots captured when a fault was confirmed.
 #
-# Returns topic data that was captured at the moment a fault transitioned to CONFIRMED.
+# Returns topic data that was captured at the moment a fault record transitioned to
+# CONFIRMED. Snapshots belong to one record, identified by (fault_code, owner).
 # Snapshots provide debugging context by preserving system state at fault time.
 
 # Request fields
 
 # The fault_code to get snapshots for.
 string fault_code
+
+# The record to read, for a code with several records. Resolved like GetFault: the record this id
+# owns ("*" for the shared record), else the record a report from this source goes into. Empty
+# picks the code's only record, or its one active record.
+string source_id
 
 # Optional topic filter. If empty, returns snapshots for all captured topics.
 # If specified, returns only the snapshot for that specific topic.

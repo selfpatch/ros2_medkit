@@ -102,7 +102,6 @@ import time
 import unittest
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -142,6 +141,10 @@ from ros2_medkit_test_utils.graph_fixtures import (  # noqa: E402
     LeftoverNode,
     observed_enclaves,
     wait_observed,
+)
+from ros2_medkit_test_utils.service_round_trip import (  # noqa: E402
+    answer_once_each,
+    call_until_answered,
 )
 
 # No default on purpose - a default makes this file FAIL OPEN (see harness-consuming
@@ -410,7 +413,7 @@ def generate_test_description():
         # the fault it left behind - a bounce back would defeat the departure each is
         # actually about.
         target = _target_node_action(respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO in ('clear_on_return', 'no_heal_standalone', 'restart_loop_occurrences'):
@@ -419,7 +422,7 @@ def generate_test_description():
         # restart_loop_occurrences - and create_demo_nodes() gives no PID handle to SIGTERM
         # by hand in the first place, so this fixture is built here regardless.
         target = _target_node_action(respawn=True, respawn_delay=RESPAWN_DELAY_SEC)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'bare_name_collision':
@@ -443,7 +446,8 @@ def generate_test_description():
             sigterm_timeout='30',
             sigkill_timeout='15',
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[node_a, node_b]))
+        launch_description.add_action(node_a)
+        launch_description.add_action(node_b)
         context['node_a'] = node_a
         context['node_b'] = node_b
 
@@ -593,9 +597,10 @@ def _get_lifecycle_label(client_node, service_name, timeout=10.0):
     try:
         if not client.wait_for_service(timeout_sec=timeout):
             return None
-        future = client.call_async(GetState.Request())
-        rclpy.spin_until_future_complete(client_node, future, timeout_sec=timeout)
-        result = future.result()
+        try:
+            result = call_until_answered(client_node, client, GetState.Request(), timeout)
+        except AssertionError:
+            return None
         return None if result is None else result.current_state.label
     finally:
         client_node.destroy_client(client)
@@ -631,10 +636,16 @@ def _poll_lifecycle_label(client_node, service_name, expected_label, timeout=30.
 
 
 def _call_change_state_once(client_node, service_name, transition_id, timeout=30.0):
-    """One ``ChangeState`` call against `service_name`. ``True`` on ``result.success``."""
+    """
+    One ``ChangeState`` call against `service_name`. ``True`` on ``result.success``.
+
+    The new client first gets one answer to the default request, transition 0 (create),
+    which a running node refuses without changing state.
+    """
     client = client_node.create_client(ChangeState, service_name)
     if not client.wait_for_service(timeout_sec=timeout):
         return False
+    answer_once_each(client_node, (client,), timeout)
     request = ChangeState.Request()
     request.transition.id = transition_id
     future = client.call_async(request)
@@ -1334,15 +1345,12 @@ class TestNodeDeathRestartLoopOccurrences(unittest.TestCase):
     occurrence"), which is why this scenario acknowledges explicitly between cycles instead
     of waiting for an organic heal.
 
-    Deliberately does NOT assert the "more than one recording" half of this row. The
-    per-fault rosbag store enforces `fault_code` as UNIQUE (`sqlite_fault_storage.cpp`'s
-    `store_rosbag_file_locked`: "INSERT OR REPLACE INTO rosbag_files ... (fault_code is
-    UNIQUE)" - the SAME fault_code can hold at most one recording ROW, structurally, and a
-    re-confirm deletes the previous bag file from disk). No config key in the fault manager
-    lifts this cap today: recording more than one rosbag per fault_code needs the storage
-    schema itself to change. Asserting a recording count here would either assert something
-    trivially true for the wrong reason (no captures happen at all without a detector) or
-    something structurally impossible to ever pass - neither is written.
+    Deliberately does NOT assert the "more than one recording" half of this row. How many
+    recordings one record keeps is governed by the fault manager's own retention
+    configuration, not by anything this scenario drives, so asserting a count here would
+    assert the retention default rather than the detector. What this scenario is about is
+    the occurrence count, which is what the acknowledge-between-cycles sequence above
+    establishes.
     """
 
     def test_repeated_kills_reach_matching_occurrence_count(self, target_node):

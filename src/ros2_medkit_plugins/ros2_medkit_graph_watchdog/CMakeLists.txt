@@ -30,48 +30,16 @@ find_package(ament_cmake REQUIRED)
 find_package(ros2_medkit_gateway REQUIRED)
 find_package(ros2_medkit_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
-# The reused gateway parameter transport includes rcl_interfaces message headers directly;
-# it built only through rclcpp's transitive exports.
-find_package(rcl_interfaces REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 
-# ros2_medkit_gateway only exports its include directories via ament (no
-# installed gateway_core/gateway_ros2 library - see its CMakeLists.txt), so
-# ros2_medkit_gateway exports its include dirs but installs no library target,
-# so these non-header-only helpers must be compiled in. Their
-# headers must come from the SAME tree: the installed package can be older than
-# the workspace, and then a reused source fails to see its own members.
-set(GATEWAY_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../ros2_medkit_gateway"
-    CACHE PATH "Path to ros2_medkit_gateway source (for reused non-header-only helpers)")
-set(GATEWAY_SRC_INCLUDE_DIR "${GATEWAY_SRC_DIR}/include")
-set(LIFECYCLE_STATE_READER_SOURCES
-  ${GATEWAY_SRC_DIR}/src/core/status/lifecycle_status_helpers.cpp
-  ${GATEWAY_SRC_DIR}/src/ros2/status/ros2_lifecycle_state_reader.cpp
-  ${GATEWAY_SRC_DIR}/src/ros2_common/helper_node.cpp)
-# Fail early with a clear message if the reused gateway sources are missing
-# (e.g. building the package outside the workspace),
-# instead of a later non-obvious compile error.
-foreach(_gw_src ${LIFECYCLE_STATE_READER_SOURCES})
-  if(NOT EXISTS "${_gw_src}")
-    message(FATAL_ERROR
-      "ros2_medkit_graph_watchdog: required gateway source not found: ${_gw_src}. "
-      "Set -DGATEWAY_SRC_DIR to the ros2_medkit_gateway source tree "
-      "(default assumes the standard workspace layout).")
-  endif()
-endforeach()
-
-set(PARAMETER_TRANSPORT_SOURCES
-  ${GATEWAY_SRC_DIR}/src/ros2/transports/ros2_parameter_transport.cpp)
-foreach(_gw_src ${PARAMETER_TRANSPORT_SOURCES})
-  if(NOT EXISTS "${_gw_src}")
-    message(FATAL_ERROR
-      "ros2_medkit_graph_watchdog: required gateway source not found: ${_gw_src}. "
-      "Set -DGATEWAY_SRC_DIR to the ros2_medkit_gateway source tree.")
-  endif()
-endforeach()
+# medkit_target_dependencies links the gateway's exported targets. A headers-only
+# gateway would let the module build with unresolved symbols and fail at load time.
+if(NOT TARGET ros2_medkit_gateway::plugin_support)
+  message(FATAL_ERROR "Rebuild or update ros2_medkit_gateway to provide ros2_medkit_gateway::plugin_support")
+endif()
 
 install(DIRECTORY include/ DESTINATION include)
 
@@ -83,12 +51,10 @@ add_library(ros2_medkit_graph_watchdog MODULE
   src/detector_registry.cpp
   src/lifecycle_watcher.cpp
   src/reliability_gate.cpp
-  ${LIFECYCLE_STATE_READER_SOURCES}
-  ${PARAMETER_TRANSPORT_SOURCES}
   ${DETECTOR_SRCS})
-target_include_directories(ros2_medkit_graph_watchdog PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+target_include_directories(ros2_medkit_graph_watchdog PRIVATE include)
 medkit_target_dependencies(ros2_medkit_graph_watchdog
-  ros2_medkit_gateway rclcpp rcl_interfaces ros2_medkit_msgs lifecycle_msgs tf2_msgs geometry_msgs)
+  ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs tf2_msgs geometry_msgs)
 target_link_libraries(ros2_medkit_graph_watchdog nlohmann_json::nlohmann_json)
 install(TARGETS ros2_medkit_graph_watchdog LIBRARY DESTINATION lib/${PROJECT_NAME})
 
@@ -126,39 +92,39 @@ if(BUILD_TESTING)
 
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rosgraph_msgs REQUIRED)
+  find_package(rcl_interfaces REQUIRED)
   # test_param_drift_integration.cpp includes rcutils/logging.h directly.
   find_package(rcutils REQUIRED)
 
   medkit_add_gtest(test_warmup_tracker test/test_warmup_tracker.cpp)
-  target_include_directories(test_warmup_tracker PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_warmup_tracker PRIVATE include)
 
   medkit_add_gtest(test_fault_request test/test_fault_request.cpp)
-  target_include_directories(test_fault_request PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_fault_request PRIVATE include)
   medkit_target_dependencies(test_fault_request ros2_medkit_msgs)
 
   medkit_add_gtest(test_detector
     test/test_detector.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_detector PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_detector PRIVATE include)
   medkit_target_dependencies(test_detector rclcpp ros2_medkit_msgs ros2_medkit_gateway lifecycle_msgs)
   target_link_libraries(test_detector nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_detector_registry
     test/test_detector_registry.cpp
     src/detector_registry.cpp)
-  target_include_directories(test_detector_registry PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_detector_registry PRIVATE include)
   medkit_target_dependencies(test_detector_registry rclcpp ros2_medkit_msgs)
   target_link_libraries(test_detector_registry nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_detector_config test/test_detector_config.cpp)
-  target_include_directories(test_detector_config PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_detector_config PRIVATE include)
   medkit_target_dependencies(test_detector_config rclcpp ros2_medkit_msgs)
   target_link_libraries(test_detector_config nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_watchdog_clock test/test_watchdog_clock.cpp)
-  target_include_directories(test_watchdog_clock PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_watchdog_clock PRIVATE include)
   medkit_target_dependencies(test_watchdog_clock rclcpp rosgraph_msgs)
 
   medkit_add_gtest(test_graph_watchdog_plugin
@@ -168,9 +134,8 @@ if(BUILD_TESTING)
     src/detector_registry.cpp
     src/reliability_gate.cpp
     src/lifecycle_watcher.cpp
-    src/detectors/node_death_detector.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_graph_watchdog_plugin PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/detectors/node_death_detector.cpp)
+  target_include_directories(test_graph_watchdog_plugin PRIVATE include)
   medkit_target_dependencies(test_graph_watchdog_plugin
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_graph_watchdog_plugin nlohmann_json::nlohmann_json)
@@ -183,26 +148,23 @@ if(BUILD_TESTING)
     src/detector_registry.cpp
     src/reliability_gate.cpp
     src/lifecycle_watcher.cpp
-    src/detectors/node_death_detector.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_graph_watchdog_private_context PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/detectors/node_death_detector.cpp)
+  target_include_directories(test_graph_watchdog_private_context PRIVATE include)
   medkit_target_dependencies(test_graph_watchdog_private_context
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_graph_watchdog_private_context nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_lifecycle_watcher
     test/test_lifecycle_watcher.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_watcher PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_watcher PRIVATE include)
   medkit_target_dependencies(test_lifecycle_watcher ros2_medkit_gateway rclcpp lifecycle_msgs)
 
   medkit_add_gtest(test_reliability_gate
     test/test_reliability_gate.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_reliability_gate PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_reliability_gate PRIVATE include)
   medkit_target_dependencies(test_reliability_gate ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_reliability_gate nlohmann_json::nlohmann_json)
 
@@ -251,9 +213,8 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_lifecycle_shutdown_suppressor
     test/test_lifecycle_shutdown_suppressor.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_shutdown_suppressor PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_shutdown_suppressor PRIVATE include)
   medkit_target_dependencies(test_lifecycle_shutdown_suppressor ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_lifecycle_shutdown_suppressor nlohmann_json::nlohmann_json)
 
@@ -273,9 +234,8 @@ if(BUILD_TESTING)
     src/detectors/node_death_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_node_death_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_node_death_integration PRIVATE include)
   medkit_target_dependencies(test_node_death_integration
     ros2_medkit_gateway rclcpp rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_node_death_integration nlohmann_json::nlohmann_json)
@@ -295,8 +255,7 @@ if(BUILD_TESTING)
     src/detectors/qos_mismatch_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
+    src/lifecycle_watcher.cpp)
   target_include_directories(test_qos_mismatch_integration PRIVATE include)
   medkit_target_dependencies(test_qos_mismatch_integration
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs std_msgs)
@@ -307,8 +266,7 @@ if(BUILD_TESTING)
     src/detectors/orphan_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
+    src/lifecycle_watcher.cpp)
   target_include_directories(test_orphan_integration PRIVATE include)
   medkit_target_dependencies(test_orphan_integration
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs std_msgs sensor_msgs)
@@ -322,10 +280,8 @@ if(BUILD_TESTING)
     src/detectors/param_drift_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES}
-    ${PARAMETER_TRANSPORT_SOURCES})
-  target_include_directories(test_param_drift_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_param_drift_integration PRIVATE include)
   medkit_target_dependencies(test_param_drift_integration
     ros2_medkit_gateway rclcpp rcl_interfaces rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_param_drift_integration nlohmann_json::nlohmann_json)
@@ -349,9 +305,8 @@ if(BUILD_TESTING)
     src/detectors/node_death_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_expectation_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_expectation_integration PRIVATE include)
   medkit_target_dependencies(test_lifecycle_expectation_integration
     ros2_medkit_gateway rclcpp rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_lifecycle_expectation_integration nlohmann_json::nlohmann_json)
@@ -493,14 +448,15 @@ if(BUILD_TESTING)
   #   test_02: CONFIGURE (30 service wait + 30 across the call attempts + 10 for the
   #            already-applied check a retry can need) + still-raised poll (30)       = 100
   #   test_02b: pre-restart record (30) + port-down wait (60) + post-restart arming
-  #             gate (90) + heal-sequence settle (4) + post record (30) + poll (30)   = 244
+  #             gate (90) + heal-sequence tick wait (18) + post record (30) + poll (30)
+  #                                                                                   = 258
   #   test_03: heal precondition (30) + ACTIVATE (30 + 30 + 10) + per-entity gate (60)
   #            + heal poll (60)                                                       = 220
-  # 714 in total, and the run that exhausts it is the slow-but-PASSING run - every poll
+  # 728 in total, and the run that exhausts it is the slow-but-PASSING run - every poll
   # succeeding near its deadline. On top of that, teardown runs inside the same CTest
   # budget: every launched process carries sigterm_timeout 30 + sigkill_timeout 15
   # (launch_helpers.py), so a process that sits out SIGTERM costs up to ~45 s AFTER the last
-  # assertion. 714 + 45 = 759, and a passing run that reached the teardown would otherwise
+  # assertion. 728 + 45 = 773, and a passing run that reached the teardown would otherwise
   # be flipped into a timeout with no output.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_main
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 780
@@ -552,7 +508,7 @@ if(BUILD_TESTING)
   # inside the tracker's absence grace, against a sensitive healing_threshold of 1 - the
   # value this package's own README recommends. 360 s: arming gate (60) + label poll (30)
   # + raise poll (60) + two blinks (SIGTERM + up to 15 s rediscovery poll each, ~35 total)
-  # + settle (3) + post-blink record poll (30) + final label poll (15) = 233 internal,
+  # + one-tick wait (28) + post-blink record poll (30) + final label poll (15) = 258 internal,
   # plus the launch's own teardown for TWO processes (sigterm 30 + sigkill 15 each, not
   # fully serial) - the same generous margin the other scenarios budget.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_healing_threshold
@@ -571,8 +527,8 @@ if(BUILD_TESTING)
   # 420 s: arming gate (60) + faults-live gate (30) + unread-label poll (30) = 120
   # (test_01); raise poll (60, same UNREADABLE_RAISE_TIMEOUT_SEC arithmetic as the
   # "unreadable" scenario above) + mutual-exclusion window (3) = 63 (test_02); departure
-  # poll (30) + settle (10) + record poll (30) + still-active poll (30) + description
-  # poll (10) + mutual-exclusion window (3) = 113 (test_03) - 296 internal, plus the
+  # poll (30) + settle tick wait (33) + record poll (30) + still-active poll (30) +
+  # description poll (10) + mutual-exclusion window (3) = 136 (test_03) - 319 internal, plus the
   # launch's own teardown for TWO processes (sigterm 30 + sigkill 15 each, not fully
   # serial) - the same generous margin healing_threshold budgets for the same launch shape.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_departure_keeps
@@ -589,8 +545,8 @@ if(BUILD_TESTING)
   # as the "unreadable" scenario's UNREADABLE_RAISE_TIMEOUT_SEC - if anything cheaper, since
   # there is no blocking GetState round trip to pay for) + two mutual-exclusion windows (6) +
   # entity-scoped poll (30) = 96 (test_02); raise precondition (60) + departure poll (30) +
-  # settle (10) + record poll (30) + still-active poll (30) + description poll (10) +
-  # mutual-exclusion window (3) = 173 (test_03) - 364 internal is already over 300, so this
+  # settle tick wait (33) + record poll (30) + still-active poll (30) + description poll (10) +
+  # mutual-exclusion window (3) = 196 (test_03) - 387 internal is already over 300, so this
   # budgets from the same internal-deadline-sum discipline as the sibling scenarios but
   # rounds the target up to 480 s to also cover the launch's own teardown for TWO processes
   # (sigterm 30 + sigkill 15 each, not fully serial).
@@ -622,7 +578,7 @@ if(BUILD_TESTING)
   # 420 s: arming gate (60) + fault-surface gate (30) + two presence polls (60) + label poll
   # (30) + raise poll (60) + saturation poll (30) = 270 (test_01); record poll (30) +
   # SetParameters (30) + not-managed raise poll (60) + saturation re-check (15) + withhold
-  # window (10) + record poll (30) = 175 (test_02); departure poll (30) + presence poll (30)
+  # tick wait (41) + record poll (30) = 206 (test_02); departure poll (30) + presence poll (30)
   # + admission poll (60) + saturation poll (30) + two record polls (60) = 210 (test_03).
   # The sum is the SLOW-but-passing run, in which every poll succeeds near its deadline;
   # the expected run is a small fraction of it, and CI slowness is what the margin is for.
@@ -639,8 +595,9 @@ if(BUILD_TESTING)
   # Runs at a deliberately slow 500 ms cadence so the test can place its actions between
   # ticks rather than race them. 480 s: arming gate (60) + fault-surface gate (30) + two
   # label polls (60) = 150 (test_01); null-label poll (15) + departure poll (30) = 45
-  # (test_02); null-label poll (15) + the deliberate settled hold (5) + departure poll (30) +
-  # raise poll (90) = 140 (test_03); three record polls (15) = 15 (test_04) - 350 internal,
+  # (test_02); null-label poll (15) + the deliberate settled hold, in ticks (27) + departure
+  # poll (30) + raise poll (90) = 162 (test_03); three record polls (15) = 15 (test_04) - 372
+  # internal,
   # plus the launch's own teardown for THREE processes.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_unsettled_departure
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 480
@@ -661,10 +618,10 @@ if(BUILD_TESTING)
   # Records where "a departure never heals a fault" ends: it holds within one gateway
   # lifetime, and a restart re-baselines because the restarted detector cannot tell an entry
   # for a departed node from a misspelt one. Restarts the gateway by PID, like the "main"
-  # scenario. 420 s: arming gate (60) + label poll (30) + raise poll (60) + departure poll
-  # (30) + settle (4) + record poll (30) = 214 (test_01); port-down wait (60) + arming gate
-  # (90) + heal poll (90) + record poll (30) = 270 (test_02) - 484 internal is already over
-  # 420, so this budgets 600 and also covers the launch's own teardown for TWO processes.
+  # scenario. arming gate (60) + label poll (30) + raise poll (60) + departure poll
+  # (30) + settle tick wait (14) + record poll (30) = 224 (test_01); port-down wait (60) +
+  # arming gate (90) + heal poll (90) + record poll (30) = 270 (test_02) - 494 internal, so
+  # this budgets 600 and also covers the launch's own teardown for TWO processes.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_restart_departed
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 600
     LABELS "integration;e2e"
@@ -989,11 +946,12 @@ if(BUILD_TESTING)
   # re-warming. 60 (arming, app_id-scoped, at RESTART_WARMUP_CYCLES) + 30 (faults-live) + 30
   # (first departure poll) + 60 (first raise poll) + 60 (return poll,
   # RESTART_RESPAWN_DELAY_SEC + 30) + 30 (un-armed state poll) + 30 (record poll) + 30 (second
-  # departure poll) + 60 (second raise poll) + 10 (no-PASSED window, SILENCE_WINDOW_SEC) = 400
-  # internal - ten independent budgets, not merged. Rounded to 540 to also cover the launch's
+  # departure poll) + 61 (no-PASSED window: SILENCE_WINDOW_SEC floor, ends after 51 ticks; it
+  # gives up at 10 + 51 * 0.2 s * 3 + 10 = 50.6 s, plus one last pair of 5 s reads) = 451
+  # internal - ten independent budgets, not merged. Rounded to 600 to also cover the launch's
   # own teardown for TWO processes (sigterm 30 + sigkill 15 each, not fully serial).
   medkit_add_launch_test(test_presence_ownership_e2e_restart_inside_warmup
-    test/e2e/test_presence_ownership_e2e.test.py TIMEOUT 540
+    test/e2e/test_presence_ownership_e2e.test.py TIMEOUT 600
     LABELS "integration;e2e"
     ENV "GATEWAY_TEST_PORT=19600" "WATCHDOG_E2E_SCENARIO=restart_inside_warmup"
       "${_WATCHDOG_E2E_ENV}")

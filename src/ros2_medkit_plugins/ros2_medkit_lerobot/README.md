@@ -95,8 +95,8 @@ default, each with a warning.
   serve yet.
   What was reported on the removed entities stays in the fault manager: its
   faults are listed in `/faults` (and on another entity that reported the same
-  code: the fault manager keeps one record per code, with every source that
-  reported it), and their recordings stay until `max_total_storage_mb` pushes
+  code: unless the code is set `per_source`, the fault manager keeps one record
+  per code, with every source that reported it), and their recordings stay until `max_total_storage_mb` pushes
   them out.
 
 ## Tests

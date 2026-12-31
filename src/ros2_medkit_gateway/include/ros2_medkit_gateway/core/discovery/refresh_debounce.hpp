@@ -14,7 +14,10 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 
 namespace ros2_medkit_gateway {
 
@@ -49,5 +52,89 @@ inline GraphRefreshDecision decide_graph_refresh(bool event_fired, bool currentl
   }
   return {true, false};  // service the pending change and clear the latch
 }
+
+/// How far the entity cache has caught up with the ROS graph.
+struct DiscoveryRefreshStatus {
+  /// Refresh passes completed since start. Every pass counts: graph change, backstop timer,
+  /// plugin notification, manifest reload.
+  std::uint64_t passes{0};
+  /// A graph change was seen and its refresh pass has not completed yet.
+  bool pending{false};
+};
+
+/// Keeps GET /health's discovery.refresh. Free of ROS so the order of its
+/// updates is unit-tested: a client waits on these two values, so an update
+/// one step early would let it read the cache before the pass wrote it.
+/// A client in the gateway's process (a gtest) can block on a change with
+/// wait_until() instead of polling.
+class RefreshTracker {
+ public:
+  DiscoveryRefreshStatus status() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return status_;
+  }
+
+  /// A graph change was seen; its pass waits for the debounce window.
+  void set_pending(bool pending) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (status_.pending == pending) {
+        return;  // called on every graph tick: wake waiters only on a change
+      }
+      status_.pending = pending;
+    }
+    changed_.notify_all();
+  }
+
+  /// Runs one refresh pass. `pass` writes the cache; the count moves only
+  /// after it returns, also when it throws, so a client that sees the count
+  /// grow reads the cache that pass wrote. Returns the count this pass set:
+  /// each pass gets its own number, also when two passes end together.
+  template <class Pass>
+  std::uint64_t run_pass(Pass && pass) {
+    try {
+      pass();
+    } catch (...) {
+      count_pass();
+      throw;
+    }
+    return count_pass();
+  }
+
+  /// The graph-event path: the change stays pending while its pass runs.
+  /// After it, `still_pending()` decides: true when another change came in
+  /// during the pass and waits for the next one.
+  template <class Pass, class StillPending>
+  void run_graph_pass(Pass && pass, StillPending && still_pending) {
+    set_pending(true);
+    pass();
+    set_pending(still_pending());
+  }
+
+  /// Blocks until `done(status)` holds or `deadline` passes; returns the last
+  /// value of `done`. `done` runs under the tracker's lock: keep it short.
+  template <class Done>
+  bool wait_until(std::chrono::steady_clock::time_point deadline, Done && done) const {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_until(lock, deadline, [&] {
+      return done(status_);
+    });
+  }
+
+ private:
+  std::uint64_t count_pass() {
+    std::uint64_t passes = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      passes = ++status_.passes;
+    }
+    changed_.notify_all();
+    return passes;
+  }
+
+  mutable std::mutex mutex_;
+  mutable std::condition_variable changed_;
+  DiscoveryRefreshStatus status_;
+};
 
 }  // namespace ros2_medkit_gateway

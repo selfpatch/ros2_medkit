@@ -39,6 +39,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetSnapshots.srv"
   "srv/GetRosbag.srv"
   "srv/ListRosbags.srv"
+  "srv/DeleteRosbag.srv"
   "srv/ListFaultsForEntity.srv"
   "srv/ListEntities.srv"
   "srv/GetEntityData.srv"

@@ -86,7 +86,7 @@ class HttpServerManager {
   /**
    * @brief Bind the listening socket to host and port, in the calling thread
    * @param host Host address to bind to
-   * @param port Port number to bind to
+   * @param port Port number to bind to; 0 lets the kernel pick a free port, which bound_port() names
    * @param wait_sec Longest wait, in seconds, for closing connections of an earlier process
    *        (TIME_WAIT) to release the address when no live listener holds it; 0 = no wait
    * @param error Receives the reason when the bind fails
@@ -94,6 +94,11 @@ class HttpServerManager {
    *         stop signal, held by the caller, is pending during the wait
    */
   BindResult bind(const std::string & host, int port, int64_t wait_sec, std::string & error);
+
+  /// The port the last successful bind() bound; 0 before one.
+  int bound_port() const {
+    return bound_port_;
+  }
 
   /**
    * @brief Serve the socket bound by bind(); blocks until stop()
@@ -142,6 +147,8 @@ class HttpServerManager {
 
   // cpp-httplib keep-alive idle timeout in seconds (0 = leave the library default).
   std::time_t keep_alive_timeout_sec_;
+
+  int bound_port_{0};
 
   // HTTP server (used when TLS is disabled)
   std::unique_ptr<httplib::Server> server_;

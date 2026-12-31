@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -32,6 +33,7 @@
 #include <tl/expected.hpp>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/transports/data_item_source.hpp"
 #include "ros2_medkit_gateway/core/transports/topic_subscription_transport.hpp"
@@ -83,7 +85,7 @@ struct TriggerConfig {
 ///
 /// Owns trigger lifecycle (CRUD), subscribes to ResourceChangeNotifier for
 /// resource change events, evaluates conditions using ConditionRegistry,
-/// stores pending events for SSE stream pickup, and manages entity hierarchy
+/// keeps each trigger's event log for its SSE streams, and manages entity hierarchy
 /// matching and persistence via TriggerStore.
 class TriggerManager {
  public:
@@ -131,15 +133,97 @@ class TriggerManager {
 
   // --- SSE synchronization --------------------------------------------------
 
-  /// Block until an event is available for the given trigger, or timeout.
-  /// Returns true if woken by event/shutdown, false on timeout.
+  // Every event of a trigger gets the trigger's next stream id when it fires
+  // and goes into the trigger's event log, which keeps the newest
+  // kMaxPendingEventsPerTrigger. Each reader keeps its own cursor (the id of
+  // the last event it read), so every SSE stream of a trigger gets every
+  // event, and no reader takes an event from another.
+
+  /// An event of a trigger's stream, with its stream id.
+  struct StreamEvent {
+    uint64_t id;
+    nlohmann::json frame;
+  };
+
+  /// What a reader at a cursor has not read yet.
+  struct StreamRead {
+    /// Events after the cursor that the log no longer holds.
+    uint64_t lost{0};
+    /// Events after the cursor that it holds, oldest first.
+    std::vector<StreamEvent> events;
+  };
+
+  /// The cursors a reader can resume from without loss: from `lowest` (the
+  /// id just below the oldest event the log holds) to `newest` (the newest
+  /// event's id, or the id just below the first one before any event).
+  /// `first` is the id just below the first event the trigger fired in this
+  /// run: a cursor from `first` to `lowest` is one of this run, behind the
+  /// log. `delivered` is the newest id any stream sent (mark_delivered); it
+  /// can be below `lowest` when the log dropped events no stream sent.
+  struct StreamCursorRange {
+    uint64_t first;
+    uint64_t lowest;
+    uint64_t newest;
+    uint64_t delivered;
+  };
+
+  /// Where a new stream starts reading.
+  struct StreamStart {
+    /// The stream reads after this id. read_stream_events reports the events
+    /// after it that the log dropped as `lost`.
+    uint64_t cursor;
+    /// The client sent a Last-Event-ID that is not an id of this trigger in
+    /// this run (an earlier run, or not an id). The cursor is then the newest
+    /// event and the events the client missed are unknown.
+    bool unknown_id{false};
+  };
+
+  /// Cursor of a new stream. Without `last_event_id` it starts after the
+  /// newest event any stream sent, so events that fired while no stream was
+  /// open reach the next one. A `last_event_id` of this run resumes after
+  /// that id, also one the log has dropped events after. nullopt if the
+  /// trigger does not exist.
+  std::optional<StreamStart> open_stream(const std::string & trigger_id,
+                                         const std::optional<std::string> & last_event_id);
+
+  /// Block until the trigger has an event after `cursor`, it stops being
+  /// active, or the manager shuts down (true), or until timeout (false).
+  bool wait_for_stream_event(const std::string & trigger_id, uint64_t cursor, std::chrono::milliseconds timeout);
+
+  /// Events after `cursor`. nullopt if the trigger does not exist.
+  std::optional<StreamRead> read_stream_events(const std::string & trigger_id, uint64_t cursor);
+
+  /// See StreamCursorRange. nullopt if the trigger does not exist.
+  std::optional<StreamCursorRange> stream_cursor_range(const std::string & trigger_id);
+
+  /// A stream sent the events up to `id` (see StreamCursorRange::delivered).
+  void mark_delivered(const std::string & trigger_id, uint64_t id);
+
+  /// The newest event's stream id (StreamCursorRange::newest). Ids start at a
+  /// random point for each trigger in each run (see draw_first_stream_id), so
+  /// a cursor from an earlier run is unknown here. nullopt if the trigger
+  /// does not exist.
+  std::optional<uint64_t> newest_stream_id(const std::string & trigger_id);
+
+  /// wait_for_stream_event and the next event after the trigger's own reader
+  /// cursor, for an in-process reader (tests) that has no cursor of its own.
+  /// The cursor starts at the trigger's creation. SSE streams keep their own.
   bool wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout);
 
   /// Check if a trigger is active (exists, not terminated, not expired).
   bool is_active(const std::string & trigger_id);
 
-  /// Consume the pending event for SSE delivery. Returns nullopt if no event.
+  /// Read the next event after the trigger's own reader cursor (see
+  /// wait_for_event) and move the cursor past it. Returns nullopt if no event.
   std::optional<nlohmann::json> consume_pending_event(const std::string & trigger_id);
+
+  /// The TriggerEventFrame that reports lost events: `timestamp` (now) and
+  /// `error` {error_code vendor-error, vendor_code x-medkit-events-lost,
+  /// message}, no `payload`.
+  static nlohmann::json events_lost_frame(const std::string & message);
+
+  /// Capacity of a trigger's event log (TriggerState::kMaxPendingEvents).
+  static constexpr size_t kMaxPendingEventsPerTrigger = 100;
 
   // --- Callbacks ------------------------------------------------------------
 
@@ -168,8 +252,38 @@ class TriggerManager {
   /// Set the entity hierarchy resolver. Called by GatewayNode after cache is available.
   void set_entity_children_fn(EntityChildrenFn fn);
 
+  /// Decides from the change payload whether a change concerns a trigger's
+  /// entity. Arguments: trigger entity type ("apps", ...), trigger entity id,
+  /// change value.
+  using CollectionScopeFn =
+      std::function<bool(const std::string & entity_type, const std::string & entity_id, const nlohmann::json & value)>;
+
+  /// Route changes on `collection` by `fn` alone: a change reaches a trigger iff
+  /// `fn` accepts it; the change's entity id and the entity hierarchy are not
+  /// consulted. GatewayNode sets it for "faults", where ownership follows the
+  /// record's owner, and for "logs", where it follows the logger name in the
+  /// entry.
+  void set_collection_scope_fn(const std::string & collection, CollectionScopeFn fn);
+
+  /// Items an entity lists in a collection, oldest first, or nullopt while
+  /// they cannot be listed: the entity is not in the cache or the listing
+  /// failed. nullopt keeps the replay pending. Arguments: entity type
+  /// ("apps", ...), entity id.
+  using RestoreReplayFn = std::function<std::optional<std::vector<nlohmann::json>>(const std::string & entity_type,
+                                                                                   const std::string & entity_id)>;
+
+  /// A trigger restored on `collection` evaluates, once, the items `fn` lists
+  /// when its entity is first in the cache, and then skips live changes whose
+  /// value "id" it replayed. Changes that arrived before discovery reach it
+  /// this way. Set before load_persistent_triggers(); GatewayNode sets it for
+  /// "logs".
+  void set_restore_replay_fn(const std::string & collection, RestoreReplayFn fn);
+
   /// Set the LogManager for trigger log_settings integration.
   /// Called by GatewayNode after both TriggerManager and LogManager are available.
+  /// The marker entry a firing writes reaches every notifier subscription but
+  /// this manager's, so it fires no trigger. This holds because GatewayNode
+  /// creates one TriggerManager per notifier.
   void set_log_manager(LogManager * log_manager);
 
   /// Resolves a resource_path to a full ROS 2 topic name for the entity of
@@ -235,10 +349,28 @@ class TriggerManager {
     /// is not this one, so until discovery reports the entity, missing means
     /// "not discovered yet" and there is nothing to conclude.
     std::atomic<bool> entity_seen{true};
-    std::deque<nlohmann::json> pending_events;
-    static constexpr size_t kMaxPendingEvents = 100;
+    /// The newest kMaxPendingEvents events, oldest first. Guarded by mtx.
+    std::deque<StreamEvent> events;
+    static constexpr size_t kMaxPendingEvents = kMaxPendingEventsPerTrigger;
     std::atomic<uint64_t> event_counter{0};
+    /// Stream id of the newest event, random per trigger and run. Guarded by
+    /// mtx.
+    uint64_t newest_stream_id{draw_first_stream_id() - 1};
+    /// Id just below the first event (StreamCursorRange::first).
+    const uint64_t first_stream_cursor{newest_stream_id};
+    /// Newest id a stream sent (StreamCursorRange::delivered). Guarded by mtx.
+    uint64_t delivered_stream_id{newest_stream_id};
+    /// Cursor of wait_for_event / consume_pending_event. Guarded by mtx.
+    uint64_t reader_cursor{newest_stream_id};
+    /// Restored trigger whose restore replay has not run. Read without `mtx`
+    /// by the sweep; the replay clears it under `mtx`.
+    std::atomic<bool> replay_pending{false};
+    /// Value ids the restore replay evaluated.
+    std::unordered_set<std::string> replayed_ids;
   };
+
+  /// The trigger's state, or nullptr if it does not exist. Takes triggers_mutex_.
+  std::shared_ptr<TriggerState> find_state(const std::string & trigger_id) const;
 
   /// Generate the next trigger ID.
   std::string generate_id();
@@ -254,9 +386,45 @@ class TriggerManager {
   void remove_from_dispatch_index(const std::string & trigger_id, const std::string & collection,
                                   const std::string & entity_id);
 
-  /// Check if the entity a change is of matches the trigger's entity (direct
-  /// or hierarchy), by type and id.
+  /// Check if a change concerns the trigger's entity: by the collection's scope
+  /// function when one is set, otherwise by direct or hierarchy id match.
   bool matches_entity(const TriggerState & state, const ResourceChange & change) const;
+
+  /// Whether the trigger's entity is in discovery, by the entity-exists function.
+  bool entity_exists(const TriggerState & state) const;
+
+  /// Evaluate `value` against the trigger's condition and queue an event when
+  /// it fires. Caller holds state.mtx. nullopt when the trigger's path does not
+  /// resolve in `value` or its condition type has no evaluator.
+  std::optional<bool> evaluate_locked(TriggerState & state, const nlohmann::json & value);
+
+  /// What the entity lists for a restore replay, read without state.mtx: the
+  /// replay function calls into a plugin (get_logs) or the cache.
+  struct ReplayFetch {
+    bool no_replay_fn{false};                          ///< The collection has no replay: just end the pending replay.
+    std::optional<std::vector<nlohmann::json>> items;  ///< nullopt: the entity is not in the cache yet.
+  };
+  ReplayFetch fetch_restore_replay(const TriggerState & state);
+
+  /// The I/O a replay leaves to do once state.mtx is released.
+  struct ReplayOutcome {
+    std::string trigger_id;
+    std::string entity_id;
+    std::optional<nlohmann::json> log_settings;
+    std::string condition_type;
+    std::string resource_uri;
+    size_t log_entries{0};  ///< One marker per item that fired
+    std::optional<nlohmann::json> saved_state;
+    bool persist_terminated{false};
+  };
+
+  /// Run the pending restore replay from @p fetch. Caller holds state.mtx; the
+  /// I/O goes into @p outcome for finish_restore_replay(). Returns true when a
+  /// one-shot trigger fired and ended. A replay another caller already ran is skipped.
+  bool replay_restored_locked(TriggerState & state, const ReplayFetch & fetch, ReplayOutcome & outcome);
+
+  /// The log markers and store writes of a replay. Caller holds no state.mtx.
+  void finish_restore_replay(const ReplayOutcome & outcome);
 
   /// Check if a trigger has expired.
   bool is_expired(const TriggerState & state) const;
@@ -296,9 +464,11 @@ class TriggerManager {
   // Removal callback
   OnRemovedCallback on_removed_;
 
-  // Hierarchy resolver
+  // Hierarchy resolver and per-collection scope functions
   mutable std::mutex hierarchy_mutex_;
   EntityChildrenFn entity_children_fn_;
+  std::unordered_map<std::string, CollectionScopeFn> collection_scope_fns_;
+  std::unordered_map<std::string, RestoreReplayFn> restore_replay_fns_;
 
   // Data trigger topic transport (shared, optional). The adapter side owns
   // the rclcpp resources; the manager only stores per-trigger handles.
@@ -319,11 +489,6 @@ class TriggerManager {
   // Entity existence checker (for orphan sweep)
   mutable std::mutex entity_exists_mutex_;
   EntityExistsFn entity_exists_fn_;
-
-  // Recursive loop prevention: set when evaluating a trigger fires a log entry
-  // that would re-enter on_resource_change(). Only accessed from the notifier
-  // worker thread (single-threaded dispatch), so no synchronization needed.
-  bool evaluating_trigger_{false};
 
   // Deferred resolution for data triggers whose topic was not discoverable when
   // the trigger entered this process - created through the API before the topic

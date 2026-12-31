@@ -72,7 +72,8 @@ def generate_test_description():
         sigterm_timeout='30',
         sigkill_timeout='15',
     )
-    return LaunchDescription([fault_manager, bridge, launch_testing.actions.ReadyToTest()])
+    description = LaunchDescription([fault_manager, bridge, launch_testing.actions.ReadyToTest()])
+    return description, {'bridge_node': bridge}
 
 
 def _aborted(goal_byte):
@@ -245,12 +246,14 @@ class TestSourceResolution(unittest.TestCase):
             bystander.destroy_node()
             server.destroy_node()
 
-    def test_a_server_that_leaves_before_the_report_is_not_replaced_by_the_bystander(self):
+    def test_a_server_that_leaves_before_the_report_is_not_replaced_by_the_bystander(
+            self, proc_output, bridge_node):
         """
         The server sends ABORTED next to a bystander and leaves at once.
 
-        The topic then shows the bystander alone, but the message came while two
-        nodes published it. The fault uses the action name.
+        The bridge has noted the second publisher by then. The topic shows the
+        bystander alone when the bridge takes the message, but the message came
+        while two nodes published it. The fault uses the action name.
         """
         action = '/sl_action'
         topic = action + '/_action/status'
@@ -269,6 +272,9 @@ class TestSourceResolution(unittest.TestCase):
                 rclpy.spin_once(server, timeout_sec=0.2)
             self.assertGreater(
                 pub.get_subscription_count(), 0, 'the server never matched the bridge')
+            proc_output.assertWaitFor(
+                f'Action {action}: more than one publisher on the status topic',
+                process=bridge_node, timeout=30)
             pub.publish(_aborted(43))
             self.assertTrue(
                 pub.wait_for_all_acked(Duration(seconds=10)), 'the bridge never acked the abort')

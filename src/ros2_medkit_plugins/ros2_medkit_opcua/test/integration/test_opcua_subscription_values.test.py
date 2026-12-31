@@ -31,9 +31,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -129,45 +127,11 @@ def wait_log(path, needle, deadline=30, period=0.5):
     return False
 
 
-def terminate(proc):
-    """SIGTERM then SIGKILL a child process group started with start_new_session."""
-    if proc is None:
-        return
-    pgid = None
-    if proc.returncode is None:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            pgid = None
-
-    def signal_group(sig):
-        if pgid is None:
-            return
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
-
-    signal_group(signal.SIGTERM)
-    proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        signal_group(signal.SIGKILL)
-        proc.kill()
-        proc.wait()
-    signal_group(signal.SIGKILL)
-    log = getattr(proc, '_log', None)
-    if log is not None:
-        log.close()
-
-
 def set_register(server, log_path, name, value):
     """Write one Int32 register through the fixture and wait for its OK line."""
     needle = f'OK {name}={value}'
     before = Path(log_path).read_text(errors='replace').count(needle)
-    server.stdin.write(f'set {name} {value}\n')
-    server.stdin.flush()
+    server.write_stdin(f'set {name} {value}\n')
     for _ in range(int(40 * SCALE)):
         if Path(log_path).read_text(errors='replace').count(needle) > before:
             return True
@@ -222,17 +186,14 @@ def write_files(workdir, plugin, gateway_port, server_port):
 
 def start_fault_manager(log_path, env):
     """Start fault_manager_node with memory storage and wait until its services exist."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
          '--ros-args', '-p', 'storage_type:=memory'],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    )
-    proc._log = log
+        log_path, env=env, name='fault_manager_node')
     # Logged at the end of the constructor, after the services exist.
     started = wait_log(log_path, 'FaultManager node started (', 30 * SCALE)
-    if not started or proc.poll() is not None:
-        terminate(proc)
+    if not started or proc.returncode is not None:
+        alarm_fixture.stop(proc)
         return None
     return proc
 
@@ -294,13 +255,10 @@ def main():
             print(fault_manager_log.read_text(errors='replace'), file=sys.stderr)
             return 1
         params = write_files(workdir, plugin, gateway_port, server_port)
-        log = open(gateway_log, 'w')
-        gateway = subprocess.Popen(
+        gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-        )
-        gateway._log = log
+            gateway_log, env=env, name='gateway_node')
 
         base = f'http://127.0.0.1:{gateway_port}/api/v1'
         status_url = f'{base}/components/{COMPONENT}/x-plc-status'
@@ -359,8 +317,8 @@ def main():
         passed = True
         return 0
     finally:
-        terminate(gateway)
-        terminate(fault_manager)
+        alarm_fixture.stop(gateway)
+        alarm_fixture.stop(fault_manager)
         if server is not None:
             alarm_fixture.stop(server)
             if not passed:

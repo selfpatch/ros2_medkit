@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -31,7 +32,12 @@
 #include <rclcpp/serialized_message.hpp>
 #include <rosbag2_cpp/writer.hpp>
 
+#include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
+#include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "ros2_medkit_fault_manager/retention_worker.hpp"
+#include "ros2_medkit_fault_manager/ros2/ros_log_sink.hpp"
+#include "ros2_medkit_fault_manager/ros2/system_wall_clock.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 
 namespace ros2_medkit_fault_manager {
@@ -41,7 +47,10 @@ struct BufferedMessage {
   std::string topic;
   std::string message_type;
   std::shared_ptr<rclcpp::SerializedMessage> serialized_data;
+  /// Wall-clock receipt time. Written to the bag.
   int64_t timestamp_ns{0};
+  /// Steady-clock receipt time. Ages the message in the ring buffer.
+  int64_t steady_ns{0};
 };
 
 /// Manages rosbag recording with ring buffer for time-window capture
@@ -54,7 +63,7 @@ struct BufferedMessage {
 /// Lifecycle:
 /// - start() begins buffering messages (or lazy_start waits for PREFAILED)
 /// - on_fault_confirmed() flushes buffer to bag file
-/// - on_fault_cleared() deletes bag file if auto_cleanup enabled
+/// - on_fault_cleared() and on_fault_healed() delete the fault's recordings when the retention says so
 ///
 /// Only one recording is open at a time (one ring buffer, one writer, one post-roll
 /// state machine). Right after a post-fault window closes the ring buffer holds nothing
@@ -75,14 +84,28 @@ class RosbagCapture {
   /// backend unavailable without depending on which plugins CI happens to install.
   using StorageProbeFn = std::function<std::optional<std::string>(const std::string & format)>;
 
-  /// Create rosbag capture
+  /// Create rosbag capture with its own retention, limited by @p config, and an inline worker:
+  /// every unlink runs on the thread whose call caused it.
   /// @param node ROS 2 node for creating subscriptions and timers
   /// @param storage Fault storage for persisting bag file metadata
   /// @param config Rosbag configuration
   /// @param snapshot_config Snapshot configuration (for topic resolution when topics="config")
   /// @param storage_probe Optional storage-backend probe override (default: real probe)
+  /// @param wall_clock Optional wall clock for message stamps and recording times (default: system clock).
+  ///        Must outlive the capture.
   RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const RosbagConfig & config,
-                const SnapshotConfig & snapshot_config, StorageProbeFn storage_probe = {});
+                const SnapshotConfig & snapshot_config, StorageProbeFn storage_probe = {},
+                const core::WallClock * wall_clock = nullptr);
+
+  /// Create rosbag capture on a retention and a worker the caller owns, as the fault manager
+  /// node does. The caller drains @p retention_worker after stop() and before it destroys this
+  /// capture: a floor pass posted to it runs on this capture. The policy snapshot of @p retention
+  /// sets the floor (min_free_disk_mb), read at each check and pass.
+  /// @param retention Retention decisions over @p storage
+  /// @param retention_worker Removes the directories a clear frees, runs the floor passes
+  RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const RosbagConfig & config,
+                const SnapshotConfig & snapshot_config, std::shared_ptr<core::RosbagRetention> retention,
+                std::shared_ptr<RetentionWorker> retention_worker, StorageProbeFn storage_probe = {});
 
   ~RosbagCapture();
 
@@ -118,20 +141,44 @@ class RosbagCapture {
 
   /// Called when a fault enters PREFAILED state (for lazy_start mode)
   /// @param fault_code The fault code that entered PREFAILED
-  void on_fault_prefailed(const std::string & fault_code);
+  void on_fault_prefailed(const FaultId & id);
 
   /// Called when a fault is confirmed - flushes buffer to bag file. A fault that
   /// confirms while the previous fault's post-roll is still running is attached
   /// to that recording (same burst, same window) rather than losing its bag.
   /// @param fault_code The fault code that was confirmed
-  void on_fault_confirmed(const std::string & fault_code);
+  void on_fault_confirmed(const FaultId & id);
 
-  /// Called when a fault is cleared - deletes its bag record if auto_cleanup.
-  /// A shared bag survives until its last referencing fault clears; a fault
-  /// cleared during its burst's post-roll is dropped from the in-flight
-  /// recording state and never gets a record.
+  /// Called when a fault is cleared - core::RosbagRetention::on_fault_cleared() decides and deletes
+  /// its rows; the directories no other fault names are removed on the retention worker. Only when
+  /// it deleted, a fault cleared during its burst's post-roll is dropped from the in-flight
+  /// recording state and never gets a row. Runs under the core mutex.
   /// @param fault_code The fault code that was cleared
-  void on_fault_cleared(const std::string & fault_code);
+  void on_fault_cleared(const FaultId & id);
+
+  /// Called when a fault heals - as on_fault_cleared(), with
+  /// core::RosbagRetention::on_fault_healed().
+  /// @param fault_code The fault code that healed
+  /// @return true when the heal deletes the fault's recordings, also when the removal failed
+  bool on_fault_healed(const FaultId & id);
+
+  /// One pass of the free-space floor (min_free_disk_mb). Runs only on the retention worker thread,
+  /// so one pass runs at a time. While the measured free space is below the floor, it takes one
+  /// core::RosbagRetention::evict_one_for_space() step, removes the directory and measures again. It
+  /// reads the floor again at each step, so a runtime change applies to the next step. It never
+  /// deletes a recording on another file system than the measured one, nor one whose directory this
+  /// process cannot remove or look up. A recording whose directory does not exist loses its rows with
+  /// no measurement. A removal that fails ends the pass, and so does a removal after which
+  /// FreeSpace::free did not go up (one INFO line); the next pass carries on.
+  /// @p new_recording_id is the recording just stored, created at @p new_created_at_ns: each step
+  /// takes its priority as the limit, deletes it only when nothing else is left, its drop logged with
+  /// the drop line, and leaves a recording created at or after it at that priority to its own pass.
+  /// Empty for the periodic pass, which has no limit. Ends with one DEBUG line
+  /// `floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|false> source=<filesystem|test-capacity>`,
+  /// and with one WARN when it stops below the floor because nothing is left to delete. That WARN is logged once;
+  /// it is logged again only after a pass met the floor. Does nothing when the floor is off. False when a step
+  /// failed in the storage or the free space could not be read.
+  bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns);
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -146,18 +193,6 @@ class RosbagCapture {
   /// Whether a topic is a high-bandwidth sensor stream (image/points/depth/compressed),
   /// auto-excluded from broad-mode capture. Static + public so it is directly testable.
   static bool is_high_bandwidth_topic(const std::string & topic);
-
-  /// Delete oldest bags from @p storage until its accounted total fits @p max_bytes.
-  /// A bag shared by a burst of correlated faults is evicted as one unit: every row
-  /// referencing it goes together and its bytes are freed once, so the running total
-  /// tracks what is really on disk instead of drifting below it.
-  /// @p keep_recording_id, when set, is never evicted: the recording that was just
-  /// stored must not be the one its own quota sweep deletes, even when it alone is
-  /// over @p max_bytes.
-  /// @return Paths of the evicted bags, oldest first.
-  /// Static + public so the quota arithmetic is testable without a live recording.
-  static std::vector<std::string> evict_bags_over_quota(FaultStorage * storage, size_t max_bytes,
-                                                        const std::string & keep_recording_id = "");
 
   /// Suffix of the directory that reserves a bag path while its writer opens.
   static constexpr const char * kBagPathClaimSuffix = ".claim";
@@ -174,22 +209,6 @@ class RosbagCapture {
   /// Drop the reservation claim_bag_path() made for @p bag_path.
   static void release_bag_path_claim(const std::string & bag_path);
 
-  /// Buffered history a flush may claim, in nanoseconds: the age of the oldest message
-  /// it wrote, bounded by how long the capture has been running.
-  ///
-  /// The age is a wall-clock difference, because message timestamps are wall-clock, and
-  /// it is applied to a monotonic origin. A clock step between buffering a message and
-  /// flushing it therefore lands in the figure in full. No recording can hold more
-  /// history than the capture has been alive, so that is the bound; it also keeps the
-  /// derived origin above zero, which span_sec_since() reserves for "never started" and
-  /// reports as a duration of 0.
-  ///
-  /// Static + public for the same reason as the quota arithmetic above: a wall-clock
-  /// step cannot be produced through this class's own API, and in ordinary operation the
-  /// oldest buffered message is always younger than the capture, so the bound never
-  /// engages and nothing driving the capture can exercise it.
-  static int64_t bounded_history_ns(int64_t now_wall_ns, int64_t oldest_msg_wall_ns, int64_t now_steady_ns,
-                                    int64_t capture_started_steady_ns);
   /// Build the single path component naming a fault's bag directory.
   ///
   /// `NAME_MAX` caps one path component at 255 bytes, and rosbag2 writes the
@@ -234,18 +253,68 @@ class RosbagCapture {
     std::string bag_path;  ///< Set only when status == kOk.
   };
 
+  /// The constructor body both constructors share: storage backend resolution and the start.
+  void init(StorageProbeFn storage_probe);
+
   /// Initialize subscriptions for configured topics
   void init_subscriptions();
 
-  /// Message callback for all subscribed topics
+  /// Message callback for all subscribed topics. @p latched: the subscription is
+  /// transient-local, so the topic may stay silent long after this message.
   void message_callback(const std::string & topic, const std::string & msg_type,
-                        const std::shared_ptr<const rclcpp::SerializedMessage> & msg);
+                        const std::shared_ptr<const rclcpp::SerializedMessage> & msg, bool latched);
+
+  /// Write one message to active_writer_, creating its topic first. Caller holds writer_mutex_.
+  /// @return False when no writer is open or the message could not be copied.
+  /// @throws what rosbag2 throws
+  bool write_to_open_bag(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
+                         const rclcpp::SerializedMessage & msg);
+
+  /// write_to_open_bag() for a message of the ring buffer. The recording starts no later than its
+  /// receipt. Caller holds writer_mutex_.
+  void write_buffered(const BufferedMessage & message);
+
+  /// Write the retained @p sample to the open bag, stamped @p timestamp_ns. Takes writer_mutex_.
+  /// Never throws.
+  void write_latched(const BufferedMessage & sample, int64_t timestamp_ns);
+
+  /// write_latched() for a bag opened with an empty ring buffer. Never throws.
+  void write_latched_to_empty_bag();
+
+  /// Keep @p sample in latched_samples_ and drop what the limits no longer allow. Caller holds
+  /// buffer_mutex_.
+  void retain_latched(const BufferedMessage & sample);
+
+  /// The retained samples of the topics in @p scope (empty = all) that @p messages does not hold.
+  /// Caller holds buffer_mutex_.
+  std::vector<BufferedMessage> latched_missing_from(const std::deque<BufferedMessage> & messages,
+                                                    const std::set<std::string> & scope) const;
+
+  /// Move what arrived since the flush from the ring buffer to the open bag. Never throws.
+  /// @p then_write_directly also sets recording_post_fault_ as the buffer is taken, so that every
+  /// message goes either there or straight to the bag; the caller then holds post_fault_timer_mutex_.
+  void write_arrived_messages(bool then_write_directly);
+
+  /// While alive, the ring buffer drops nothing for its age: a flush slower than duration_sec would
+  /// otherwise lose what arrived as it started. The RAM cap still applies.
+  class KeepArrivals {
+   public:
+    explicit KeepArrivals(RosbagCapture & capture);
+    ~KeepArrivals();
+    KeepArrivals(const KeepArrivals &) = delete;
+    KeepArrivals & operator=(const KeepArrivals &) = delete;
+    KeepArrivals(KeepArrivals &&) = delete;
+    KeepArrivals & operator=(KeepArrivals &&) = delete;
+
+   private:
+    RosbagCapture & capture_;
+  };
 
   /// Prune old messages from buffer based on duration_sec
   void prune_buffer();
 
-  /// Resolve which topics to record based on config
-  std::vector<std::string> resolve_topics() const;
+  /// Resolve which topics to record based on config: graph name -> name to subscribe with
+  std::map<std::string, std::string> resolve_topics() const;
 
   /// Resolve the publisher-offered QoS for a topic so capture is faithful
   /// (falls back to SensorDataQoS when no publisher is known or qos_match is off)
@@ -254,7 +323,7 @@ class RosbagCapture {
   /// Compute the entity topic set for a fault (the faulting source node's
   /// pub/sub topics + /tf, intersected with the subscribed set). Empty set =
   /// scope unresolved. Never throws; failures degrade to an empty set.
-  std::set<std::string> compute_entity_topics(const std::string & fault_code);
+  std::set<std::string> compute_entity_topics(const FaultId & id);
 
   /// In "entity" mode, compute the set of topics to write for a confirmed fault
   /// (the faulting source node's pub/sub topics + /tf). Empty set = write all.
@@ -262,8 +331,12 @@ class RosbagCapture {
 
   /// In "entity" mode, union an attached fault's entity topics into the active
   /// capture filter so its data reaches the shared bag from the attach onwards
-  /// (empty resolution widens to all topics). Caller holds post_fault_timer_mutex_.
-  void widen_capture_filter_for(const std::string & fault_code, const std::set<std::string> & topics);
+  /// (empty resolution widens to all topics). Returns the retained samples of the topics it adds,
+  /// stamped with the time of the attach, for the caller to write. Caller holds post_fault_timer_mutex_.
+  std::vector<BufferedMessage> widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
+
+  /// A copy of the active entity filter. Empty = write every topic.
+  std::set<std::string> capture_filter() const;
 
   /// Whether a topic should be written to the bag given the active entity filter
   bool should_capture_topic(const std::string & topic) const;
@@ -277,6 +350,49 @@ class RosbagCapture {
   ///         left open for the post-fault window; on kEmptyBuffer no writer was
   ///         opened; on kIoError the partial bag has already been removed.
   FlushResult flush_to_bag(const std::string & fault_code);
+
+  /// Put @p messages back in front of what the buffer received meanwhile and apply the
+  /// buffer limits again. Takes buffer_mutex_.
+  void restore_buffer(std::deque<BufferedMessage> messages);
+
+  /// The open-time quota check for a new recording of @p fault_code. Counts the buffered bytes
+  /// on @p entity_topics, or the whole buffer when it is empty, as the flush writes them. Reads
+  /// the buffer under buffer_mutex_ and releases it before the retention is asked.
+  bool quota_admits_recording(const FaultId & id, const std::set<std::string> & entity_topics);
+
+  /// The open-time floor check: false when the free space is already below the floor and no
+  /// recording at the priority of @p fault_code can be deleted. A failed read lets it start.
+  bool floor_admits_recording(const FaultId & id);
+
+  /// One free-space measurement under the storage path.
+  struct FreeSpace {
+    uint64_t available{0};  ///< Bytes this process may write: the floor is met or not on this
+    /// Rises with each byte a removal frees, also while available stays 0: the free blocks with the
+    /// root reserve (f_bfree), or the test capacity less the used bytes, not floored at 0.
+    int64_t free{0};
+  };
+
+  /// The free space on the filesystem of the storage path, measured on its nearest existing
+  /// directory, so a path not created yet is measured where it will be created. With a test
+  /// capacity file: the capacity it holds less the regular files under the storage path. A failed
+  /// read: one WARN, nothing.
+  std::optional<FreeSpace> measure_free_space() const;
+
+  /// Fill missing_paths, other_device_paths and unremovable_paths of @p scope from the stored
+  /// recording directories: missing when lstat fails with ENOENT or ENOTDIR; unremovable when it
+  /// fails otherwise, or without write and search permission for this process on the directory or
+  /// its parent; other device on another file system than the nearest existing directory of the
+  /// storage path.
+  /// @throws a storage failure
+  void list_unreclaimable(core::SpaceScope & scope) const;
+
+  /// After a stored recording created at @p created_at_ns: post a floor pass for it to the retention
+  /// worker. Each step reads its priority.
+  void post_floor_pass(const std::string & recording_id, int64_t created_at_ns);
+
+  /// The floor in bytes from the policy snapshot the retention publishes now. 0 = off, also without
+  /// valid rules.
+  uint64_t floor_bytes() const;
 
   /// Open a fresh bag for @p fault_code: generate the path, create its parent
   /// directory and open active_writer_. Independent of the ring buffer, so a
@@ -293,9 +409,6 @@ class RosbagCapture {
   /// Calculate total size of a bag directory
   size_t calculate_bag_size(const std::string & bag_path) const;
 
-  /// Enforce storage limits by deleting oldest bags, never @p keep_recording_id
-  void enforce_storage_limits(const std::string & keep_recording_id);
-
   /// Write manifest.json into a closed recording. Logs and carries on when it cannot.
   void write_manifest(const std::string & bag_path, int64_t created_at_ns);
 
@@ -303,8 +416,10 @@ class RosbagCapture {
   struct ClosedRecording {
     std::string bag_path;
     /// Empty when the primary fault was cleared during the post-roll.
-    std::string fault_code;
-    std::set<std::string> attached_fault_codes;
+    FaultId fault_id;
+    std::set<FaultId> attached_ids;
+    /// Per code of the recording, the delete generation it read at its latest confirmation.
+    core::DeleteGenerations delete_generations;
     double duration_sec{0.0};
     int64_t created_at_ns{0};
   };
@@ -326,39 +441,30 @@ class RosbagCapture {
   /// Both finalisation paths end here, so a bag that cannot be looked up never
   /// survives on disk: retrieval is keyed by fault code and the quota enumerates
   /// rows, so a directory with no row is unreachable, uncounted, and can never be
-  /// evicted to make room.
+  /// evicted to make room. Except a store in doubt: it returns no paths, the new
+  /// directory stays, and a cap victim's directory can stay when the commit was applied.
   ///
-  /// The discard covers a failure of the store and nothing else. Quota enforcement
-  /// runs afterwards under its own handler: by then the rows are committed, so a
-  /// failing eviction says nothing about this bag, and removing the directory there
-  /// would strand the rows just written - unreadable for good, and still charged
-  /// against max_total_storage_mb.
+  /// The decisions are core::RosbagRetention::store(). The bag is discarded here when
+  /// every fault of it is cleared or the store failed, and nothing else. A failed quota
+  /// keeps it: by then the rows are committed, and removing the directory would strand
+  /// them - unreadable for good, and still charged against max_total_storage_mb. The
+  /// directories the store freed are removed here, before the caller logs the stored
+  /// bag, and each removal is logged once it is done.
   ///
   /// Never throws. One caller runs on the store worker, where an escaping exception
   /// would terminate; the other runs on the capture pool, which would swallow it
   /// into a log with the bag already orphaned.
   ///
-  /// Rows of faults the store reports cleared are dropped first (row_still_wanted()),
-  /// and with none left the bag is discarded.
+  /// A recording the quota refused (core::StoreResult::kDroppedOverQuota) is removed here too,
+  /// and logged once the directory is gone. A store in doubt (core::StoreResult::kInDoubt) keeps
+  /// the bag and logs one warning: its rows may be committed.
   ///
-  /// @return True when the rows are durable.
-  bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path);
-
-  /// Whether the fault still gets a row: false only under auto_cleanup with no history,
-  /// for a fault the store holds as cleared. Called under clear_rows_mutex_.
-  bool row_still_wanted(const std::string & code);
-
-  /// Whether the operator asked this fault code to keep a recording history.
+  /// @p joined holds, per code of the rows, the delete generation it read at its latest
+  /// confirmation into the recording: a row whose code had a delete action since is not stored.
   ///
-  /// A cap of exactly 1 is the pre-#620 single-recording behaviour, where
-  /// auto_cleanup deleting the recording on acknowledgement is right. Anything
-  /// else - including 0, which means unlimited - is a history someone configured,
-  /// and acknowledgement must not be what takes it away. Both places that act on
-  /// auto_cleanup ask this, or the two disagree about the same fault: one keeps
-  /// the rows and the other deletes the bag out from under them.
-  bool keeps_history() const {
-    return config_.max_bags_per_fault != 1;
-  }
+  /// @return True when the rows are known to be durable.
+  bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
+                                 const core::DeleteGenerations & joined);
 
   /// Start the post-fault window: re-arm the timer, creating it the first time.
   ///
@@ -390,16 +496,24 @@ class RosbagCapture {
   /// timer and stop() can both call it.
   void finalize_post_fault_recording();
 
-  /// Attach @p fault_code to the in-flight post-fault recording, if there is one.
-  /// Returns true when the fault was handled (attached, already recording, or the
-  /// attachment cap was hit) and the caller must not open a second bag.
   /// Whether @p fault_code is the fault the running recording was opened for.
   /// Cheap, and checked before the entity scope is resolved: a level-triggered
   /// reporter re-confirming the same fault would otherwise pay for a fault-store read
   /// and a full graph enumeration on every repeat, none of which it can use.
-  bool is_current_recording_primary(const std::string & fault_code) const;
+  bool is_current_recording_primary(const FaultId & id) const;
 
-  bool attach_to_active_recording(const std::string & fault_code, const std::set<std::string> & entity_topics);
+  /// Attach @p fault_code to the in-flight post-fault recording, if there is one.
+  /// @p generation is the delete generation @p fault_code read at this confirmation. A code
+  /// already in the recording, primary or attached, takes it too.
+  /// @return nullopt when no recording is running and the caller may open a bag. Otherwise the
+  /// fault is handled (attached, already recording, or over the attachment cap) and the caller
+  /// must write the returned retained samples, possibly none, to the open bag.
+  std::optional<std::vector<BufferedMessage>>
+  attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics, uint64_t generation);
+
+  /// Drop @p fault_code from the in-flight recording state, so the finalize writes no row for it.
+  /// Takes post_fault_timer_mutex_ and releases it before it returns.
+  void detach_from_active_recording(const FaultId & id);
 
   /// Try to subscribe to a single topic
   /// @param topic The topic to subscribe to
@@ -430,14 +544,39 @@ class RosbagCapture {
 
   rclcpp::Node * node_;
   FaultStorage * storage_;
+  /// Wall clock read when no other is given.
+  ros2::SystemWallClock system_wall_clock_;
+  /// Wall clock for message stamps, bag names and recording times.
+  const core::WallClock * wall_clock_;
   RosbagConfig config_;
   SnapshotConfig snapshot_config_;
+
+  /// Log sink of the retention and the worker this capture builds itself; null otherwise.
+  std::unique_ptr<ros2::RosLogSink> own_log_sink_;
+  std::shared_ptr<core::RosbagRetention> retention_;
+  std::shared_ptr<RetentionWorker> retention_worker_;
+  /// The pass ran out of candidates below the floor and logged it. Cleared when a pass meets the floor.
+  /// Read and written by floor passes only, which run on the retention worker.
+  bool exhausted_logged_{false};
+  /// ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE when this capture was built; empty = measure the filesystem.
+  std::string capacity_file_;
 
   /// Ring buffer for messages
   mutable std::mutex buffer_mutex_;
   std::deque<BufferedMessage> message_buffer_;
   /// Running byte size of message_buffer_ (guarded by buffer_mutex_), for the RAM cap
   size_t buffer_bytes_{0};
+  /// Set by KeepArrivals (guarded by buffer_mutex_)
+  bool keep_arrivals_{false};
+  /// Latest samples of the transient-local topics (guarded by buffer_mutex_), oldest first. The
+  /// ring drops a message after duration_sec, and /tf_static or a map is published once: without
+  /// these a later bag would not have it. Many nodes can publish parts of /tf_static, so more than
+  /// the newest sample is kept while they are small. The payload is shared with the ring.
+  std::deque<BufferedMessage> latched_samples_;
+  /// Payload bytes of latched_samples_ (guarded by buffer_mutex_), counted against the RAM cap.
+  size_t latched_bytes_{0};
+  static constexpr size_t kMaxLatchedSamplesPerTopic = 100;
+  static constexpr size_t kMaxLatchedBytesPerTopic = 1024UL * 1024UL;
 
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).
@@ -454,12 +593,15 @@ class RosbagCapture {
   static constexpr size_t kMaxAttachedFaults = 32;
 
   /// Post-fault recording state
-  std::string current_fault_code_;
+  FaultId current_fault_id_;
   std::string current_bag_path_;
   /// Faults confirmed while the post-roll was already running. They share the
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
-  std::set<std::string> attached_fault_codes_;
+  std::set<FaultId> attached_fault_ids_;
+  /// Per code of the in-flight recording, primary and attached, the delete generation it read at
+  /// its latest confirmation. Guarded by post_fault_timer_mutex_.
+  core::DeleteGenerations recording_generations_;
   /// Protects post_fault_timer_, the recording_post_fault_ transitions and the
   /// state above against concurrent access from on_fault_confirmed() (capture-pool
   /// thread) and post_fault_timer_callback() / stop() (executor thread). The
@@ -470,8 +612,18 @@ class RosbagCapture {
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> capture_topics_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> writer_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> node_ops_mutex_
+  ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota and
+  ///   floor checks)
+  ///   core mutex -> retention mutex -> storage lock (the clear and heal hooks decide and remove)
+  ///   core mutex -> post_fault_timer_mutex_ (then the hooks detach a code the retention deleted)
+  ///   core mutex -> retention worker queue lock (the hooks post the removals)
+  ///   node rosbag mutex -> retention worker queue lock (a store on the capture pool posts its floor pass)
+  ///   retention mutex -> storage lock, with no lock of this class held (a floor pass on the retention worker)
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
-  /// buffer_mutex_ is never held across another lock. The paths that take
+  /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
+  /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
+  /// No other lock is taken under buffer_mutex_; write_arrived_messages() takes it under writer_mutex_.
+  /// The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no
   /// reverse edge. plugin_mutex() is taken either alone, to close a writer already
@@ -499,13 +651,14 @@ class RosbagCapture {
   /// the bag being closed.
   std::atomic<int64_t> recording_started_at_ns_{0};
 
-  /// When start() ran, on the monotonic clock. Bounds the buffered history a flush
-  /// may claim: that history is measured on the wall clock (message timestamps are),
-  /// so an NTP step or a VM resync between buffering a message and flushing it lands
-  /// straight in the figure. No recording can hold more history than this capture has
-  /// been running, and the cap also keeps the derived monotonic origin above zero,
-  /// which span_sec_since() reserves for "never started".
-  std::atomic<int64_t> capture_started_at_ns_{0};
+  /// Payload bytes written to the open writer, reset when a writer opens. The open-time quota check
+  /// counts them for a recording that is closed but not stored yet.
+  std::atomic<size_t> recording_bytes_{0};
+
+  /// Closed recordings the store worker has not finished, by directory, with their payload bytes.
+  /// A leaf lock: nothing else is taken under it.
+  std::mutex pending_mutex_;
+  std::map<std::string, size_t> pending_bytes_;
 
   /// Active writer for current bag (kept open during post-fault recording)
   std::unique_ptr<rosbag2_cpp::Writer> active_writer_;
@@ -543,6 +696,9 @@ class RosbagCapture {
   std::vector<std::string> pending_topics_;
   int discovery_retry_count_{0};
 
+  /// resolve_topics() as of init_subscriptions(), the only writer.
+  std::map<std::string, std::string> subscribe_names_;
+
   /// Topics already subscribed (guards against duplicate subscriptions when the
   /// broad-mode discovery timer re-resolves the topic set).
   std::set<std::string> subscribed_topics_;
@@ -553,13 +709,10 @@ class RosbagCapture {
 
   /// Store worker. Owned by the capture and joined in the destructor. The queue is
   /// FIFO, so the quota sweeps run in the order the recordings closed. It takes no
-  /// other lock of this class, so it adds nothing to the lock order above.
+  /// other lock of this class, so it adds nothing to the lock order above. The
+  /// retention's mutex is taken with no lock of this class held.
   std::mutex store_mutex_;
   std::condition_variable store_cv_;
-  /// Orders storing a recording's rows against on_fault_cleared()'s delete: held for
-  /// the cleared check plus the insert, and for the delete. Hashing stays outside it.
-  /// Only storage calls run under it, so it is innermost in the lock order.
-  std::mutex clear_rows_mutex_;
   std::deque<ClosedRecording> store_queue_;
   bool store_busy_{false};
   bool store_stopping_{false};

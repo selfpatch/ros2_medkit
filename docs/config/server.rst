@@ -29,7 +29,8 @@ range and the gateway logs both values. This applies to the thread and pool knob
 ``server.keep_alive_timeout_sec``, ``sse.max_clients``,
 ``service_call_timeout_sec``, ``logs.buffer_size``, ``entity_cache.capacity``,
 ``aggregation.max_discovered_peers``, ``aggregation.max_discovered_peer_slots``,
-``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``) and to
+``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``,
+``triggers.topic_retry_interval_ms``, ``triggers.topic_resolve_timeout_sec``) and to
 the ``subscription_executor.*`` and ``data_provider.*`` knobs:
 
 .. code-block:: text
@@ -46,7 +47,7 @@ names the value that was refused. This applies to ``server.port``,
 
 .. code-block:: text
 
-   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be between 1024-65535. Using default 8080.
+   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be 0 (any free port) or between 1024-65535. Using default 8080.
 
 **Refused at startup.** The parameters declared with a range descriptor
 (``parameter_service_timeout_sec`` and ``parameter_service_negative_cache_sec``,
@@ -112,7 +113,10 @@ Network Settings
    * - ``server.port``
      - int
      - ``8080``
-     - Port for REST API. Valid range: 1024-65535.
+     - Port for REST API: ``0`` or 1024-65535. ``0`` lets the kernel pick a free port when the
+       gateway binds. The gateway names that port in its ready line
+       (``ROS 2 Medkit Gateway ready on HTTP://127.0.0.1:<port>``), and the mDNS announcement,
+       the server URL in ``/docs`` and the startup summary use it.
 
 .. _protected-mode:
 
@@ -487,15 +491,19 @@ Configure how the gateway connects to the fault manager services and event topic
        With that empty too, or with ``triggers.storage.path`` set to
        ``:memory:``, the frames stay in memory and a restart loses them (logged
        at startup). A file that cannot be opened is logged as an error, and the
-       frames stay in memory. Each row stores the fault's ``occurrence_count``
-       and ``first_occurred``. At startup one fault list judges the reloaded
+       frames stay in memory. A row belongs to one fault record, the fault code
+       and its owner (the reporting source of a ``per_source`` record, ``*`` for
+       a shared one), and stores that record's ``occurrence_count`` and
+       ``first_occurred``. A file written before rows named their record keeps
+       its rows: at open each becomes a row of the shared record of its code,
+       and the gateway logs how many it moved. At startup one fault list judges the reloaded
        frames, and none is served before that. While the fault manager does not
        answer, the list is retried every 5 s, and the first failure is logged
        as a warning. A frame of
-       another occurrence, or of a fault the fault manager does not hold, is
+       another occurrence of its record, or of a record the fault manager does not hold, is
        dropped with a warning. When the fault manager lists no fault, every
        frame is kept. A kept frame is served as captured, with its
-       ``captured_at`` and ``capture_origin``. The 256-fault bound counts
+       ``captured_at`` and ``capture_origin``. The bound of 256 records counts
        reloaded and captured frames together. One file belongs to one gateway.
        See :doc:`/tutorials/snapshots` for each case.
 
@@ -589,12 +597,39 @@ Lower values shorten the worst-case recovery window if a graph event is missed
 but increase idle CPU. The default rarely fires on a stable graph because the
 graph-event poll handles node up/down events directly.
 
+.. _waiting-for-a-refresh:
+
+Waiting for a refresh
+^^^^^^^^^^^^^^^^^^^^^
+
+``GET /health`` reports ``discovery.refresh``: ``passes``, the number of refresh
+passes completed since start, and ``pending``, true while a graph change the gateway
+has seen waits for its pass: inside the debounce window, while the pass runs, and after
+it when another change came in during the pass.
+A client that changed the graph and wants the entity cache to include the change
+reads ``passes`` after the change, then waits until ``passes`` has grown by two
+and ``pending`` is false. Each pass counts, whatever started it: a graph event, the
+backstop timer, a plugin, a manifest reload. ``x-medkit-entity-cache.generation``
+moves only when a pass changes what the cache holds; ``passes`` grows on every pass, so
+a check that something does *not* appear can wait for a pass instead of a fixed time.
+
+``pending`` covers only changes the gateway has seen. A change that DDS discovery has
+not yet brought to the gateway, or that the 100 ms graph poll has not yet read, is not
+pending yet. The graph poll and the backstop timer share the node's default callback
+group, which runs one callback at a time, so while a backstop pass runs the poll waits
+for it: a change can come up to one pass duration plus 100 ms late. So "grown and not
+pending" means a pass ended after the read, not that the gateway's graph matches the
+client's. A pass that started before the read counts too, which is why the count must
+grow by two: then one pass surely started after the read. Passes that fail count too.
+
 How long a departed node keeps being listed
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Once a node has actually left the ROS graph, ``GET /apps`` stops listing it within
 roughly one refresh: at most ``discovery.refresh_debounce_ms`` plus the 100 ms graph
-poll, or ``refresh_interval_ms``, whichever comes first. Every refresh rebuilds the
+poll, or ``refresh_interval_ms``, whichever comes first. While a backstop pass runs the
+graph poll waits for it (both timers share the node's default callback group), so add
+up to one pass duration to the first bound. Every refresh rebuilds the
 entity set from a live read of the graph, so this is the whole of the gateway's share,
 and it is the only part of a departure the gateway can be held to. What the gateway
 remembers between reads - the names it saw running, described below - decides only
@@ -845,8 +880,9 @@ Example:
 .. note::
 
    The ``rosbags`` category is available through the Fault Manager and cannot be
-   used for uploads or deletes. It is included in the category list whenever the Fault
-   Manager serves rosbags, which is always the case on the ROS 2 node.
+   used for uploads. A delete removes one recording once its faults are cleared or
+   healed (see :ref:`rest-rosbag-delete`). It is included in the category list whenever
+   the Fault Manager serves rosbags, which is always the case on the ROS 2 node.
 
 .. note::
 
@@ -942,6 +978,30 @@ Configure condition-based push notifications for resource changes.
      - ``""``
      - Path to SQLite database for persistent trigger storage. When empty
        (default), triggers are stored in-memory only and lost on restart.
+   * - ``triggers.topic_retry_interval_ms``
+     - int
+     - ``5000``
+     - Period of the retry that subscribes a data trigger whose topic could not
+       be resolved yet: its publisher is not up, or the trigger was restored
+       before its entity was discovered. Such a trigger fires its first event
+       up to one period after the topic appears. While triggers are waiting,
+       each period reads the ROS graph once and looks up the topic of each
+       trigger not resolved yet. Range 100-60000; a value outside it is clamped
+       with a warning.
+   * - ``triggers.topic_resolve_timeout_sec``
+     - int
+     - ``60``
+     - How long a data trigger keeps trying to resolve its topic before it
+       gives up with a warning or error in the log; the check runs on each
+       retry period, so the give-up can come up to one period later. The
+       trigger then stays active but
+       cannot fire. Two waits use it: finding the topic for the trigger's
+       ``resource_path`` counts from the moment discovery first reports the
+       entity and lasts at least twice ``refresh_interval_ms``; waiting for the
+       topic's message type counts from the subscription request. A trigger
+       whose entity is never discovered does not give up: it logs one warning
+       after this time and keeps waiting. Range 1-3600; a value outside it is
+       clamped with a warning.
 
 Example:
 
@@ -1100,6 +1160,35 @@ means one with a non-empty value; an empty one counts as absent.
    - ``OPTIONS`` requests spend allowance.
 
 See :doc:`/api/rest` for rate limiting response headers and 429 behavior.
+
+Request Auditing
+----------------
+
+Request auditing works independently of authentication. For log fields and
+audit health reporting, see :doc:`/tutorials/authentication`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 10 25 30
+
+   * - Parameter
+     - Type
+     - Default
+     - Description
+   * - ``audit.enabled``
+     - bool
+     - ``false``
+     - Enable request auditing.
+   * - ``audit.record_for``
+     - string
+     - ``"write"``
+     - Select ``none``, ``write`` (POST, PUT, PATCH and DELETE), or ``all``.
+   * - ``audit.exclude_paths``
+     - string list
+     - ``[]``
+     - Omit matching paths, for example ``/api/v1/health``.
+       To omit documentation, use both ``/api/v1/docs`` and ``/api/v1/**/docs``.
+       Use ``*`` for one path segment and ``**`` across segments.
 
 Authentication
 --------------

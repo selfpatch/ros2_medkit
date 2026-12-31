@@ -25,9 +25,15 @@ the opcua plugin, and reads the fault over HTTP. A real outage raises the fault.
   * foreign stand-in: a fault another endpoint's gateway raised stays.
   * late nameplate: a fault raised under the nameplate id stays while the device
     serves no nameplate, and is cleared when a later read names the device.
+  * per_source late PLC: with PLC_COMMS_LOST configured per_source, a fault raised
+    under the stand-in id before the PLC came up is cleared after the first
+    connect renamed the component to its nameplate id.
   * binding directory: a binding file whose directory cannot be looked up is
     reported, and the plugin stays connected. Once at start, and once on the
     poll thread when a rescan adopts a PLC that came up later.
+  * reconnect interval setting: reconnect_interval_ms at both ends of its range is
+    used, and a value just outside each end or a non-integer is refused with a
+    warning, so the default 5000 ms is used.
 
 Usage: test_opcua_comms_lost.test.py <test_alarm_server>
 """
@@ -35,7 +41,6 @@ Usage: test_opcua_comms_lost.test.py <test_alarm_server>
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import subprocess
 import sys
@@ -49,8 +54,13 @@ import alarm_fixture  # noqa: E402
 
 COMMS_LOST = 'PLC_COMMS_LOST'
 HELD_BY_OTHERS = f'{COMMS_LOST} is held by sources this bridge did not report under ['
+NOTHING_STANDS = f'No {COMMS_LOST} stands - nothing to clear.'
+# The connect decision logs exactly one of these three lines (apply_comms_lost_answer).
+CLEARED_OWN = f"OPC-UA connection established, clearing this bridge's {COMMS_LOST}"
+DECISION_LINES = (NOTHING_STANDS, HELD_BY_OTHERS, CLEARED_OWN)
 # Discovery identifies OPC-UA only on this port.
 DISCOVERY_PORT = 4840
+CONNECT_FAILED = 'OPC-UA connect to '
 
 
 def time_scale():
@@ -97,73 +107,32 @@ def http_json(url, timeout=2):
         return None
 
 
-def wait_log(path, needle, deadline):
-    """Poll a log file until <needle> appears, for a scaled deadline."""
+def wait_log_any(path, needles, deadline):
+    """Poll a log file until one of <needles> appears; return it, or None on timeout."""
     end = time.monotonic() + deadline * SCALE
     while time.monotonic() < end:
         try:
-            if needle in Path(path).read_text(errors='replace'):
+            text = Path(path).read_text(errors='replace')
+        except OSError:
+            text = ''
+        for needle in needles:
+            if needle in text:
+                return needle
+        time.sleep(0.2)
+    return None
+
+
+def wait_log(path, needle, deadline, count=1):
+    """Poll a log file until <needle> appears <count> times, for a scaled deadline."""
+    end = time.monotonic() + deadline * SCALE
+    while time.monotonic() < end:
+        try:
+            if Path(path).read_text(errors='replace').count(needle) >= count:
                 return True
         except OSError:
             pass
         time.sleep(0.2)
     return False
-
-
-def signal_group(pgid, sig):
-    """Send <sig> to a process group. Return False when the group has no process left."""
-    try:
-        os.killpg(pgid, sig)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def group_running(pgid):
-    """
-    Return True while a process of group <pgid> runs.
-
-    A zombie does not count: PID 1 of a CI job container does not reap orphans.
-    """
-    for stat in Path('/proc').glob('[0-9]*/stat'):
-        try:
-            # After the command name: state, parent pid, process group.
-            fields = stat.read_text().rsplit(')', 1)[1].split()
-            if int(fields[2]) == pgid and fields[0] not in ('Z', 'X'):
-                return True
-        except (OSError, IndexError, ValueError):
-            continue
-    return False
-
-
-def terminate(proc):
-    """
-    SIGTERM the process group of <proc> and wait until all of it has exited.
-
-    A node killed during its shutdown leaves its Fast DDS files in /dev/shm. SIGKILL
-    comes only after a scaled grace period.
-    """
-    if proc.poll() is not None:
-        return
-    # The fixture's stdin reader ends only on EOF.
-    if proc.stdin is not None:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-    # start_new_session makes the child the group leader.
-    pgid = proc.pid
-    signal_group(pgid, signal.SIGTERM)
-    end = time.monotonic() + 15 * SCALE
-    # ros2 run exits before the node it started, so wait for the group.
-    while time.monotonic() < end:
-        proc.poll()
-        if not group_running(pgid):
-            proc.wait()
-            return
-        time.sleep(0.1)
-    signal_group(pgid, signal.SIGKILL)
-    proc.wait()
 
 
 class Gateway:
@@ -185,30 +154,24 @@ class Run:
         self.plugin = plugin
         self.env = env
         self.procs = []
-        self.logs = {}
         # Logs of fixtures that printed READY. A failed start printed its own.
         self.server_logs = []
 
-    def _start(self, cmd, log_path, env=None, stdin=False):
-        log = open(log_path, 'w')
-        proc = subprocess.Popen(
-            cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
-            stdin=subprocess.PIPE if stdin else None, text=True,
-            start_new_session=True,
-        )
-        self.logs[proc.pid] = log
+    def _start(self, cmd, log_path, env=None):
+        # A node killed during its shutdown leaves its Fast DDS files in /dev/shm,
+        # so SIGKILL comes only after a scaled grace period.
+        proc = alarm_fixture.spawn(cmd, log_path, env=env, name=Path(log_path).stem,
+                                   stop_timeout=15 * SCALE)
         self.procs.append(proc)
         return proc
 
     def stop(self, proc):
-        terminate(proc)
-        self.logs.pop(proc.pid).close()
+        proc.stop()
         self.procs.remove(proc)
 
     def stop_all(self):
         for proc in reversed(self.procs):
-            terminate(proc)
-            self.logs.pop(proc.pid).close()
+            proc.stop()
         self.procs = []
 
     def start_server(self, name, *extra, port=None):
@@ -223,23 +186,27 @@ class Run:
                                                  deadline=20 * SCALE)
         if proc is None:
             raise AssertionError(f'fixture {name} printed no READY (last port {port})')
-        self.logs[proc.pid] = proc._log
         self.procs.append(proc)
         self.server_logs.append(log)
         return proc, port
 
-    def start_fault_manager(self, name):
-        """Start fault_manager_node with memory storage."""
+    def start_fault_manager(self, name, per_source=()):
+        """Start fault_manager_node (memory storage); per_source codes: one record per source."""
         log = self.workdir / f'{name}_fault_manager.log'
+        args = ['-p', 'storage_type:=memory']
+        if per_source:
+            codes = self.workdir / f'{name}_fault_thresholds.yaml'
+            codes.write_text(''.join(f'{code}:\n  per_source: true\n' for code in per_source))
+            args += ['-p', f'fault_thresholds.config_file:={codes}']
         proc = self._start(['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
-                            '--ros-args', '-p', 'storage_type:=memory'], log, env=self.env)
+                            '--ros-args', *args], log, env=self.env)
         # Logged at the end of the constructor, after the services exist.
-        if not wait_log(log, 'FaultManager node started (', 30) or proc.poll() is not None:
-            raise AssertionError(f'fault_manager_node did not start (rc={proc.poll()}):\n'
+        if not wait_log(log, 'FaultManager node started (', 30) or proc.returncode is not None:
+            raise AssertionError(f'fault_manager_node did not start (rc={proc.returncode}):\n'
                                  + log.read_text(errors='replace'))
         return proc
 
-    def start_gateway(self, name, endpoint=None, poll_ms=200, extra_env=None):
+    def start_gateway(self, name, endpoint=None, poll_ms=200, extra_env=None, reconnect_ms=None):
         """Start gateway_node with the opcua plugin and wait for HTTP."""
         port = free_port()
         params = self.workdir / f'{name}_gateway.yaml'
@@ -256,6 +223,8 @@ class Run:
         ]
         if endpoint is not None:
             lines.append(f'    plugins.opcua.endpoint_url: "{endpoint}"')
+        if reconnect_ms is not None:
+            lines.append(f'    plugins.opcua.reconnect_interval_ms: {reconnect_ms}')
         params.write_text('\n'.join(lines) + '\n')
         env = dict(self.env)
         env.update(extra_env or {})
@@ -267,7 +236,7 @@ class Run:
         while time.monotonic() < end:
             if http_json(f'{gateway.base}/health') is not None:
                 return gateway
-            if proc.poll() is not None:
+            if proc.returncode is not None:
                 break
             time.sleep(0.3)
         raise AssertionError(f'gateway {name} never answered /health:\n'
@@ -351,12 +320,15 @@ def scenario_late_nameplate(run):
     if not wait_log(before.log, 'Connected to OPC-UA server', 30):
         raise AssertionError('the first gateway never connected:\n'
                              + tail(before))
-    # No fault stands yet, so the connect decision has nothing to report.
-    settle(3)
-    if HELD_BY_OTHERS in before.log.read_text(errors='replace'):
-        raise AssertionError('a connect with no fault standing reported one '
-                             'held by other sources:\n'
+    # No fault stands yet, so the connect decision has nothing to report. Wait for the
+    # decision itself, then check which of its three lines it logged.
+    decided = wait_log_any(before.log, DECISION_LINES, 30)
+    if decided is None:
+        raise AssertionError('the first gateway never made its connect decision:\n'
                              + tail(before))
+    if decided != NOTHING_STANDS:
+        raise AssertionError('a connect with no fault standing decided otherwise '
+                             f'({decided!r}):\n' + tail(before))
     run.stop(named)
     expect_status(before, 'CONFIRMED', 60, 'the outage of a named device was never reported')
     run.stop(before.proc)
@@ -371,11 +343,25 @@ def scenario_late_nameplate(run):
     expect_status(after, 'CONFIRMED', 1,
                   'the row was cleared while the device served no nameplate')
 
-    unnamed.stdin.write('nameplate\n')
-    unnamed.stdin.flush()
+    unnamed.write_stdin('nameplate\n')
     expect_status(after, 'CLEARED', 30,
                   'a fault raised under the nameplate id was not cleared '
                   'after the device named itself')
+
+
+def scenario_per_source_late_plc(run):
+    # No node map, so the outage is raised under the stand-in id, and the first connect
+    # renames the component to the nameplate id. With per_source the record is owned by
+    # the stand-in, so the connect decision must probe and clear that owner.
+    run.start_fault_manager('per_source', per_source=(COMMS_LOST,))
+    port = free_port()
+    gateway = run.start_gateway('per_source', endpoint=f'opc.tcp://127.0.0.1:{port}')
+    expect_status(gateway, 'CONFIRMED', 60, 'per_source: the outage was never reported')
+
+    run.start_server('per_source', port=port)
+    expect_status(gateway, 'CLEARED', 60,
+                  'a per_source fault raised under the stand-in id was not cleared '
+                  'after the PLC came up and named itself')
 
 
 def start_discovering_gateway(run, name):
@@ -408,12 +394,12 @@ def plc_connected(gateway):
 def expect_binding_failure_survived(gateway, binding, deadline):
     if not wait_log(gateway.log, f'but could not keep it in {binding}', deadline):
         raise AssertionError('no failed binding write was reported '
-                             f'(gateway rc={gateway.proc.poll()}):\n'
+                             f'(gateway rc={gateway.proc.returncode}):\n'
                              + tail(gateway))
     settle(3)
-    if gateway.proc.poll() is not None or http_json(f'{gateway.base}/health') is None:
+    if gateway.proc.returncode is not None or http_json(f'{gateway.base}/health') is None:
         raise AssertionError(f'the gateway did not survive the failed binding write '
-                             f'(rc={gateway.proc.poll()}):\n'
+                             f'(rc={gateway.proc.returncode}):\n'
                              + tail(gateway))
     if not plc_connected(gateway):
         raise AssertionError('no PLC session is up after the failed binding write:\n'
@@ -436,12 +422,39 @@ def scenario_binding_directory_on_reconnect(run):
     expect_binding_failure_survived(gateway, binding, 60)
 
 
+REFUSED_INTERVAL = ('plugins.opcua.reconnect_interval_ms must be an integer in [100, 60000] '
+                    '- keeping 5000 ms')
+
+
+def scenario_reconnect_interval_setting(run):
+    endpoint = f'opc.tcp://127.0.0.1:{free_port()}'
+    for value, effective in ((100, 100), (60000, 60000), (99, 5000), (60001, 5000),
+                             (250.5, 5000)):
+        name = 'interval_' + str(value).replace('.', '_')
+        gateway = run.start_gateway(name, endpoint=endpoint, reconnect_ms=value)
+        started = f'OPC-UA poller started (mode: poll), first reconnect wait {effective} ms'
+        if not wait_log(gateway.log, started, 30):
+            raise AssertionError(f'reconnect_interval_ms={value}: the poller did not start with '
+                                 f'a {effective} ms wait:\n' + tail(gateway))
+        # The value is read before the poller starts, so its warning is already logged.
+        warned = REFUSED_INTERVAL in gateway.log.read_text(errors='replace')
+        if warned != (effective != value):
+            raise AssertionError(f'reconnect_interval_ms={value}: refused warning '
+                                 f'{"logged" if warned else "missing"}:\n' + tail(gateway))
+        # Four failed connects take 15 s at the default wait and 0.3 s at 100 ms.
+        if value == 100 and not wait_log(gateway.log, CONNECT_FAILED, 4, count=4):
+            raise AssertionError('the gateway did not retry at 100 ms:\n' + tail(gateway))
+        run.stop(gateway.proc)
+
+
 SCENARIOS = [
     ('pinned stand-in', scenario_pinned_stand_in),
     ('foreign stand-in', scenario_foreign_stand_in),
     ('late nameplate', scenario_late_nameplate),
+    ('per_source late PLC', scenario_per_source_late_plc),
     ('binding directory at start', scenario_binding_directory_at_start),
     ('binding directory on reconnect', scenario_binding_directory_on_reconnect),
+    ('reconnect interval setting', scenario_reconnect_interval_setting),
 ]
 
 

@@ -1,0 +1,46 @@
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# DeleteRosbag.srv - Delete one rosbag recording.
+#
+# Removes every row that links a fault to the recording and queues its directory, every
+# storage file of it, for removal. Refused while a linked fault is neither CLEARED nor
+# HEALED (PREFAILED, PREPASSED, CONFIRMED or any other stored status).
+
+# Request fields
+
+# The recording to delete: its id, the basename of its directory.
+string recording_id
+
+# The linked fault codes that put the recording in the caller's scope. The answer is
+# not_found when none of them is still linked to the recording. A caller that may see
+# every recording names every linked code.
+string[] scope_fault_codes
+---
+# Response fields
+
+# True when the rows are removed and the directory is queued for removal.
+bool success
+
+# Set when success is false: "not_found" (no recording with this id, or none of
+# scope_fault_codes is linked to it), "fault_active" (nothing is deleted) or
+# "storage_unavailable" (the store or the audit log could not answer, or the outcome of
+# the removal is unknown; the directory stays). Empty on success.
+string error_code
+
+# Human-readable reason when success is false.
+string error_message
+
+# With fault_active: the linked faults that are neither CLEARED nor HEALED.
+string[] active_fault_codes

@@ -254,6 +254,8 @@ void OpcuaPoller::start(const PollerConfig & config) {
     if (has_alarm_sources()) {
       setup_event_subscriptions();
     }
+
+    sync_connectivity_check();
   }
 
   // Start poll/reconnect thread regardless (handles reconnection and poll fallback)
@@ -393,6 +395,11 @@ void OpcuaPoller::setup_subscriptions() {
     client_.remove_subscriptions();
     using_subscriptions_ = false;
   }
+}
+
+void OpcuaPoller::sync_connectivity_check() {
+  const bool pumped = using_subscriptions_.load() || event_subscription_id_ != 0;
+  client_.set_connectivity_check_interval(pumped ? config_.connectivity_check_interval : std::chrono::milliseconds{0});
 }
 
 bool OpcuaPoller::node_ids_equivalent(const std::string & a, const std::string & b) {
@@ -779,13 +786,14 @@ bool OpcuaPoller::should_clear_after_refresh(SovdAlarmStatus last_status, const 
 }
 
 // True when ANOTHER tracked condition instance carries the same fault_code and
-// is currently Confirmed. Siemens A&C mints a fresh ConditionId (GUID) for
-// every activation of the same Program_Alarm, so a stale instance's heal /
-// reconcile-clear races the new instance's raise; because fault_manager keys
-// by fault_code alone, letting the stale clear through would wipe the fault
-// the live instance just asserted (seen on a real 1505SP: CONFIRMED then
-// HEALED 170 us apart, alarm ends invisible). Caller must hold
-// conditions_mutex_.
+// is currently Confirmed. A server may mint a fresh ConditionId (GUID) for
+// every activation of the same alarm, so a stale instance's heal or
+// reconcile-clear races the new instance's raise. Both instances report under
+// the entity that owns the code (the node map keeps every code on one entity),
+// so they address one fault record, and letting the stale clear through would
+// clear the record the live instance just raised (seen on a real controller:
+// CONFIRMED then HEALED 170 us apart, the alarm ending invisible). Caller must
+// hold conditions_mutex_.
 bool OpcuaPoller::same_code_active_elsewhere_locked(const std::string & fault_code,
                                                     const std::string & condition_id_str) const {
   for (const auto & [cid, runtime] : conditions_) {
@@ -1128,6 +1136,13 @@ void OpcuaPoller::on_event(const AlarmEventConfig & cfg, const std::vector<opcua
 void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcua::NodeId & condition_id,
                                         const AlarmEventInput & input, uint16_t severity, const std::string & message,
                                         const opcua::ByteString * event_id, bool require_confirm_for_clear) {
+  // A branch notification describes a past state. It must not touch the live
+  // one: neither its EventId, which Acknowledge and Confirm send back, nor the
+  // fault_code and entity_id pinned at the first observation.
+  if (input.branch_id_present) {
+    return;
+  }
+
   // Key the runtime map on the ConditionId string form so distinct condition
   // instances within the same event source remain separate (Part 9
   // §5.5.2.13). Shared by the live event path and the read-based replay.
@@ -1165,9 +1180,9 @@ void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcu
       // Notification without a readable ActiveState (secondary ack-state
       // notifications on Siemens): keep the instance's previous activity
       // instead of defaulting to inactive - a phantom heal here wipes the
-      // fault the primary notification just confirmed.
-      effective_input.active_state =
-          (prev_status == SovdAlarmStatus::Confirmed || prev_status == SovdAlarmStatus::Healed);
+      // fault the primary notification just confirmed. Healed is inactive too:
+      // it only waits for the operator to acknowledge or confirm.
+      effective_input.active_state = prev_status == SovdAlarmStatus::Confirmed;
     }
 
     if (event_id != nullptr) {
@@ -1178,9 +1193,8 @@ void OpcuaPoller::apply_condition_state(const AlarmEventConfig & cfg, const opcu
     RCLCPP_DEBUG_STREAM(opcua_poller_logger(),
                         "state machine: enabled="
                             << input.enabled_state << " active=" << input.active_state << " acked=" << input.acked_state
-                            << " confirmed=" << input.confirmed_state << " shelved=" << input.shelved
-                            << " branch=" << input.branch_id_present << " prev=" << static_cast<int>(prev_status)
-                            << " action=" << static_cast<int>(outcome.action));
+                            << " confirmed=" << input.confirmed_state << " shelved=" << input.shelved << " prev="
+                            << static_cast<int>(prev_status) << " action=" << static_cast<int>(outcome.action));
     it->second.last_status = outcome.next_status;
 
     if (outcome.action == AlarmAction::NoOp) {
@@ -1389,6 +1403,7 @@ void OpcuaPoller::poll_loop() {
         if (has_alarm_sources()) {
           setup_event_subscriptions();
         }
+        sync_connectivity_check();
       } else {
         // Issue #496: still down - raise the component-scoped comms-lost fault
         // once the debounce window has elapsed (idempotent via the raised flag).
@@ -1464,9 +1479,12 @@ void OpcuaPoller::poll_loop() {
     // iterate stays on this thread, with the rechecks that read the same
     // state.
     const bool pump_subscriptions = using_subscriptions_.load();
-    const auto step = pump_subscriptions
-                          ? subscription_pump_interval(config_.subscription_interval_ms, config_.poll_interval)
-                          : config_.poll_interval;
+    auto step = pump_subscriptions ? subscription_pump_interval(config_.subscription_interval_ms, config_.poll_interval)
+                                   : config_.poll_interval;
+    if ((pump_subscriptions || event_subscription_id_ != 0) && config_.connectivity_check_interval.count() > 0) {
+      const auto check_step = std::max(kMinSubscriptionPumpInterval, config_.connectivity_check_interval);
+      step = std::min(step, check_step);
+    }
     const auto deadline = std::chrono::steady_clock::now() + config_.poll_interval;
     while (running_.load()) {
       const auto now = std::chrono::steady_clock::now();
@@ -1482,12 +1500,12 @@ void OpcuaPoller::poll_loop() {
           break;
         }
       }
-      if (!pump_subscriptions || std::chrono::steady_clock::now() >= deadline) {
-        continue;
-      }
-      // A link that dropped during the wait goes back to the reconnect arm now.
+      // A link that dropped during the wait (e.g. via event_pump_thread_) goes back to reconnect.
       if (!client_.is_connected()) {
         break;
+      }
+      if (!pump_subscriptions || std::chrono::steady_clock::now() >= deadline) {
+        continue;
       }
       iterate(50);
       // The iterate can find the link closed. The cached values are then no

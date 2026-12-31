@@ -150,9 +150,6 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         )]
         self.diag_pub.publish(msg)
 
-        # Give time for message to be processed
-        time.sleep(0.3)
-
     def publish_until(self, name, level, expected_code, *, predicate=None,
                       message='Test message', hardware_id='test_hw', statuses=None, timeout=25.0):
         """
@@ -186,6 +183,7 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
                 last = fault
                 if predicate(fault):
                     return fault
+            time.sleep(0.3)
         self.fail(
             f'Fault {expected_code} not satisfied within {timeout}s '
             f'(last seen: {last})'

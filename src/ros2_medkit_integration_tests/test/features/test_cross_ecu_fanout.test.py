@@ -35,7 +35,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_testing
 import launch_testing.actions
 import requests
@@ -207,20 +207,17 @@ def generate_test_description():
         PEER_NODES, lidar_faulty=True, extra_env=peer_domain_env,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=(
-            primary_demo_nodes
-            + peer_demo_nodes
-            + [primary_fault_mgr, peer_fault_mgr]
-        ),
+    started = (
+        primary_demo_nodes
+        + peer_demo_nodes
+        + [primary_fault_mgr, peer_fault_mgr]
     )
 
     launch_description = LaunchDescription([
         SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
         primary_gateway,
         peer_gateway,
-        delayed,
+        *started,
         launch_testing.actions.ReadyToTest(),
     ])
 

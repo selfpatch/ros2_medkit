@@ -123,11 +123,11 @@ In the default read-only build:
 
 - **What is absent from the object**, each name asserted by `nm` in
   `test_opcua_build_variant`:
-  - every C++ function that composes an OPC UA Write - `OpcuaClient::write_value`,
+  - the C++ functions that compose an OPC UA Write - `OpcuaClient::write_value`,
     the vendor route handler `OpcuaPlugin::handle_plc_operations`, the value
-    coercion they share, and the `open62541pp` templates and service functions
-    they reach (`Node<Client>::writeValueScalar`, `Node<Client>::writeValue`,
-    `services::write`, `services::writeAttribute<Client>`);
+    coercion they share, and the `open62541pp` functions they reach
+    (`Node<Client>::writeValue`, `services::write`,
+    `services::writeAttribute<Client>`);
   - the entry point that issues a Part 9 condition method,
     `OpcuaClient::call_condition_method`;
   - open62541's own `UA_Client_write*` / `UA_Server_write*` primitives, dropped
@@ -192,7 +192,7 @@ A write-capable build restores everything above; nothing else differs.
 | GET | `/apps/{id}/x-plc-data` | All OPC-UA values for entity (with units, types, timestamps) |
 | GET | `/apps/{id}/x-plc-data/{name}` | Single data point value |
 | POST | `/apps/{id}/x-plc-operations/set_{name}` | Write value to PLC (`{"value": 75.0}`) - write-capable build only; not registered otherwise |
-| GET | `/components/{id}/x-plc-status` | Connection state, poll stats, active alarms, and `write_capable` - the write surface of the plugin object itself |
+| GET | `/components/{id}/x-plc-status` | Connection state, poll stats, active alarms, and `write_capable` - the write surface of the plugin object itself. Served for the plugin's own component only. Any other component answers 404 `resource-not-found` |
 
 ### Standard SOVD (provided by gateway)
 
@@ -240,7 +240,8 @@ GET /api/v1/apps/tank_process/data
 While the link is down the poller keeps the last values and does not touch the
 snapshot time, so `connected` is `false` and `timestamp` is the time of the last
 poll or data change before the poller saw the link down. A freeze frame of a loss-of-comms fault carries both as
-`connected` and `source_timestamp`.
+`connected` and `source_timestamp`, and a fault-trigger rule on these values holds its state while `connected` is
+`false`.
 
 **Write to PLC:**
 ```text
@@ -292,6 +293,14 @@ waits for a connect in progress to answer.
 build, `true` only in one built with `-DMEDKIT_OPCUA_READ_ONLY=OFF`. An absent
 `x-plc-operations` capability alone does not say this, because a write-capable
 build whose node map marks nothing writable shows the same absence.
+
+The status describes the plugin's own OPC UA session, so it is served only under
+the component the plugin introspects (`openplc_runtime` above). When the plugin
+re-derives its component id from the device, the id `/components` still lists
+keeps answering until the next discovery refresh lists the new one. Any other
+component in the gateway, for example one another plugin introspects, answers
+404 `resource-not-found`, the same answer the data route gives an entity with no
+mapped points.
 
 ## Finding Node IDs on your PLC
 
@@ -345,7 +354,7 @@ nodes:
                                   # the default read-only build (one startup
                                   # warning, the point stays read-only).
     min_value: 0.0                # Optional: range validation for writes
-    max_value: 100.0
+    max_value: 100.0              # Either limit can be set alone
     alarm:                        # Optional: numeric threshold -> SOVD fault
       fault_code: PLC_LOW_LEVEL
       severity: WARNING
@@ -504,13 +513,14 @@ nodes:
 # is not listed in `active_alarms` on `x-plc-status`. Out-of-range values are
 # clamped with a warning.
 #
-# Fault codes must be globally unique across ALL fault sources - every `alarm` /
-# `status_bits` / `fault_enum` entry AND every `event_alarms` entry (including
-# each of its `mappings[].fault_code`) - regardless of which entity owns them. The fault manager keys and clears faults by
-# fault_code alone, so a code reused on two sources (even on different entities,
-# even one polled and one event-driven) would flap raise/clear or clear the other
-# source's fault. The loader rejects the whole file at load with an actionable
-# error naming both sources.
+# Fault codes must be unique across ALL fault sources in this file - every
+# `alarm` / `status_bits` / `fault_enum` entry AND every `event_alarms` entry
+# (including each of its `mappings[].fault_code`) - regardless of which entity
+# owns them. The reason is this plugin's own shared `FaultTransitionTracker`,
+# which is keyed by fault_code alone: two sources emitting one code would
+# alternately raise and clear it every cycle, before either report is sent. The
+# loader rejects the whole file at load with an actionable error naming both
+# sources.
 
 # Native OPC-UA AlarmConditionType events (issue #386). Subscribes to alarms
 # defined inside the PLC (Siemens Program_Alarm / ProDiag, Beckhoff TF6100,
@@ -771,9 +781,9 @@ no node-map file required.
   SourceNode + EventType + Message. The SourceNode is folded into every tier so
   two distinct conditions sharing a ConditionName/SourceName but sitting on
   different sources (e.g. two identical FB instances each raising
-  "Overpressure") never collapse onto one code - the fault manager keys/clears
-  by code alone, so a collision would let one condition's clear wipe the
-  other's still-active fault. Message is NOT folded into the slug tiers, so a
+  "Overpressure") never collapse onto one code - the shared transition tracker
+  is keyed by code alone, so a collision would flap raise/clear between the two
+  conditions every cycle. Message is NOT folded into the slug tiers, so a
   condition whose Message differs between its active and inactive notifications
   still maps to one code. The hash tier additionally folds in the Message
   deliberately - a real Siemens S7-1500 multiplexes every `Program_Alarm` of
@@ -838,12 +848,14 @@ ros2_medkit_gateway:
 | `auto_browse` | `false` | Boolean or object; recursively discover the SOVD tree from the live address space instead of (or in addition to) `node_map_path` - see above |
 | `auto_alarms` | `false` | Boolean or object; subscribe a server EventNotifier and auto-derive a fault per AlarmCondition with no per-alarm `event_alarms` mapping - the zero-config native A&C surface (see above) |
 | `poll_interval_ms` | `1000` | Polling interval in ms (clamped to [100, 60000]) |
+| `reconnect_interval_ms` | `5000` | Wait after the first failed connect while the server is down. Each further failure doubles it, up to 60 s, or up to the discovery `interval_s` while discovery re-scans, but never below this value (out of range [100, 60000] ms or not an integer is refused with a warning and the default is kept) |
+| `connectivity_check_interval_ms` | `1000` | Interval between background connectivity checks (async `Read` of `ServerStatus.State`) while data or event subscriptions are active, so a frozen server whose TCP socket stays open is detected; `0` disables the check. Each check waits the client timeout (5 s), so a freeze shows up after roughly `connectivity_check_interval_ms` + 5 s (`0` or an integer in [100, 60000] ms; any other value is refused with a warning and the previous value is kept) |
 | `prefer_subscriptions` | `false` | Use OPC-UA subscriptions instead of polling |
 | `subscription_interval_ms` | `500` | Publishing interval for OPC-UA subscriptions when `prefer_subscriptions: true`. Between two polls the client is also iterated at this interval (at least 20 ms apart, at most once per poll), so changes arrive at this cadence and not once per `poll_interval_ms`. Before the plugin creates its data subscription, at start and after every reconnect, it reads every subscribed point once, so values are served as soon as the session is up. No subscription exists during the read, so no publish can carry a newer value. For `raise_after_*` the read counts as a data change |
 | `condition_replay_strategy` | `auto` | Active-condition replay on reconnect: `method`, `read`, `auto`, `off` (see below) |
 | `require_confirm_for_clear` | `true` | Require both Acknowledge AND Confirm before a native alarm auto-clears. Set `false` for Confirm-less servers (e.g. Siemens S7-1500) so alarms clear on Acknowledge alone (see below) |
 | `comms_lost_fault_enabled` | `true` | Raise a component-scoped `PLC_COMMS_LOST` fault when the connection stays down, and clear it on every successful connect (issue #496) |
-| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
+| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised, checked at each reconnect attempt, so a long `reconnect_interval_ms` delays the raise (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
 | `comms_lost_severity` | `ERROR` | SOVD severity bucket for the `PLC_COMMS_LOST` fault |
 | `fault_service_timeout_ms` | `5000` | How long a fault-store read may stay outstanding before the `PLC_COMMS_LOST` decision is owed again (out of range [100, 600000] ms is refused with a warning and the previous value is kept) |
 | `discovery.enabled` | `false` | Opt-in read-only PLC network discovery (auto endpoint). See below |
@@ -935,8 +947,9 @@ How it works:
    adopts the server it is **bound** to at whatever address it now answers on,
    logging the swap at INFO. The re-scan is consulted once per reconnect attempt, and those are
    spaced by an exponential backoff, so the backoff ceiling is capped at
-   `interval_s` while discovery is re-scanning, which is what makes the stated
-   cadence the real one: uncapped it would be `max(interval_s, backoff)`. This
+   `interval_s` while discovery is re-scanning (or at `reconnect_interval_ms`
+   if that is larger), which is what makes the stated cadence the real one:
+   uncapped it would be `max(interval_s, backoff)`. This
    covers the common race where the gateway and the PLC boot together: the
    startup scan finds nothing because the PLC is still coming up, and without a
    re-scan the plugin would retry the fallback endpoint until someone restarted
@@ -1163,8 +1176,9 @@ the plugin raises one component-scoped `PLC_COMMS_LOST` fault (a shorter blip
 during a normal reconnect does not flap it).
 
 Every successful connect - the initial one and every later reconnect - puts a
-decision about the standing `PLC_COMMS_LOST` on the poll thread. The fault
-manager keys faults by fault code and persists them, which cuts both ways: a
+decision about the standing `PLC_COMMS_LOST` on the poll thread. By default the
+fault manager keeps one record of `PLC_COMMS_LOST` for all sources (owner `*`)
+and persists it, which cuts both ways: a
 fault raised before a gateway restart is still standing while the new process
 has no memory of it, so the decision cannot rest on this process's own memory;
 and a gateway that also loads another field-bus bridge shares the one
@@ -1181,10 +1195,21 @@ that never reached its PLC: it reported under the stand-in of the configured
 `endpoint_url`, or of the client default `opc.tcp://localhost:4840` when
 discovery had found nothing, and the next process derives the same id from the
 same configuration. A PLC that changed address between the two processes is not
-covered: that row is cleared by an operator. `ClearFault` carries no source and clears the whole
-row, so a fault whose sources include a foreign one is left standing and the
-decision is logged at INFO. A `PLC_COMMS_LOST` that two bridges raised is cleared
-by an operator; the fault manager has no per-source de-assert.
+covered: that row is cleared by an operator. On a shared record the clear ends
+the record for every source, so a fault whose sources include a foreign one is
+left standing and the decision is logged at INFO; a shared `PLC_COMMS_LOST` that
+two bridges raised is cleared by an operator.
+
+The probe (`GetFault`) and the clear (`ClearFault`) carry a `source_id`: the
+component id this process raised the fault under, or its current component id
+when it raised none. The raise can be under the `opcua-<host>` stand-in, and the
+first connect renames the component to its nameplate id, so the record is
+addressed by the id it was raised under. With `PLC_COMMS_LOST` configured
+`per_source: true` in the fault manager, each bridge has its own record, and the
+probe and the clear reach only this bridge's record; another bridge's outage is
+not touched. A record raised under a stand-in by an earlier process is still
+probed under the current id, so for a `per_source` code that record is left to
+an operator.
 
 The decision is driven from the poll thread and only while the session is up, so
 a clear is never sent against a link that is down; an answer that arrives after
@@ -1479,10 +1504,12 @@ GET /api/v1/apps/tank_process/faults
 ```
 
 When the value returns below threshold, the plugin calls the fault manager's
-`~/clear_fault` service (`/fault_manager/clear_fault`) for that fault code. That
-is the same service an operator's
-`DELETE /api/v1/apps/{app_id}/faults/{fault_code}` ends up calling, so a device
-de-assert is a clear like any other. It drops the fault's value snapshots unless
+`~/clear_fault` service (`/fault_manager/clear_fault`) for that fault code and
+the entity that reported it, which together address one record. That is the same
+service an operator's `DELETE /api/v1/apps/{app_id}/faults/{fault_code}` ends up
+calling, so a device de-assert is a clear like any other. That REST route reaches the plugin
+through `FaultProvider::clear_fault_record` with the owner the gateway resolved, so on a
+component route the clear names the hosted app that reported the record. It drops the fault's value snapshots unless
 `snapshots.retain_on_clear` is set, and its rosbag recording unless
 `snapshots.rosbag.auto_cleanup` is off or `snapshots.rosbag.max_bags_per_fault`
 keeps a history.

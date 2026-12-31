@@ -37,13 +37,18 @@ from ros2_medkit_test_utils.constants import (
     DEFAULT_DOMAIN_ID,
     get_time_scale,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.graph_fixtures import (
     fixture_path,
     LeftoverNode,
     observed_enclaves,
     split_fqn,
     stop_process,
+    wait_departed,
+    wait_marker_listed,
     wait_observed,
+    wait_participant_listed,
+    wait_running,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
 
@@ -51,8 +56,9 @@ TIME_SCALE = get_time_scale()
 
 REFRESH_INTERVAL_MS = 500
 REFRESH_DEBOUNCE_MS = 500
-# How long a claim is watched: three refreshes. An observation window, so not scaled.
-OBSERVE_SEC = 3 * REFRESH_INTERVAL_MS / 1000.0
+# A claim is watched until this many refresh passes ended after the watch began, none
+# pending (GET /health discovery.refresh), not for a fixed time.
+OBSERVE_PASSES = 3
 INJECTION_TIMEOUT_SEC = 45.0 * TIME_SCALE
 APPEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
 PROCESS_EXIT_TIMEOUT_SEC = 30.0 * TIME_SCALE
@@ -77,6 +83,7 @@ LATE_FQN = '/leftover_cap_live/late'
 
 def generate_test_description():
     gateway_node = create_gateway_node(
+        refresh_log=True,
         extra_params={
             'refresh_interval_ms': REFRESH_INTERVAL_MS,
             'discovery.refresh_debounce_ms': REFRESH_DEBOUNCE_MS,
@@ -142,11 +149,9 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
             time.sleep(interval)
         return None
 
-    def _observe(self, check, interval=0.5):
-        deadline = time.monotonic() + OBSERVE_SEC
-        while time.monotonic() < deadline:
-            check(self._app_ids())
-            time.sleep(interval)
+    def _observe(self, proc_output, gateway_node, check):
+        wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL, OBSERVE_PASSES,
+                            check=lambda: check(self._app_ids()))
 
     def _leftover(self, fqn, delay_sec, announce=0):
         leftover = LeftoverNode(fqn, delay_sec, announce=announce, env=_fixture_env())
@@ -177,6 +182,11 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
 
     def test_more_nodes_than_discovery_remembers(self, proc_output, gateway_node):
         cap = self._leftover(CAP_FQN, PUBLISH_ON_COMMAND_DELAY_SEC, announce=ANNOUNCED)
+        # Announce after this process's graph lists the node's last endpoint, else the
+        # participant's last own sample can arrive after the announce and replace it.
+        self.assertTrue(wait_marker_listed(self.observer, CAP_FQN, APPEAR_TIMEOUT_SEC),
+                        'the test process graph never listed the leftover marker before the '
+                        'announce')
         self.assertTrue(cap.announce_nodes(INJECTION_TIMEOUT_SEC), cap.output())
         cap_fqns = [CAP_FQN] + cap.announced_fqns()
         cap_ids = {split_fqn(fqn)[0] for fqn in cap_fqns}
@@ -199,11 +209,25 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
             f'the leftover of {DEPART_FQN} is listed next to {len(cap_ids)} running nodes')
 
         # Every announced node departs with no entry of it left, then leaves a leftover.
+        # Else wait_departed() could not tell the participant left from never seen.
+        self.assertTrue(wait_participant_listed(self.observer, cap.participant_gid,
+                                                APPEAR_TIMEOUT_SEC),
+                        'the test process graph never saw the fixture participant')
+        # The announce sample can reach this process after the gateway. Arriving after the
+        # departure, it would leave every announced node listed here, and wait_departed()
+        # below would fail.
+        self.assertEqual(wait_running(self.observer, cap_fqns, APPEAR_TIMEOUT_SEC), [],
+                         'the test process graph never listed these nodes running')
         cap.leave()
         self.assertIsNotNone(
             self._wait_ids(lambda ids: not (ids & cap_ids),
                            LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC),
             'the announced nodes left, but GET /apps kept listing some of them')
+        still_listed = wait_departed(self.observer, cap_fqns, PROCESS_EXIT_TIMEOUT_SEC,
+                                     cap.participant_gid)
+        self.assertEqual(
+            still_listed, [], 'the test process graph still lists these nodes after they left, '
+            'so a late sample sent now could be dropped with the departure')
         cap.publish()
         namespace = split_fqn(CAP_FQN)[1]
 
@@ -234,7 +258,7 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
             self.assertEqual(len(ids & cap_ids), listed_count)
             self.assertNotIn(depart_id, ids, f'the leftover of {DEPART_FQN} is listed')
 
-        self._observe(cap_check)
+        self._observe(proc_output, gateway_node, cap_check)
         self.assertEqual(
             self._wait_warned(proc_output, gateway_node, cap_fqns, CAPACITY - 1), CAPACITY - 1)
 
@@ -269,7 +293,7 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
                 'an older leftover was listed in place of the name no entry listed')
             self.assertNotIn(depart_id, ids, f'the leftover of {DEPART_FQN} is listed')
 
-        self._observe(recent_check)
+        self._observe(proc_output, gateway_node, recent_check)
         self.assertEqual(self._warned(proc_output, gateway_node, [RECENT_FQN]), 0)
 
         name, namespace = split_fqn(LATE_FQN)

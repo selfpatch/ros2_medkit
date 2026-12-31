@@ -25,7 +25,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -78,13 +78,13 @@ def generate_test_description():
     peer = create_gateway_node(
         name='peer_gateway_node', port=PEER_PORT,
         extra_env={'ROS_DOMAIN_ID': str(PEER_DOMAIN_ID)})
-    nodes = TimerAction(period=2.0, actions=[_camera('/', peer_env), _camera('/_ops', peer_env)])
     return (
         LaunchDescription([
             SetEnvironmentVariable('ROS_DOMAIN_ID', str(AGGREGATOR_DOMAIN_ID)),
             aggregator,
             peer,
-            nodes,
+            _camera('/', peer_env),
+            _camera('/_ops', peer_env),
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': aggregator, 'peer_gateway': peer},

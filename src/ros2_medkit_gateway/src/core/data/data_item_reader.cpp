@@ -52,13 +52,14 @@ std::string to_full_topic_path(const std::string & topic_name) {
 
 tl::expected<dto::DataValue, ErrorInfo> read_plugin_data_item(PluginManager * plugins, SovdEntityType entity_type,
                                                               const std::string & entity_id,
-                                                              const std::string & topic_name) {
+                                                              const std::string & topic_name,
+                                                              const CallerIdentity * caller) {
   const log::Logger logger("rest_server");
   auto * data_prov = plugins ? plugins->get_data_provider_for_entity(entity_type, entity_id) : nullptr;
   if (data_prov == nullptr) {
     // Same x-plc-data route fallback as the data list, single-item form.
     if (auto via_route =
-            plugins ? plugins->fetch_entity_data_via_route(entity_type, entity_id, topic_name) : std::nullopt) {
+            plugins ? plugins->fetch_entity_data_via_route(entity_type, entity_id, topic_name, caller) : std::nullopt) {
       return dto::DataValue{std::move(*via_route)};
     }
     return tl::make_unexpected(

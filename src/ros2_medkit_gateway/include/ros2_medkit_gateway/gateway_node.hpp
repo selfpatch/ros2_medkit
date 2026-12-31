@@ -30,6 +30,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/aggregation_host.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
@@ -203,9 +204,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void set_topic_data_provider(std::shared_ptr<TopicDataProvider> provider);
 
   /// @return Non-owning pointer to the currently attached TopicDataProvider,
-  ///         or nullptr when no provider has been wired up yet.
+  ///         or nullptr when no provider has been wired up yet. HTTP workers
+  ///         call this while main() attaches the provider, so it reads the
+  ///         DataAccessManager's atomic copy, never topic_data_provider_.
   TopicDataProvider * get_topic_data_provider() const {
-    return topic_data_provider_.get();
+    return data_access_mgr_ ? data_access_mgr_->get_topic_data_provider() : nullptr;
   }
 
   /**
@@ -317,6 +320,12 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   void stop_rest_server();
 
+  /// The gateway's timer callbacks running now; main.cpp names them when executor.spin() does not
+  /// return after a shutdown.
+  const CallbackActivity & callback_activity() const {
+    return callback_activity_;
+  }
+
   /**
    * @brief Wire the config-less threshold-rule (fault-trigger) engine and its
    *        evaluation loop. Call once after plugins are loaded (main.cpp).
@@ -326,7 +335,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
 
   /**
    * @brief Get the config-less fault-trigger (threshold-rule) engine.
-   * @return Raw pointer, or nullptr when disabled / no plugins loaded
+   * @return Raw pointer, or nullptr when disabled / no plugins loaded, and
+   *         also before init_fault_trigger_engine() has run: the REST server
+   *         already serves requests from inside the constructor.
    */
   FaultTriggerEngine * get_fault_trigger_engine() const;
 
@@ -371,6 +382,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    * @return Raw pointer to AggregationManager (valid for lifetime of GatewayNode), or nullptr if disabled
    */
   AggregationManager * get_aggregation_manager() const;
+
+  /// The port the REST API listens on: server.port, or the port the kernel picked when server.port is 0.
+  int bound_port() const;
 
   /**
    * @brief Handle a plugin's `PluginContext::notify_entities_changed` request.
@@ -417,7 +431,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void stop_discovery_refresh_for_testing();
 
  private:
+  /// One refresh pass, counted in GET /health's discovery.refresh.
   void refresh_cache();
+  void refresh_cache_pass();
+  /// Binds the REST API socket; throws when it cannot.
+  void bind_rest_server();
   void start_rest_server();
 
   /// Opens the store at `entity_freeze_frame.storage.path`, else `entity_freeze_frames.db`
@@ -439,6 +457,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   /// Refuses runtime writes to the auth parameters; installed by
   /// apply_effective_auth_parameters.
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr auth_parameter_guard_;
+
+  // Declared before the timers, so it outlives every callback that marks itself in it.
+  CallbackActivity callback_activity_;
 
   // Configuration parameters
   std::string server_host_;
@@ -528,11 +549,19 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::unique_ptr<TriggerFaultSubscriber> trigger_fault_subscriber_;
   // Zero-config freeze-frames for plugin-backed entities (nullptr when disabled)
   std::unique_ptr<EntityFreezeFrameCapture> entity_freeze_frame_capture_;
+  // The capture as HTTP worker threads read it. init_entity_freeze_frame_capture()
+  // runs on the main thread after the REST server is up, so the fault handlers
+  // read this atomic, never entity_freeze_frame_capture_ itself.
+  std::atomic<EntityFreezeFrameCapture *> entity_freeze_frame_capture_ptr_{nullptr};
   // Destroyed after rest_server_, whose SSE fault handler holds a subscription to it.
   std::unique_ptr<Ros2FaultEventSource> fault_event_source_;
   // Threshold-rule engine and its evaluation loop. Reset in ~GatewayNode
   // BEFORE plugin/fault shutdown.
   std::unique_ptr<FaultTriggerHost> fault_trigger_host_;
+  // The engine as HTTP worker threads read it. init_fault_trigger_engine()
+  // runs on the main thread after the REST server is up, so the handlers read
+  // this atomic, never fault_trigger_host_ itself.
+  std::atomic<FaultTriggerEngine *> fault_trigger_engine_{nullptr};
   std::unique_ptr<TriggerTopicSubscriber> trigger_topic_subscriber_;
   // Adapter routing manager-side subscribe() calls onto trigger_topic_subscriber_.
   std::shared_ptr<ros2::Ros2TopicSubscriptionTransport> trigger_topic_transport_;
@@ -588,6 +617,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::atomic<bool> graph_dirty_{false};
   // Explicit value: GCC 8 deletes the default constructor of std::atomic<time_point>.
   std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{std::chrono::steady_clock::time_point{}};
+  // Logs one DEBUG line per refresh pass with its number. Tests enable only this
+  // logger (`--log-level <node>.refresh:=debug`) and wait for the line.
+  rclcpp::Logger refresh_logger_ = get_logger().get_child("refresh");
 
   // Serializes `refresh_cache()` across the refresh timer, plugin
   // `notify_entities_changed` calls and any other caller. Required because

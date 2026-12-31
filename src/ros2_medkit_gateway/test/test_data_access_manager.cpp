@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
@@ -256,6 +257,28 @@ TEST_F(DataAccessManagerWithPublisherTest, set_topic_data_provider_nullptr_detac
   // Re-attach must succeed without crashing.
   data_manager_->set_topic_data_provider(topic_data_provider_.get());
   EXPECT_EQ(data_manager_->get_topic_data_provider(), topic_data_provider_.get());
+}
+
+// main() attaches the provider while HTTP workers already read it. Under TSan a
+// plain pointer here is reported as a data race on every run; the window itself
+// does not need to be hit.
+TEST_F(DataAccessManagerWithPublisherTest, attach_while_another_thread_reads) {
+  data_manager_->set_topic_data_provider(nullptr);
+  std::atomic<bool> reader_started{false};
+  TopicDataProvider * seen = nullptr;
+  std::thread reader([&] {
+    reader_started.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (seen == nullptr && std::chrono::steady_clock::now() < deadline) {
+      seen = data_manager_->get_topic_data_provider();
+    }
+  });
+  while (!reader_started.load()) {
+    std::this_thread::yield();
+  }
+  data_manager_->set_topic_data_provider(topic_data_provider_.get());
+  reader.join();
+  EXPECT_EQ(seen, topic_data_provider_.get());
 }
 
 // =============================================================================

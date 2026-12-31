@@ -74,6 +74,7 @@ struct RouteGate {
   std::function<bool()> available;
   /// Returned when `available()` is false.
   ErrorInfo unavailable;
+  std::optional<unsigned int> retry_after_seconds;
 };
 
 /// Shared handle to a route's gate. An empty optional means "no gate". Held by
@@ -394,7 +395,9 @@ class RouteEntry {
   /// The status is declared via `errors()`, which means a sub-400
   /// `unavailable.http_status` is rejected and surfaced by
   /// `validate_completeness()` rather than silently published.
-  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable);
+  /// Set Retry-After on the unavailable response when a retry interval is supplied.
+  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable,
+                        std::optional<unsigned int> retry_after_seconds = std::nullopt);
 
   /// Hide this route from the OpenAPI spec output.
   /// The route is still registered with cpp-httplib and serves HTTP requests,

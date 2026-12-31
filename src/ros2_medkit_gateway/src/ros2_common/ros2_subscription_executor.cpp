@@ -54,8 +54,10 @@ Ros2SubscriptionExecutor::Ros2SubscriptionExecutor(const std::shared_ptr<rclcpp:
       std::make_unique<rclcpp::executors::SingleThreadedExecutor>(executor_options_for(*subscription_node_));
   sub_executor_->add_node(subscription_node_);
 
-  // Graph event - public rclcpp API, stable across distros.
-  graph_event_ = subscription_node_->get_graph_event();
+  // Nodes in one context can share a graph guard condition, so only the
+  // first node may be notified. Register on the gateway alongside discovery:
+  // rclcpp sets both events and each poller clears only its own (#957).
+  graph_event_ = gateway_node->get_graph_event();
 
   worker_alive_.store(true);
   worker_ = std::thread([this] {

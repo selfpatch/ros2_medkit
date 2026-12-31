@@ -36,7 +36,8 @@ generically, by observing the goal-status topic.
   name is not discovered yet, the first report waits up to 5 s and then falls
   back to the action name. When a second publisher is on the status topic, the
   first report uses the action name at once, and keeps it if one of them
-  leaves.
+  leaves. A watch thread records that second publisher when the graph changes,
+  so a message the executor takes after the sender left still counts.
 
 ## Per-action state, not per-goal
 

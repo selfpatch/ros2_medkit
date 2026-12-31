@@ -16,7 +16,62 @@ For production deployments, you should enable authentication to:
 
 - Control who can access the API
 - Limit write operations to authorized users
-- Audit API access
+- Attribute API requests to verified callers when request auditing is enabled
+
+Gateway Request Auditing
+------------------------
+
+Request auditing is independent of authentication and is off by default.
+To enable it, add these parameters under the gateway node's
+``ros__parameters`` in its YAML file and restart the gateway:
+
+.. code-block:: yaml
+
+   audit:
+     enabled: true
+     record_for: write
+     exclude_paths: ["/api/v1/health", "/api/v1/docs", "/api/v1/**/docs"]
+
+``record_for`` accepts ``none``, ``write`` (the default, covering POST, PUT, PATCH
+and DELETE), and ``all``. Exclusions match the request path exactly or with
+``*`` for one path segment and ``**`` across segments. The default exclusion
+list is empty. Exclusions and audit modes have no effect on access control.
+
+The ``request_audit`` ROS logger emits one JSON entry at INFO for each selected
+response. Entries include the method, path and final HTTP status, including
+rejections. The ``response_time_unix_ms`` field stores milliseconds since the
+Unix epoch at response time, so fault codes and timestamps can correlate gateway
+events with fault-manager transitions even when the background writer is delayed.
+Entries include the subject (``sub``) and role when an access token verifies the
+caller. The OAuth authorize, refresh, and revoke entries omit these fields
+because those operations authenticate via client credentials. Handlers and plugins
+can read verified bearer identities through their request's ``caller()`` accessor.
+Entries omit headers, query strings and request bodies. Fault clears include
+``cleared_fault_codes`` for clears confirmed by the fault service and any
+``auto_cleared_codes`` reported by the fault service or plugin provider.
+
+The background writer queues up to 1024 entries and has an 8 MiB retained
+entry-memory budget by default, including the entry being written. If either
+limit would be exceeded, the writer drops the entire new entry, including
+any fault cascade. The HTTP response is unaffected.
+
+The full ``GET /api/v1/health`` response includes live ``x-medkit-audit``
+statistics when auditing is enabled and ``record_for`` is ``write`` or ``all``.
+The ``dropped`` counter tracks losses the gateway observes since startup.
+Requests excluded by audit mode or path leave the counter unchanged.
+If the gateway fails to evaluate a filter, prepare an entry, or enqueue it,
+only ``dropped`` increases. This includes drops due to queue or size limits.
+If the sink rejects an entry or throws an exception, the counter increments
+and ``healthy`` changes from true to false until restart. The default sink
+rejects each selected entry when the ``request_audit`` ROS logger filters INFO.
+Once it hands an entry to ROS, the gateway cannot detect a later output
+failure, such as a failed write to stderr.
+
+The gateway applies the health route's authorization policy when serving
+these statistics. Anonymous requests to an explicitly public health route
+receive the reduced health representation, including the headers derived
+from it for HEAD. At shutdown the writer drains the queue and reports any
+observed losses through the ``rest_server`` logger.
 
 Environment Variables
 ---------------------

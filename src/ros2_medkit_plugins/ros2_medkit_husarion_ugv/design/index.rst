@@ -143,7 +143,7 @@ while the battery health is ``UNKNOWN``. Debounce,
 confirmation, healing, deduplication and the acknowledge cycle belong to the
 fault manager; delivery retries and local filtering belong to the reporter. The
 fault code carries the driver (``FRONT_DRIVER_OVERHEAT``), because the fault manager
-keeps one record per code. ``source_id`` is the id of the component that failed, so
+keeps one record per code unless the code is set ``per_source``. ``source_id`` is the id of the component that failed, so
 a fault is listed under ``GET /api/v1/components/{id}/faults`` of that component.
 
 A flag that changes is reported at once, at most once per flag and report

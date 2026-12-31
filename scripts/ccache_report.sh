@@ -128,7 +128,7 @@ fi
 # flag, in which case the next run recovers on its own.
 if [ "$total" -gt 0 ] && [ "$cleanups" -gt 0 ] && [ "$fill" -ge "$FULL_PCT" ] &&
    [ "$hit_rate" -lt "$HIT_FLOOR" ]; then
-  echo "::warning title=ccache is full of another build's objects::$LABEL is ${fill}% full (${size_gib} GiB of ${max_size}) yet served only ${hit_rate}% of ${total} calls, and ran $cleanups cleanup(s) making room. A cache that is both full and useless was filled by something else: check that this job's restore-keys prefix cannot match another job's cache."
+  echo "::warning title=ccache is smaller than one build::$LABEL is ${fill}% full (${size_gib} GiB of ${max_size}), served only ${hit_rate}% of ${total} calls, and ran $cleanups cleanup(s) making room. A full cache with few hits is evicting objects this same build needs before it reuses them: the build's set is larger than CCACHE_MAXSIZE. Raise the cap above one build's set."
 elif [ "$total" -gt 0 ] && [ "$cleanups" -gt 0 ] && [ "$fill" -ge "$FULL_PCT" ]; then
   echo "::warning title=ccache evicted during the build::$LABEL ran $cleanups cleanup(s) while ${fill}% full (${size_gib} GiB of ${max_size}). The cache is discarding objects this same build produced, so CCACHE_MAXSIZE is too small for it or the Actions cache quota is evicting the entry."
 elif [ "$total" -gt 0 ] && [ "$hit_rate" -lt "$HIT_FLOOR" ]; then

@@ -142,6 +142,10 @@ def publish_domain(marker):
     )
 
 
+# What hold_domains prints once a wrapper found the band full and waits.
+WAITING_LINE = b'waits for the band to free up'
+
+
 def wait_until(predicate, timeout, interval=0.05):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -317,6 +321,32 @@ def test_a_machine_that_will_not_report_its_range_is_refused_by_the_wrapper(tmp_
     assert medkit_domain.EPHEMERAL_RANGE_ENV in result.stderr
 
 
+def wait_for_waiters(procs, count, timeout):
+    """Block until *count* of the wrappers in *procs* say they wait for the band.
+
+    hold_domains prints this line on stdout once, on its first refused attempt,
+    so a wrapper that printed it found the band full. Reads each stdout pipe as
+    it fills, with one deadline for all. Returns whether *count* printed it.
+    """
+    deadline = time.monotonic() + timeout
+    pipes = {proc.stdout.fileno(): b'' for proc in procs}
+    waiting = set()
+    while len(waiting) < count and pipes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select(list(pipes), [], [], remaining)
+        for fd in ready:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                del pipes[fd]
+                continue
+            pipes[fd] += chunk
+            if WAITING_LINE in pipes[fd]:
+                waiting.add(fd)
+    return len(waiting) >= count
+
+
 def test_more_holders_than_free_domains_wait_and_are_served_as_domains_free_up(tmp_path):
     # A band of four domains this process has proved it can hold, two of them
     # handed back. Four wrappers ask for one each: two must run, two must wait.
@@ -355,7 +385,9 @@ def test_more_holders_than_free_domains_wait_and_are_served_as_domains_free_up(t
                 return sum(1 for marker in started if marker.exists()) == 2
 
             assert wait_until(two_running, 60), 'the two free domains were not taken'
-            time.sleep(2.0)
+            assert wait_for_waiters(procs, 2, 60), (
+                'the other two wrappers never found the band full'
+            )
             running = [marker for marker in started if marker.exists()]
             assert len(running) == 2, 'a third holder got a domain that was not free'
             assert sorted(int(marker.read_text()) for marker in running) == free
@@ -440,7 +472,7 @@ def test_more_wrappers_than_the_band_has_domains(tmp_path):
                             sys.executable, EXEC_WRAPPER, '--wait-timeout', '120', '--',
                             '/bin/sh', '-c', script,
                         ],
-                        stdout=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
                         env=dict(os.environ, **{medkit_domain.BAND_ENV: band.spec}),
@@ -453,7 +485,9 @@ def test_more_wrappers_than_the_band_has_domains(tmp_path):
             assert wait_until(lambda: running() == band_size, 120), (
                 f'only {running()} of {band_size} domains were taken'
             )
-            time.sleep(3.0)
+            assert wait_for_waiters(procs, excess, 120), (
+                f'not all {excess} excess wrappers found the band full'
+            )
             assert running() == band_size, (
                 f'{running()} wrappers hold a domain at once, but the band has only '
                 f'{band_size}; the excess did not wait'

@@ -19,7 +19,9 @@ BulkData
    The endpoint shall list all bulk-data items available in the addressed bulk-data category on the entity.
 
    Returns BulkDataDescriptor array with id, name, mimetype, size, creation_date fields.
-   Includes ``x-medkit`` extensions with fault_code, duration_sec, format.
+   For ``rosbags``, includes ``x-medkit`` extensions with fault_codes, duration_sec, format,
+   recording_id, priority, the recording's retention priority, and deletable, true when every
+   fault linked to the recording is CLEARED or HEALED.
 
 .. req:: GET /{entity}/bulk-data/{category}/{bulk-data-id}
    :id: REQ_INTEROP_073
@@ -42,7 +44,7 @@ BulkData
 
    Accepts multipart/form-data with a required ``file`` field and optional ``description``
    and ``metadata`` fields. Returns 201 Created with a Location header pointing to the new
-   resource. Supported for components and apps. The ``rosbags`` category is read-only.
+   resource. Supported for components and apps. The ``rosbags`` category does not accept uploads.
 
 .. req:: DELETE /{entity}/bulk-data/{category}/{bulk-data-id}
    :id: REQ_INTEROP_075
@@ -53,4 +55,7 @@ BulkData
    The endpoint shall delete the addressed bulk-data item from the entity, if permitted.
 
    Returns 204 No Content on success. Supported for components and apps.
-   The ``rosbags`` category is managed by the fault manager and cannot be deleted.
+   In the ``rosbags`` category the item is one recording: every file of it, its directory and
+   every row linking a fault to it go once every linked fault is CLEARED or HEALED (204), 409
+   while a linked fault is active, 404 for an id that is not a recording in the entity's scope,
+   503 when the fault manager cannot answer or holds the recording but cannot look up its directory.

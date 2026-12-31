@@ -30,7 +30,6 @@ Tests verify:
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -64,14 +63,9 @@ def generate_test_description():
         },
     )
 
-    delayed_test = TimerAction(
-        period=2.0,
-        actions=[launch_testing.actions.ReadyToTest()],
-    )
-
     return LaunchDescription([
         gateway_node,
-        delayed_test,
+        launch_testing.actions.ReadyToTest(),
     ])
 
 

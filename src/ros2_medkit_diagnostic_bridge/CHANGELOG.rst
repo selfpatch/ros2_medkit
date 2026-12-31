@@ -2,6 +2,12 @@
 Changelog for package ros2_medkit_diagnostic_bridge
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.8.0 (2026-12-22)
+------------------
+* Test only: the integration tests wait on signals and have no fixed sleeps (`#954 <https://github.com/selfpatch/ros2_medkit/pull/954>`_)
+* ``package.xml`` declares ``ament_index_python``, ``launch`` and ``launch_ros`` as ``exec_depend``. The launch file of the package uses them (`#979 <https://github.com/selfpatch/ros2_medkit/pull/979>`_)
+* Contributors: @ahmedsleem109, @bburda
+
 0.7.2 (2026-11-19)
 ------------------
 * No changes. Version aligned with the rest of the stack

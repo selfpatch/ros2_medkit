@@ -20,7 +20,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -82,10 +81,7 @@ def generate_test_description():
     return LaunchDescription([
         gateway_no_plugin,
         gateway_with_plugin,
-        TimerAction(
-            period=2.0,
-            actions=[launch_testing.actions.ReadyToTest()],
-        ),
+        launch_testing.actions.ReadyToTest(),
     ])
 
 

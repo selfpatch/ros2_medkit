@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -456,9 +457,29 @@ bool PluginManager::has_entity_data_route(SovdEntityType entity_type, const std:
   return false;
 }
 
+std::optional<nlohmann::json> PluginManager::fetch_entity_data_content(SovdEntityType entity_type,
+                                                                       const std::string & entity_id) {
+  // Rationale is on the declaration: provider first, vendor route only when the
+  // owner exposes no provider for this entity.
+  if (auto * data_prov = get_data_provider_for_entity(entity_type, entity_id)) {
+    try {
+      if (auto result = data_prov->list_data(entity_id)) {
+        return std::optional<nlohmann::json>{result->content};
+      }
+    } catch (const std::exception & e) {
+      MEDKIT_LOG_WARN(logger(), "DataProvider threw for entity '%s': %s. Trying its route.", entity_id.c_str(),
+                      e.what());
+    } catch (...) {
+      MEDKIT_LOG_WARN(logger(), "DataProvider threw for entity '%s'. Trying its route.", entity_id.c_str());
+    }
+  }
+  return fetch_entity_data_via_route(entity_type, entity_id);
+}
+
 std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(SovdEntityType entity_type,
                                                                          const std::string & entity_id,
-                                                                         const std::string & item) {
+                                                                         const std::string & item,
+                                                                         const CallerIdentity * caller) {
   if (entity_type != SovdEntityType::APP) {
     return std::nullopt;  // the route is an App's
   }
@@ -516,6 +537,17 @@ std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(SovdEnt
   res.status = 200;  // the server defaults handled routes to 200; send_error overrides
 
   try {
+    auto & context = http::detail::request_context;
+    struct RestoreRequest {
+      const httplib::Request *& binding;
+      const httplib::Request * original;
+      ~RestoreRequest() {
+        binding = original;
+      }
+    } restore_request{context.request, context.request};
+    if (caller && context.caller && caller == &*context.caller) {
+      context.request = &req;
+    }
     PluginRequest plugin_req(&req);
     PluginResponse plugin_res(&res);
     handler(plugin_req, plugin_res);

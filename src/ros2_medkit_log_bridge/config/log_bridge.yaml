@@ -10,7 +10,8 @@ log_bridge:
     code_prefix: "LOG"
     # Put the leading words of the message in the fault code, e.g.
     # LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_<HASH>. Set false for the
-    # <PREFIX>_<NODE>_<HASH> codes of earlier releases.
+    # <PREFIX>_<NODE>_<HASH> code of earlier releases (ASCII messages only; a
+    # namespaced node also needs resolve_namespaced_nodes: false).
     readable_codes: true
     # Originating-node FQN substrings to skip (e.g. noisy debug nodes).
     # Defaults to empty; uncomment with a non-empty list to enable, e.g.:

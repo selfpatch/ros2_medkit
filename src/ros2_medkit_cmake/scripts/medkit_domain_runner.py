@@ -33,6 +33,7 @@ one. Here an inherited ``ROS_DOMAIN_ID`` is replaced, always.
 
 import os
 import sys
+import time
 from xml.sax.saxutils import quoteattr
 
 # ament_cmake_test and medkit_domain are imported inside main(), AFTER the
@@ -85,6 +86,8 @@ def reserve_result_file(result_file):
 
 
 def main(argv=None):
+    # ctest's clock starts with this process, so the deadline does too.
+    started = time.monotonic()
     argv = sys.argv[1:] if argv is None else argv
     # ament_add_test always passes the result file first; guard the index anyway
     # so a malformed invocation reports itself rather than raising IndexError.
@@ -94,6 +97,7 @@ def main(argv=None):
     try:
         import ament_cmake_test
         import medkit_domain
+        import medkit_test_watchdog
     except Exception as error:  # noqa: B902 - any import failure, reported not raised
         print(
             f'[medkit-domain] the domain wrapper could not load what it needs '
@@ -115,7 +119,9 @@ def main(argv=None):
             # A participant killed by the test leaves its shared memory behind.
             with medkit_domain.reclaim_shared_memory_after():
                 with medkit_domain.hold_mdns_port():
-                    return ament_cmake_test.main(argv)
+                    deadline = medkit_test_watchdog.deadline_from_environ()
+                    with medkit_test_watchdog.Watchdog(deadline, started=started):
+                        return ament_cmake_test.main(argv)
     except medkit_domain.DomainAllocationError as error:
         print(f'[medkit-domain] {error}', file=sys.stderr, flush=True)
         return 1

@@ -430,14 +430,15 @@ RouteEntry & RouteEntry::only_status(int code, const std::string & desc) {
   return *this;
 }
 
-RouteEntry & RouteEntry::gated_on(std::function<bool()> available, ErrorInfo unavailable) {
+RouteEntry & RouteEntry::gated_on(std::function<bool()> available, ErrorInfo unavailable,
+                                  std::optional<unsigned int> retry_after_seconds) {
   // Read the status before the move: declaring it is the half of this call the
   // document depends on, and a moved-from ErrorInfo has none.
   const int status = unavailable.http_status;
   // The shared handle is captured by the typed wrapper closure, so assigning
   // through it is what makes a `.gated_on(...)` applied AFTER `reg.get<...>()`
   // reach the already-built handler (same mechanism as `.error_renderer(...)`).
-  *gate_ = RouteGate{std::move(available), std::move(unavailable)};
+  *gate_ = RouteGate{std::move(available), std::move(unavailable), retry_after_seconds};
   // A gate is the only thing that can produce this status on this route, so the
   // route declares it here rather than leaving the document silent about it.
   // Routing it through errors() also means a sub-400 status is rejected and
@@ -559,6 +560,9 @@ bool RouteRegistry::gate_blocked(httplib::Response & res, const GateHandle & gat
     return false;
   }
   write_typed_error(res, g.unavailable, renderer);
+  if (g.retry_after_seconds) {
+    res.set_header("Retry-After", std::to_string(*g.retry_after_seconds));
+  }
   return true;
 }
 

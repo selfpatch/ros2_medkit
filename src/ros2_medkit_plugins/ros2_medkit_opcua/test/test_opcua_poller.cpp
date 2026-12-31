@@ -28,6 +28,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -439,6 +440,79 @@ TEST(AlarmRoutingTest, ARepinMovesConditionsAlreadyPinnedToTheNewEntity) {
   EXPECT_EQ(deliveries.front().entity_id, "siemens_ag_cpu_1505sp_f_alarms")
       << "a condition pinned before the rename kept the entity the rename dropped";
   EXPECT_EQ(deliveries.front().fault_code, "PLC_OVERPRESSURE");
+}
+
+// Notifications that do not carry the live ActiveState: an acknowledge without the field, and an event about a
+// historical branch.
+class FollowUpNotificationTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    cfg_.source_node_id_str = "i=2253";
+    cfg_.entity_id = "tank";
+    cfg_.fault_code = "PLC_OVERPRESSURE";
+    poller_.set_event_alarm_callback([this](const AlarmEventDelivery & delivery) {
+      actions_.push_back(delivery.action);
+    });
+  }
+
+  void notify(const AlarmEventInput & input, const char * event_id) {
+    const opcua::ByteString id(event_id);
+    poller_.apply_condition_state_for_test(cfg_, opcua::NodeId(3, static_cast<uint32_t>(1845)), input,
+                                           /*severity=*/750, "Overpressure", &id, /*require_confirm_for_clear=*/false);
+  }
+
+  OpcuaClient client_;
+  NodeMap node_map_;
+  OpcuaPoller poller_{client_, node_map_};
+  AlarmEventConfig cfg_;
+  std::vector<AlarmAction> actions_;
+};
+
+TEST_F(FollowUpNotificationTest, AcknowledgeWithoutActiveStateDoesNotRaiseAHealedAlarm) {
+  AlarmEventInput input;
+  input.active_state = true;
+  notify(input, "raise");
+  input.active_state = false;
+  notify(input, "heal");
+  ASSERT_EQ(actions_, (std::vector<AlarmAction>{AlarmAction::ReportConfirmed, AlarmAction::ReportHealed}));
+
+  // Not acknowledged yet: nothing changes. Acknowledged: the alarm is done.
+  input.active_state_present = false;
+  notify(input, "secondary");
+  EXPECT_EQ(actions_.size(), 2u);
+  input.acked_state = true;
+  notify(input, "ack");
+  EXPECT_EQ(actions_, (std::vector<AlarmAction>{AlarmAction::ReportConfirmed, AlarmAction::ReportHealed,
+                                                AlarmAction::ClearFault}));
+}
+
+TEST_F(FollowUpNotificationTest, AcknowledgeWithoutActiveStateKeepsAnActiveAlarm) {
+  AlarmEventInput input;
+  input.active_state = true;
+  notify(input, "raise");
+  input.active_state = false;
+  input.active_state_present = false;
+  input.acked_state = true;
+  notify(input, "ack");
+  EXPECT_EQ(actions_, std::vector<AlarmAction>{AlarmAction::ReportConfirmed});
+}
+
+TEST_F(FollowUpNotificationTest, ABranchEventLeavesTheLiveStateAlone) {
+  AlarmEventInput live;
+  live.active_state = true;
+  AlarmEventInput branch = live;
+  branch.branch_id_present = true;
+
+  // Seen first, a branch must not pin its own fault code for the condition.
+  cfg_.fault_code = "PLC_OLD_ALARM";
+  notify(branch, "branch");
+  cfg_.fault_code = "PLC_OVERPRESSURE";
+  notify(live, "live");
+  notify(branch, "branch");
+
+  const auto runtime = poller_.lookup_condition("tank", "PLC_OVERPRESSURE");
+  ASSERT_TRUE(runtime.has_value());
+  EXPECT_EQ(static_cast<std::string_view>(runtime->latest_event_id), "live");
 }
 
 // Part 9 §5.5.7 brackets the ConditionRefresh replay on every event

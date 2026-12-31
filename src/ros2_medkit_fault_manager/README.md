@@ -5,8 +5,75 @@ Central fault manager node for the ros2_medkit fault management system.
 ## Overview
 
 The FaultManager node provides a central point for fault aggregation and lifecycle management.
-It receives fault reports from multiple sources, aggregates them by `fault_code`, and provides
-query and clearing interfaces.
+It receives fault reports from multiple sources, keeps them as fault records, and provides query
+and clearing interfaces.
+
+A record is identified by its `fault_code` and an **owner**. By default a code has **one record
+shared by all its reporting sources**, owned by the reserved id `*`: a FAILED from any source moves
+its one debounce counter, a PASSED from any source moves it back, `reporting_sources` lists every
+source that reported it, and a clear ends the whole record. A code listed with `per_source: true` in
+`fault_thresholds.config_file` instead has **one record per reporting source**, owned by the
+`source_id` of its reports. Each record has its own status, debounce counter, occurrence count,
+severity, timestamps, freeze frame, snapshots, near-miss series and rosbag links, and is cleared and
+healed on its own. `ReportFault` refuses `*` as a `source_id`.
+
+The services that act on a single record (`~/clear_fault`, `~/get_fault`, `~/get_snapshots`,
+`~/get_rosbag`) carry a `source_id` request field. It names the record it owns (`*` for a shared
+one). When no record has that owner, it names the record that source reports into, so a client that
+knows only a reporting source still reaches the shared record of a default code. Leaving it empty is
+unscoped and applies to the one record of the `fault_code` that is not CLEARED. With several active
+records, a code configured shared means its shared record; any other code fails with a message
+beginning `ambiguous:` that lists the owners and changes nothing. With no active record, a shared code
+means its shared record and a code with one record means that one.
+
+Every `Fault` the node sends (`~/list_faults`, `~/get_fault`, `~/list_faults_for_entity` and
+`~/events`) carries the record's `owner`: the reporting source of a per-source record, `*` for a
+shared one. It is the `source_id` that addresses exactly that record.
+
+### Identity per fault code
+
+```yaml
+# fault_thresholds.config_file
+BATTERY_LOW:
+  per_source: true            # one record per reporting source
+  confirmation_threshold: -3
+
+ESTOP:
+  confirmation_threshold: -1  # per_source absent: one record shared by all sources
+```
+
+`per_source` is a YAML boolean and defaults to `false`; a code with no entry is shared too. Any other
+value (`yes`, `3`) rejects the whole file with an error, like every other malformed value in it.
+Entity overrides do not carry the key. The file is read at startup.
+
+Switching a code between the two modes keeps the records already stored as they were written, and
+sends new reports to the configured identity. For each code that holds active records of the other
+identity the node logs one warning at startup, naming the code, its configured mode and the owners
+found. Nothing stored is rewritten.
+
+A code reported by several sources and debounced under several policies (per-entity thresholds) has
+one counter, so the node warns once per code when two sources resolve different policies for the
+shared record. Set `per_source: true` or pin the policy in `fault_thresholds.config_file` to end it.
+
+### Upgrading a database written before the owner column
+
+A SQLite store written by an earlier release is keyed by the bare `fault_code` and is rebuilt on the
+first open. That store holds one record per code, fed by every source, which is exactly what a
+default code is now, so every row becomes the shared record of its code (owner `*`) and keeps its
+`reporting_sources` as written. Its freeze
+frame, snapshots, recording links and near misses attach to that record. All of it runs in one
+transaction.
+
+The rebuild is one way, and opening a migrated store with an earlier release is unsupported. A backup
+taken before the upgrade is the only way back: stop the fault manager, then copy `faults.db` together
+with `faults.db-wal` and `faults.db-shm` (the store runs in WAL mode, so the newest faults can still be
+in `faults.db-wal`). Restore all three instead of pointing the earlier release at the migrated file.
+
+A PostgreSQL database written by an earlier release is migrated in place on the first connection, by
+the same rules: the primary keys on the fault code become unique indexes over `(fault_code, owner)`
+and every row becomes the shared record of its code. It runs in one transaction, so a failure leaves
+the tables as they were. This migration is one way too: a copy of the database taken before the
+upgrade (`pg_dump`) is the only way back.
 
 ## Quick Start
 
@@ -43,18 +110,23 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 | `~/list_faults`   | `ros2_medkit_msgs/srv/ListFaults`   | Query faults with filtering     |
 | `~/clear_fault`   | `ros2_medkit_msgs/srv/ClearFault`   | Clear/acknowledge a fault       |
 | `~/get_snapshots` | `ros2_medkit_msgs/srv/GetSnapshots` | Get topic snapshots for a fault |
+| `~/list_rosbags`  | `ros2_medkit_msgs/srv/ListRosbags`  | Rosbag rows of the faults an entity reported (`entity_fqn`), or every row with `all_recordings`; each row with its recording's retention priority (`priorities`) and whether every fault linked to the recording is CLEARED or HEALED (`deletable`); a stored recording whose directory cannot be looked up now is named in `unavailable_recording_ids` |
+| `~/delete_rosbag` | `ros2_medkit_msgs/srv/DeleteRosbag` | Delete one recording once every linked fault is CLEARED or HEALED; see [Deleting a recording](#deleting-a-recording) |
 
 ## Features
 
-- **Multi-source aggregation**: Same `fault_code` from different sources creates a single fault
+- **Multi-source aggregation**: Same `fault_code` from different sources creates a single fault,
+  unless the code is configured `per_source`, which gives each source its own record
 - **Occurrence tracking**: Counts outages, not reports - the count starts at one and rises only
   when a cleared fault is raised again - and tracks all reporting sources
-- **Severity escalation**: Fault severity is updated if a higher severity is reported
+- **Severity escalation**: A record has one severity, the highest ever reported for it, kept
+  within an occurrence and across occurrences. A report with a different severity is logged (see
+  [Severity](#severity))
 - **Persistent storage**: SQLite (default) or PostgreSQL backend ensures faults survive node restarts
 - **Debounce filtering** (optional): AUTOSAR DEM-style counter-based fault confirmation with per-entity and per-fault_code threshold overrides
 - **Snapshot capture**: Captures topic data when faults are confirmed for debugging (the value snapshots are deleted when the fault is cleared, unless `snapshots.retain_on_clear` is set)
-- **Near-miss series**: Appends one entry per FAILED report that moved the debounce counter without confirming, bounded per fault code and retained when the fault is cleared
-- **Freeze-frame retention**: One compact JSON freeze-frame per fault code, retained across `clear_fault` (see below)
+- **Near-miss series**: Appends one entry per FAILED report that moved the debounce counter without confirming, bounded per fault record and retained when the fault is cleared
+- **Freeze-frame retention**: One compact JSON freeze-frame per fault record, retained across `clear_fault` (see below)
 - **Fault correlation** (optional): Root cause analysis with symptom muting and auto-clear
 - **Tamper-evident audit log** (optional): Append-only, hash-chained record of fault state transitions for verifiable history
 
@@ -72,15 +144,15 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 | `report_fault_queue_depth`      | int    | `100`                              | Requests `~/report_fault` holds until read (1-65536, read-only); past it they are dropped without an answer |
 | `entity_thresholds.config_file` | string | `""`                               | Path to YAML file with per-entity debounce threshold overrides                  |
 | `fault_thresholds.config_file`  | string | `""`                               | Path to YAML file with per-fault_code debounce threshold overrides, applied on top of the entity ones |
-| `near_miss.max_per_fault`       | int    | `200`                              | Near-miss entries retained per fault code, oldest evicted first (0 = unlimited) |
+| `near_miss.max_per_fault`       | int    | `200`                              | Near-miss entries retained per fault record, oldest evicted first (0 = unlimited) |
 
 ### Snapshot Parameters
 
 Snapshots capture topic data when faults are confirmed for post-mortem debugging.
 
-Each confirm also writes a **freeze-frame**: a single compact JSON object mapping every captured topic to its value at confirmation time, keyed by fault code. It differs from per-topic snapshots in two ways: snapshots are deleted when the fault is cleared, while the freeze-frame is retained across `clear_fault` (once the snapshots are gone, `~/get_fault` serves the retained frame so the confirmed-state record stays available after acknowledgement); and a re-confirm that captures nothing (e.g. source publishers down) never overwrites an existing non-empty frame. A fault code with no configured capture set gets no freeze-frame row; a configured capture that samples nothing on its first run records an empty `{}` frame. Freeze-frame storage is bounded by the number of distinct fault codes (one row per code, replaced in place) and rows are never evicted.
+Each confirm also writes a **freeze-frame**: a single compact JSON object mapping every captured topic to its value at confirmation time, keyed by fault record (fault code and owner). It differs from per-topic snapshots in two ways: snapshots are deleted when the fault is cleared, while the freeze-frame is retained across `clear_fault` (once the snapshots are gone, `~/get_fault` serves the retained frame so the confirmed-state record stays available after acknowledgement); and a re-confirm that captures nothing (e.g. source publishers down) never overwrites an existing non-empty frame. A fault code with no configured capture set gets no freeze-frame row; a configured capture that samples nothing on its first run records an empty `{}` frame. Freeze-frame storage is bounded by the number of distinct fault records (one row per record, replaced in place) and rows are never evicted.
 
-Under a fault storm, captures are bounded by a worker pool (`capture_pool_size`) draining a bounded queue (`capture_queue_depth`); excess captures are dropped per `capture_queue_full_policy` and logged (throttled). The pool is shared and is created when snapshots **or** rosbag is enabled, so these parameters bound both. `capture_pool_size` parallelizes freeze-frame snapshot capture only - rosbag stays single-writer regardless of pool size, and correlated faults confirming inside one post-roll window share a single recording.
+Under a fault storm, captures are bounded by a worker pool (`capture_pool_size`) draining a bounded queue (`capture_queue_depth`). A free worker runs the waiting capture with the highest retention priority, oldest first among equals; a full queue drops the capture with the lowest priority, the new one included, and `capture_queue_full_policy` decides among equal priorities. Each drop logs one WARN with the fault code and the priority. Without valid retention rules every priority is 0: oldest first, and the policy alone decides the drop. The pool is shared and is created when snapshots **or** rosbag is enabled, so these parameters bound both. `capture_pool_size` parallelizes freeze-frame snapshot capture only - rosbag stays single-writer regardless of pool size, and correlated faults confirming inside one post-roll window share a single recording.
 
 That single-writer property also shapes what each fault of a burst gets. Nothing is buffered while a post-fault window is open (messages go straight into the open bag), and the flush that opened that bag already emptied the ring buffer, so a fault confirming right _after_ the window closes has no pre-fault history available. What a confirmation gets is decided by the buffer, so a fault arriving before any captured topic has published lands the same way. It gets a **post-fault-only bag**: its own recording holding just its `duration_after_sec` window, entered through the same post-roll state machine, so later faults of the burst attach to it normally. With `duration_after_sec: 0` there is no window to record into and such a fault gets no bag; if the bag cannot be written at all, no recording is opened and no metadata row is stored. The `duration_sec` on a stored bag is the span the recording was open rather than the configured windows, so a post-fault-only bag usually reports roughly `duration_after_sec` where a full one reports its buffered history too. It is a recording span, not a content span: a window during which nothing was published still reports the seconds it covered. It can also exceed `duration_sec + duration_after_sec`, because the ring buffer is pruned only when a message arrives - a topic that stops publishing keeps its last window buffered until the next confirmation flushes it, which is deliberate for a black box. See `docs/config/fault-manager.rst` for the full lifecycle.
 
@@ -92,11 +164,11 @@ That single-writer property also shapes what each fault of a burst gets. Nothing
 | `snapshots.max_message_size`          | int      | `65536`         | Maximum message size in bytes (larger messages skipped)                                                                    |
 | `snapshots.default_topics`            | string[] | `[]`            | Topics to capture for all faults                                                                                           |
 | `snapshots.config_file`               | string   | `""`            | Path to YAML config for `fault_specific` and `patterns`                                                                    |
-| `snapshots.recapture_cooldown_sec`    | double   | `60.0`          | Min seconds between captures for the same fault code.                                                                      |
-| `snapshots.max_per_fault`             | int      | `10`            | Max snapshots retained per fault.                                                                                          |
+| `snapshots.recapture_cooldown_sec`    | double   | `60.0`          | Min seconds between captures for the same fault record. Per-source records of one code confirming while its capture is queued or running share that capture. |
+| `snapshots.max_per_fault`             | int      | `10`            | Max snapshots retained per fault record.                                                                                   |
 | `snapshots.capture_pool_size`         | int      | `2`             | Max concurrent capture threads under a fault storm (>= 1). Parallelizes snapshot capture only; rosbag stays single-writer. |
 | `snapshots.capture_queue_depth`       | int      | `16`            | Max pending captures before the full-queue policy applies (>= 1).                                                          |
-| `snapshots.capture_queue_full_policy` | string   | `reject_newest` | Policy when the queue is full: `reject_newest` or `drop_oldest`.                                                           |
+| `snapshots.capture_queue_full_policy` | string   | `reject_newest` | Drop of a full queue among the lowest priorities: `reject_newest` (the newest) or `drop_oldest` (the oldest).              |
 
 An on-demand capture subscribes with the QoS the topic's publishers offer: reliable when every
 publisher is reliable, transient-local when every publisher is transient-local. A background
@@ -136,9 +208,127 @@ whichever is configured, if its plugin is unavailable at startup the FaultManage
 logs a warning naming the missing package and falls back to the other one
 automatically, disabling capture only if neither loads. Both `rosbag2_storage_mcap`
 and `rosbag2_storage_default_plugins` (which carries the sqlite3 plugin) are runtime
-dependencies of this package, so a normal install pulls in both backends. See
+dependencies of this package, so a normal install pulls in both backends. The ring
+buffer keeps `duration_sec` of history measured on the steady clock, so a wall-clock
+step (NTP, a VM host sync) neither empties it nor keeps a message past the window; the
+bag still records each message's wall-clock receipt time. See
 `docs/config/fault-manager.rst` and `docs/tutorials/snapshots.rst` for the full
 parameter list and recording lifecycle.
+
+At startup, also with capture off, the fault manager reads the rosbag rows and the saved store id once and looks for
+the directory of each recording. With capture off the check reads `storage_path` from the parameter overrides. A set
+`storage_path` holds the store marker, an empty file `.ros2_medkit_rosbag_store.<id>`, and the fault database saves
+the same id (table `rosbag_store`). When the storage is available without the marker (an empty store, or a
+store from before the marker), the fault manager creates both: at the start when it found a recorded directory,
+otherwise with the first recording stored, next to it, as a path with no recorded directory can be a bare mount point;
+never while the storage is unavailable. A `storage_path` belongs to one fault manager: two fault managers on one path
+remove each other's marker. The
+storage is available with an empty `storage_path` (the system temp directory, which a reboot usually empties; it
+gets no marker), with no rows, when the marker of the saved id exists, or, for a store from before the marker, when
+a recorded directory exists in `storage_path`; a directory found without the marker does not count. When recorded
+directories are found and no stored row names a directory in `storage_path`, `storage_path` moved: the storage is
+available, the recordings are served where they are, and the first recording stored in the new path writes its
+marker. A start of a store from before
+the marker with no recorded directory saves a new id, writes no marker and is unavailable, on any filesystem (in a
+container a bind mount is another filesystem even over a bare host mount point), until the marker the ERROR names
+exists (`touch <storage_path>/.ros2_medkit_rosbag_store.<id>`) or, in the same run, `GetRosbag` or `ListRosbags`
+finds one of its recorded directories; a recording on a bare mount point never counts as the disk. An available
+start removes the
+rows of the recordings whose directory is gone. Otherwise (for example a disk that is not mounted, or another disk
+at the path) nothing is removed, one ERROR names `storage_path`, the reason and the row count, and the fault
+`ROSBAG_STORAGE_UNAVAILABLE` is reported. While it is unavailable, `GetRosbag`, `ListRosbags` and every rule (status
+actions, cap, quota eviction, age, floor) keep the recordings it could not find, `max_total_storage_mb` leaves them
+out (they are not on the filesystem new recordings go to; the next store after the disk is found counts them again),
+and recording goes on into the path as it is, with new recordings managed as usual. `ListRosbags` names a recording
+it leaves out in `unavailable_recording_ids`; the gateway answers `503` for it and names it in the listing's `x-medkit.errors`. Mount the disk: the first
+`GetRosbag` or `ListRosbags` call that finds the marker clears the fault (a recording made since never does) and
+removes the rows of every recording whose directory is missing, also of the recordings made while the disk was not
+mounted, which the mount hides. A store from before the marker gets its marker first, retried every second until it
+is written. The protection of the recordings the start did not find ends with that removal; when the rows cannot be
+read or removed, it stays, and the next call or the one-second timer tries again. A start that finds the storage available clears the fault too. To take a replaced disk, create the marker
+file the ERROR names in `storage_path`. A `storage_path` set to the temp directory itself (for example `/tmp`) is a
+set path: after a reboot that emptied it, the storage is unavailable. A failed read at startup logs one WARN; until
+the storage answers and the check runs (the next own-fault pass, every second, or the next `GetRosbag` or
+`ListRosbags` call), no rule removes a recording and missing rows are kept; a recording made while the check waits
+is left out of it and never counts as finding the store. With capture off, a `storage_path`
+override that is not a string stops the start with exit code 1, as with capture on. A disk that is not mounted
+while no recording is stored is not detected.
+
+#### Rosbag Retention Rules
+
+`snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a
+`max_bags` cap, `keep_first`, `on_healed` and `on_cleared` (`keep` or `delete`) and `max_age_sec` (`active`,
+`healed`, `cleared`) per fault, from four levels: fault code, the first matching pattern of
+`pattern_order`, severity, defaults. They are read at startup and validated, and each one given at startup can be
+changed while the node runs (see below). Each fault record keeps at most its
+rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
+`max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
+the fault code still stored. A heal deletes a fault's recordings with `on_healed: delete` (default `keep`; HEALED
+needs `healing_enabled: true`) and then ends its recapture cooldown, so the next confirmation records again. A
+clear deletes them with `on_cleared: delete` and keeps them with `on_cleared: keep`; without `on_cleared`, a clear
+with `auto_cleanup` deletes them only when the fault's `max_bags` is 1. A fault the startup turns from HEALED into
+CLEARED, because healing is now disabled, loses its recordings only with an explicit `on_cleared: delete`. A
+recording made before such a delete never survives it, also when the fault fails again before the recording is
+stored; a burst's shared recording loses only that fault's link. If the removal fails, the stored recordings stay until a space limit, the age limit or a later status change removes them.
+`max_age_sec.<status>` deletes a fault's link to its recordings when the fault is in that status and its last
+FAILED report is older than the limit (`0` = no limit; a new FAILED report starts the age again). Each key
+resolves on its own, an explicit `0` wins. The periodic job runs on the retention worker every
+`sweep_interval_sec` (default 60), only when a `max_age_sec` key or `min_free_disk_mb` is above 0; the startup
+policy line says `sweep: off` or `sweep: every <n> s`, then `floor: off` or `floor: <n> MB`. The age uses the
+system clock: on a robot without a battery-backed clock, start the fault manager after time synchronisation. A
+time in the future never deletes.
+`min_free_disk_mb` (default 0 = off) is the free space kept on the filesystem of `storage_path` (the system temp
+directory when it is empty; a path not created yet is measured on its nearest existing parent). Below it, whole
+recordings are deleted one at a time in eviction order, and the free space is measured again after each one:
+the size a recording is listed with is not used. A recording on another filesystem (an earlier `storage_path` on
+another disk, with the database kept) is never deleted by the floor: that frees nothing it measures. Nor is one
+whose directory or parent the fault manager cannot write to (another owner, a read-only filesystem): its rows stay.
+A recording whose directory does not exist frees nothing: while the storage is available a pass drops its rows
+without measuring and goes on, and it does not let a new recording start below the floor. A directory that cannot be
+looked up for another reason (a parent that cannot be searched) may still exist: the floor skips it and keeps its
+rows. A pass ends after a removal that failed, or after which the free blocks (`f_bfree`, root reserve included, so a
+removal below the reserve still counts) did not go up (btrfs and ZFS free space late, a download holds its file
+open); the next pass carries on. On a filesystem where removing a recording frees no space (snapshots that include
+`storage_path`, hard links to its files), keep the floor off: each pass removes a recording and gains nothing. A
+removal that fails for another reason (`EBUSY`, an unwritable subdirectory) loses that recording's rows, one recording
+per pass at most. A pass runs on
+the retention worker after each store that kept its recording, at its priority (never deleting a higher one or one
+of its priority created after it; the new recording goes last and is then dropped), and in the periodic job with
+no priority limit. A new recording below the floor with nothing of its priority or lower on that filesystem to
+delete is not started. `over_quota: keep` does not keep a recording below the floor, unless the pass ended before
+it (a removal that failed or did not raise the free blocks): then the new recording stays. The floor is a target, not a
+reservation: other writers can change the free space between two measurements. With PostgreSQL on the same disk
+it is also its headroom.
+A capture waiting in the capture queue has its fault's priority, read with the fault's current severity when a
+worker picks a capture and when a full queue drops one: the highest runs first, the lowest is dropped first.
+A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
+before healed before active, then a recording `keep_first` protects after the others, then oldest. A recording
+that still does not fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and
+deletes nothing.
+A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
+the next fault). With an invalid configuration the quota is a hard stop for new recordings, nothing is
+evicted for it, no per-fault cap is applied, a clear removes no recording, nothing is deleted by age and the floor is off. A configuration with only `min_free_disk_mb` or
+only `sweep_interval_sec` is a configured retention (every priority 0). Without any retention parameter the quota
+evicts the oldest recordings first.
+A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
+running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
+`config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
+
+A retention parameter given at startup can be set while the node runs, for example with
+`PUT /api/v1/apps/fault_manager/configurations/snapshots.rosbag.retention.fault_codes.MOTOR_OVERHEAT.priority` on
+the gateway. `min_free_disk_mb` and `sweep_interval_sec` always exist (defaults 0 and 60); the rules follow the
+parameters given at startup or changed since. Adding or removing a rule needs a restart: another key is not
+declared (400). A change is validated as the whole configuration with the same parser as at startup and refused
+(400, the reason names each new error) when it adds an error; nothing changes then. An accepted valid change is used
+at once and a job on the retention worker applies it to the stored recordings: a lower `max_bags` trims the code's
+recordings, an `on_cleared` or `on_healed` that became `delete` removes the recordings of faults already CLEARED or
+HEALED, and a changed max age, floor or interval sets the periodic job and runs the passes that are on: the age pass
+when a max age is set, the floor pass when the floor is above 0; no other change runs a pass. A floor pass that
+already runs takes a new floor at its next step. The job ends with `Rosbag retention change applied` (INFO). After a failure a failing pass logs its
+own WARN and the job one summary WARN naming what was not applied; the parameter keeps its value, and setting it again
+retries. In degrade each invalid value can be repaired on its own; the change that leaves no error ends degrade and
+clears `ROSBAG_RETENTION_CONFIG_INVALID`. With rosbag capture off a change is validated and not used. A value cannot
+be unset, a set that also holds other parameters is refused, and a change is lost at restart.
 
 ### Storage Backends
 
@@ -146,6 +336,8 @@ This is the persisted fault store (`storage_type`), separate from the rosbag sto
 format used by black-box capture (`snapshots.rosbag.format`, see Rosbag Capture above).
 
 **SQLite (default)**: Faults are persisted to disk and survive node restarts. Uses WAL mode for optimal performance.
+
+**Storage errors**: a request the storage refuses (a database locked longer than the 5 s busy timeout, a failed read, a statement PostgreSQL rejects) fails alone, and the node keeps running. Every write is one transaction: a refused write changes nothing, except a PostgreSQL report, clear or recording metadata commit whose outcome is unknown (below). Services with an error field answer `success=false` and `Fault storage unavailable: <reason>`, also for a failed read, which is never answered as "not found" or as an empty result. `ReportFault` answers `accepted=false`, and the fault reporter does not send that report again. `DeleteRosbag` also sets `error_code` to `storage_unavailable`. A report the storage committed is accepted also when the read after the commit fails; its event, audit records and capture follow from a later read (the next report or clear, the next tick of the time-based confirmation or correlation cleanup timer, or a timer that reads again once a second while such writes wait), only while the fault is as that report left it. The first failed read of that queue is a warning, each retry is logged at debug level, and one info line says when the queue is empty again. Such a report keeps its commit time: its event carries it, and correlation decides as of it, so a symptom committed inside its root cause's window is muted however late it is read. Its capture runs at the read, one second or more after the commit: the freeze frame holds the values of that moment, and the rosbag recording holds the confirmation only while that delay is shorter than `snapshots.rosbag.duration_sec`. With PostgreSQL, a connection lost while a report's commit is pending leaves the outcome unknown: `ReportFault` answers `accepted=false`, and a later read decides. When the fault holds the report's time (`last_occurred` for FAILED, `last_passed` for PASSED), the report was stored and is announced as above; otherwise nothing is written or announced for it, and the node logs one line. `ListFaults` has no error field and answers an empty list. `ClearFault` reads the fault before it clears it, so a failed read clears nothing; when a correlated symptom cannot be cleared, the root cause stays cleared with its event and audit record, and the answer is `success=false` with the error; the event and `auto_cleared_codes` list the symptoms cleared before the error. With PostgreSQL, a connection lost while a clear's commit is pending leaves the outcome unknown: `ClearFault` answers `success=false`, the clear waits in the same queue as the reports, and once the server answers the node asks it whether the clear's transaction committed. Committed: the clear is announced as a direct one, its event and audit record carrying the time of the clear, and its correlated symptoms are cleared then. Not committed, or the server cannot tell: nothing is announced, and the node logs one line. A correlated symptom whose clear has an unknown outcome is decided the same way: the root cause's answer is `success=false`, its event does not list the symptom, and a committed symptom clear gets its own `CLEARED` event and audit record later. The time-based confirmation timer logs the failure and tries again on its next pass; a confirmation it stored but could not read back gets its audit record (status `CONFIRMED`, the time it was stored) in a later pass of the same run, and its event and capture only if it still holds then; a restart in between loses it, and the fault stays `CONFIRMED` with no record, event or capture of that confirmation. At startup the node stops with exit code 1 when it cannot open its storage (the SQLite file or schema, an invalid `database_url`, a schema the PostgreSQL server refuses, an audit log that cannot be opened or whose chain head cannot be read); a PostgreSQL server that cannot be reached does not stop it. With `audit_log.fail_closed` a failed audit append still ends the process, except the event of `DeleteRosbag`, which refuses that delete.
 
 **Memory**: Faults are stored in memory only. Useful for testing or when persistence is not required.
 
@@ -159,7 +351,43 @@ colcon build --packages-select ros2_medkit_fault_manager --cmake-args -DPOSTGRES
 
 The build downloads libpqxx 7.10.7 from GitHub at configure time and links it statically; rosdep installs nothing for it. Keep the password out of `database_url`: leave it empty and set `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD` (or use `~/.pgpass`). The node never logs the connection string, and it removes the password from error text it logs.
 
-A wrong configuration stops the node at startup with exit code 1: a connection string libpq cannot parse, or a server that accepts the connection but does not allow creating the schema, or a table that lacks a column the node uses. A server that cannot be reached (including a wrong password or a missing database) does not stop it: the node runs without storage, services with an error field answer `Fault storage unavailable`, and `ReportFault` answers `accepted=false`. After a failed connection attempt, requests fail at once for 5 s and the next request tries again. An attempt waits at most 2 s per host address unless `connect_timeout` or `PGCONNECT_TIMEOUT` says otherwise, and a request on an open connection to a server that went off the network fails after `tcp_user_timeout` (5 s). With a libpq service, these values come from the service file. See `docs/config/fault-manager.rst` for the full table.
+A wrong configuration stops the node at startup with exit code 1: a connection string libpq cannot parse, or a server that accepts the connection but does not allow creating a missing table or index, or a table that lacks a column the node uses. A server that cannot be reached (including a wrong password or a missing database) does not stop it: the node runs without storage, services with an error field answer `Fault storage unavailable`, and `ReportFault` answers `accepted=false`. After a failed connection attempt, requests fail at once for 5 s and the next request tries again. An attempt waits at most 2 s per host address unless `connect_timeout` or `PGCONNECT_TIMEOUT` says otherwise, and a request on an open connection to a server that went off the network fails after `tcp_user_timeout` (5 s). With a libpq service, these values come from the service file. See `docs/config/fault-manager.rst` for the full table.
+
+A connection lost during the commit of a recording's metadata keeps the recording, because its row may be stored. If the row was not stored, the directory stays on disk, not listed and not counted against `snapshots.rosbag.max_total_storage_mb`, until it is removed by hand. If the row was stored, the directories of the recordings its cap removed stay with no row too, until they are removed by hand. When the connection is lost while `GetRosbag` or `ListRosbags` removes the rows of a recording whose directory is gone, the node keeps running: `GetRosbag` answers that the file is missing, `ListRosbags` answers without that recording, and the next request removes what is left.
+
+## Severity
+
+A record has one severity. The stored severity is the highest any FAILED report for it has
+carried, within an occurrence and across occurrences: `~/clear_fault` ends an occurrence but does
+not lower the severity, and the SQLite store keeps it across restarts. Two reports of one code from
+one source with different severities mean a misconfigured reporter, and keeping the maximum is the
+conservative reading. Another record of the same code (a `per_source` code has one per source) keeps
+its own severity: a CRITICAL report for one record neither escalates nor confirms another.
+
+What each surface carries:
+
+| Surface | Severity |
+|---|---|
+| `~/list_faults`, `~/get_fault`, the gateway's `GET /faults` and fault detail | stored |
+| `FaultEvent` on `~/events`, the gateway's `/faults/stream` frames and fault trigger payloads | stored, the same value a read of the record returns after the report |
+| Audit rows (`occurred`, `confirmed`, `healed`, `cleared`) | stored, at the moment of the transition |
+| Near-miss entries | the severity that report carried |
+
+The near-miss series is per-report history, so it keeps what the reporter sent. A lower report
+stays visible there and in the mismatch warning below.
+
+`critical_immediate_confirm` depends on the identity of the record. On a record shared by all sources
+of a code (the default) the severity of the report decides. On a `per_source` record the stored
+severity decides: a FAILED report on a record stored as `CRITICAL` confirms it at once, whatever
+severity the report carries, from a cleared record and from the HEALED latch alike. So no report
+leaves a `per_source` record `CRITICAL` in `PREFAILED` or `PREPASSED`.
+
+When a FAILED report on a `per_source` record carries a severity other than the one stored for its record, the node logs a
+warning naming the code, the reported and the stored severity and the source. It is logged once per
+code, source and reported severity until the record is cleared or the node restarts, so a reporter that repeats the same
+report many times a second produces one line. The number of lines is bounded by the distinct
+combinations, at most four per record, and not by the report rate. Each misconfigured source is
+named on its own line.
 
 ## Near-Miss Series
 
@@ -184,12 +412,13 @@ counter walking back down under the latch. Without the field the two cannot be t
 rows written before the field existed.
 
 With per-entity thresholds the recorded `confirmation_threshold` is the one belonging to the
-**reporting source**, while the debounce counter is shared by every source of that fault code. It
-is therefore not by itself the distance to confirmation for the fault as a whole. An entry in
+**reporting source**, while the debounce counter is shared by every source of a shared record. It
+is therefore not by itself the distance to confirmation for the record as a whole. An entry in
 `fault_thresholds.config_file` that sets `confirmation_threshold` makes the two agree again: it
-resolves the same for every source, so the recorded threshold is the fault's own. An entry with
-only healing fields keeps the per-source threshold. The node warns
-once per code when two sources resolve different policies for it.
+resolves the same for every source, so the recorded threshold is the record's own. An entry with
+only healing fields keeps the per-source threshold. A `per_source` record has one source, so its
+recorded threshold is already the record's own. The node warns once per code when two sources resolve different
+policies for the shared record.
 
 Entries are kept and evicted in **arrival order**, not by their timestamps. Reporters carry their
 own clocks, so a report can arrive carrying a timestamp behind one already stored; ordering the
@@ -206,11 +435,11 @@ retained snapshots, because it records the most recent confirmation while the sn
 to earlier ones. `~/get_snapshots` returns one entry per topic and serves the newest capture of
 that topic, whichever storage backend is in use.
 
-The bound is **per fault code, not per database**. Fault codes are unbounded in cardinality, so a
-reporter emitting a stream of distinct codes still grows the table; the bound caps what any single
-code costs, not the total.
+The bound is **per fault record, not per database**. Fault codes and sources are unbounded in
+cardinality, so a reporter emitting a stream of distinct codes, or a `per_source` code reported by
+many sources, still grows the table; the bound caps what any single record costs, not the total.
 
-Retention is **bounded per fault code** by `near_miss.max_per_fault` (default 200), evicting the
+Retention is **bounded per fault record** by `near_miss.max_per_fault` (default 200), evicting the
 **oldest** entries first. That is the same direction as `snapshots.max_per_fault` and the rosbag
 cap, and for the same reason: a series frozen at boot says nothing about whether the rate is
 changing, and the evidence a technician wants is the evidence from the fault happening now. Set it
@@ -221,9 +450,37 @@ API (`FaultStorage::get_near_misses`). A database written by an earlier build ga
 first open. **There is no service or REST surface for it yet** - reading it means going through the
 storage API or the database file.
 
+## Deleting a recording
+
+`~/delete_rosbag` deletes one recording: every row that links a fault to it and, once those are
+gone, its directory with every storage file. The gateway calls it for
+`DELETE /api/v1/{apps|components}/{id}/bulk-data/rosbags/{recording_id}`. The request names the
+recording and `scope_fault_codes`, the linked codes that put the recording in the caller's scope; the
+answer is `not_found` when none of them is still linked, so a clear or a sweep that removed the only
+link the caller could see does not let it delete the recording. The other answers:
+
+- success: every linked fault was CLEARED or HEALED. The rows are gone, and the directory is queued to
+  the retention worker, logged `Recording removed: <recording_id> (DELETE)` once removed. The call does
+  not wait for it: it runs on the node's only executor.
+- `fault_active`: a linked fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
+  other stored status. `active_fault_codes` names them; nothing is deleted.
+- `storage_unavailable`: the store could not be read, a linked fault is not stored, the recording is on
+  a storage path the startup check found unavailable, the audit append failed with
+  `audit_log.fail_closed`, or the removal failed. With a PostgreSQL commit of unknown outcome the rows
+  may be gone; the directory stays, as on every other removal path.
+
+Over HTTP a recording on an unavailable storage path answers 503: `~/list_rosbags` names it in
+`unavailable_recording_ids` and `~/get_rosbag` declines it, so the gateway does not call
+`~/delete_rosbag`. Nothing is deleted either way.
+
+With the audit log on, the delete appends one `rosbag_deleted` event per linked fault, in one
+transaction and in every audit mode, before it removes the rows: the event records the decision. When
+the removal then fails, the event stays, and a later delete writes a new one. The delete does not
+depend on the retention configuration.
+
 ## Advanced: Tamper-Evident Audit Log
 
-An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a fault reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row with source `auto_heal`, so the fault's END is in the timeline and is not confused with a manual `cleared`. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack); there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop. It is **off by default** because it adds a write and storage cost per transition.
+An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a record reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row, so the record's END is in the timeline and is not confused with a manual `cleared`. The `source` of a row says what drove it: the reporting source for a row a report drove (`occurred`, `confirmed`), and the mechanism for an automatic one - `auto_confirm_timer` (time-based confirmation), `auto_heal` (healing threshold reached), `startup_reclassify` (a stale HEALED record turned CLEARED at start), `clear_service` (an operator clear) and `correlation_auto_clear` (a symptom cleared with its root cause). The `owner` of a row is the owner of a per-source record, and empty for a shared record, so a row of a shared record is the row it was before the field existed and every existing chain still verifies. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack), and there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop, and a client delete of a recording as one `rosbag_deleted` row per linked record, with the record's status at the delete, source `delete_rosbag` and description `rosbag <recording_id> deleted`. Every row records the record's stored severity at the transition (see [Severity](#severity)). It is **off by default** because it adds a write and storage cost per transition.
 
 Each transition appends one immutable row holding `record_hash = sha256(prev_hash + canonical(event))` (OpenSSL EVP SHA-256), the `prev_hash` it links to, and a monotonic `seq`. The hash is computed once at insert and never recomputed. A persisted chain head lets the chain resume across restarts. The log is stored in its own SQLite database (separate from the fault store) and is treated as append-only: the manager only ever inserts rows, and `BEFORE UPDATE` / `BEFORE DELETE` triggers reject out-of-band edits (the guarded rotation prune excepted).
 
@@ -238,7 +495,7 @@ Each transition appends one immutable row holding `record_hash = sha256(prev_has
 | Parameter                         | Type   | Default | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | --------------------------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `audit_log.enabled`               | bool   | `false` | Enable the tamper-evident audit log                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `audit_log.transitions`           | string | `"all"` | Which transitions to record: `"all"` (occurred/confirmed/healed/cleared) or `"confirmed_only"`. Lifecycle markers are always recorded.                                                                                                                                                                                                                                                                                                                                                   |
+| `audit_log.transitions`           | string | `"all"` | Which transitions to record: `"all"` (occurred/confirmed/healed/cleared) or `"confirmed_only"`. Lifecycle markers and `rosbag_deleted` are always recorded.                                                                                                                                                                                                                                                                                                                              |
 | `audit_log.database_path`         | string | `""`    | SQLite path. Empty => sibling `fault_audit.db` next to the fault DB (or `:memory:` for in-memory fault stores)                                                                                                                                                                                                                                                                                                                                                                           |
 | `audit_log.retention_max_records` | int    | `0`     | Seal + prune the oldest segment beyond this many retained records (0 = unlimited)                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `audit_log.fail_closed`           | bool   | `false` | When `true`, an audit append failure is re-raised as a fail-FAST error signalling the audit chain is broken and needs operator action. It does **not** roll back the already-committed fault-state change (the fault store is a separate DB - no cross-DB atomicity). When `false`, the failure is logged and counted and fault processing continues. Either way the gap is recorded via the in-process dropped-writes / audit-healthy signals (not operator-observable at runtime yet). |
@@ -327,9 +584,9 @@ never confirms again, and `occurrence_count` does not move either. Prefer leavin
 `confirmation_threshold` at `-1` for such a reporter, and filter noisy samples in the reporter
 itself, where the samples are.
 
-Two things ignore the counter. `SEVERITY_CRITICAL` confirms at once unless
-`critical_immediate_confirm` is turned off in the debounce config, and that field is not exposed as
-a ROS parameter. `auto_confirm_after_sec` promotes on elapsed time since the last FAILED, which is
+Two things ignore the counter. A CRITICAL report on a shared record, or a FAILED report on a
+`per_source` record stored as `SEVERITY_CRITICAL`, confirms at once unless `critical_immediate_confirm` is turned off in the debounce config, and that field is
+not exposed as a ROS parameter. `auto_confirm_after_sec` promotes on elapsed time since the last FAILED, which is
 not the same as observing that the condition is still there.
 
 ### Fault Lifecycle with Debounce
@@ -378,7 +635,10 @@ Event types: `0` = EVENT_FAILED, `1` = EVENT_PASSED
 
 ### Immediate Confirmation
 
-CRITICAL severity faults bypass debounce and are immediately CONFIRMED, regardless of threshold.
+A CRITICAL FAILED report on a shared record confirms it at once, regardless of threshold and of the
+HEALED latch. On a `per_source` record the stored severity decides, not the report: after a CRITICAL
+occurrence is cleared, one WARN report for the same record confirms the next occurrence, which
+shows CRITICAL. This holds under a per-entity threshold override too.
 
 ## Advanced: Fault Correlation
 
@@ -580,16 +840,21 @@ and some of them build an `rclcpp::Clock`.
   the clamps and fallbacks and returns the lines to log as `ConfigNotice` values;
 - `core::build_core_parts()`: opens the storage and the audit log, loads the threshold and
   correlation files. It throws when the storage or the audit log cannot be opened.
-  `core::reclassify_stale_healed()` is the startup pass for stale HEALED rows;
+  `core::reclassify_stale_healed()` is the startup pass for stale HEALED rows and returns the codes it changed;
 - `core::FaultManagerCore`: `report`, `clear`, `list`, `get`, `list_for_entity`, `record_transition`
   and `tick`. These calls run under one internal mutex.
+- `core::RosbagRetention`: every rosbag retention decision (the per-fault cap, the storage quota with
+  the retention rules, the open-time quota check, the clear, the heal, the startup reclassification, the
+  age sweep, the removal step of the free-space floor and the stale-row cleanup) on top of
+  `FaultStorage::apply_rosbag_changes`. It returns the directories to remove and never removes one itself,
+  and never reads the free space.
 
 The core reaches the outside through four interfaces. The ROS adapter implements them.
 
 | Interface | Role |
 | --- | --- |
 | `core::EventSink` | `publish()` receives every fault event the core emits. |
-| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()` and `on_cleared()` notify the capture side. |
+| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()`, `on_cleared()` and `on_healed()` notify the capture side; `on_healed()` returns whether the heal deletes the fault's recordings, and then the core ends the fault's recapture cooldown. |
 | `core::WallClock` | `now_ns()` returns nanoseconds since the Unix epoch. |
 | `core::LogSink` | `log()` receives the log lines. |
 
@@ -606,7 +871,9 @@ The core returns `ros2_medkit::fault_detection` values (`FaultRecord`, `FaultEve
 nanosecond times.
 
 **ROS adapter** (`fault_manager_lib` and `fault_manager_node`): the services, the `FaultEvent`
-publisher, wall timers that call `tick`, the capture thread pool, snapshot and rosbag capture. It
+publisher, wall timers that call `tick`, the capture thread pool, snapshot and rosbag capture, and
+the `RetentionWorker` thread that removes the directories of cleared and stale recordings and runs the age
+sweep and the free-space floor passes. It
 implements the four interfaces: `ros2::RosEventSink`, `ros2::RosCaptureHooks`,
 `ros2::SystemWallClock` and `ros2::RosLogSink`. It converts between the core values and the
 messages in `ros2/fault_msg_conversions.hpp`.

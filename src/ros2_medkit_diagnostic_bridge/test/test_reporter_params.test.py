@@ -120,12 +120,31 @@ class TestReporterParams(unittest.TestCase):
         while time.monotonic() < end:
             rclpy.spin_once(self.node, timeout_sec=0.1)
 
+    def _call_list_faults(self, request, total_sec, attempt_sec):
+        """
+        Send a ListFaults request again until a reply arrives or total_sec passes.
+
+        A server can drop a reply when the response reader of the client is not
+        matched yet. A reply to any earlier attempt counts.
+        """
+        deadline = time.monotonic() + total_sec
+        futures = []
+        result = None
+        while result is None and time.monotonic() < deadline:
+            futures.append(self.list_faults_client.call_async(request))
+            rclpy.spin_until_future_complete(
+                self.node, futures[-1],
+                timeout_sec=min(attempt_sec, max(deadline - time.monotonic(), 0.0)))
+            result = next((f.result() for f in futures if f.done()), None)
+        for future in futures:
+            if not future.done():
+                self.list_faults_client.remove_pending_request(future)
+        return result
+
     def _has_fault(self, code):
         request = ListFaults.Request()
         request.filter_by_severity = False
-        future = self.list_faults_client.call_async(request)
-        rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
-        result = future.result()
+        result = self._call_list_faults(request, total_sec=5.0, attempt_sec=1.0)
         self.assertIsNotNone(result, 'ListFaults timed out: is the fault manager still up?')
         return any(f.fault_code == code for f in result.faults)
 

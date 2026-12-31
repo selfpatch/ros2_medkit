@@ -25,13 +25,31 @@
 
 namespace ros2_medkit_gateway {
 
-TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node)
-  : node_(node), serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
+namespace {
+// Period of the throttled "failed to create subscription" errors, per topic.
+constexpr std::chrono::milliseconds kCreateFailureLogPeriod{5000};
+}  // namespace
+
+TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval,
+                                               std::chrono::seconds pending_timeout, CallbackActivity * activity)
+  : node_(node)
+  , pending_timeout_(pending_timeout)
+  , serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
   if (!node_) {
     throw std::invalid_argument("TriggerTopicSubscriber requires a valid node pointer");
   }
+  if (retry_interval.count() <= 0 || pending_timeout.count() <= 0) {
+    throw std::invalid_argument("TriggerTopicSubscriber requires a positive retry interval and pending timeout");
+  }
 
-  retry_timer_ = node_->create_wall_timer(std::chrono::seconds(kRetryIntervalSec), [this]() {
+  activity_ = activity;
+  retry_timer_ = node_->create_wall_timer(retry_interval, [this]() {
+    if (activity_ == nullptr) {
+      retry_pending_subscriptions();
+      return;
+    }
+    // It waits on the subscription worker, so it can hold up a shutdown.
+    const CallbackActivity::Scope scope(*activity_, "trigger topic retry timer");
     retry_pending_subscriptions();
   });
 
@@ -205,9 +223,15 @@ void TriggerTopicSubscriber::subscribe(const std::string & topic_name, const std
   // Phase B (outside lock): create the slot on the shared executor worker.
   auto slot_or_err = create_slot_unlocked(handle_key, topic_name, resolved_type);
   if (!slot_or_err) {
-    RCLCPP_ERROR(node_->get_logger(),
-                 "TriggerTopicSubscriber: failed to create subscription for '%s' (handle '%s'): %s", topic_name.c_str(),
-                 handle_key.c_str(), slot_or_err.error().c_str());
+    // Throttled per topic: the trigger manager calls this on every retry tick
+    // for a topic whose type cannot be loaded, with a new handle each time, and
+    // the tick can be as short as 100 ms. At most one line per topic per 5 s,
+    // which is what the fixed 5 s retry used to log.
+    if (should_log_create_failure(topic_name)) {
+      RCLCPP_ERROR(node_->get_logger(),
+                   "TriggerTopicSubscriber: failed to create subscription for '%s' (handle '%s'): %s",
+                   topic_name.c_str(), handle_key.c_str(), slot_or_err.error().c_str());
+    }
     // Propagate so the transport returns nullptr and the trigger is rejected.
     throw std::runtime_error(slot_or_err.error());
   }
@@ -247,6 +271,32 @@ void TriggerTopicSubscriber::subscribe(const std::string & topic_name, const std
   }
   RCLCPP_INFO(node_->get_logger(), "TriggerTopicSubscriber: subscribed handle '%s' to '%s' (type=%s)",
               handle_key.c_str(), topic_name.c_str(), resolved_type.c_str());
+}
+
+bool TriggerTopicSubscriber::should_log_create_failure(const std::string & topic_name) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Drop expired entries at most once per period, so the map holds only topics
+  // that failed in the last 5 s and a call is one lookup, not a scan.
+  if (now - last_create_failure_sweep_ >= kCreateFailureLogPeriod) {
+    last_create_failure_sweep_ = now;
+    for (auto it = last_create_failure_log_.begin(); it != last_create_failure_log_.end();) {
+      if (now - it->second >= kCreateFailureLogPeriod) {
+        it = last_create_failure_log_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  auto [it, inserted] = last_create_failure_log_.try_emplace(topic_name, now);
+  if (inserted) {
+    return true;
+  }
+  if (now - it->second >= kCreateFailureLogPeriod) {
+    it->second = now;
+    return true;
+  }
+  return false;
 }
 
 void TriggerTopicSubscriber::unsubscribe(const std::string & handle_key) {
@@ -357,10 +407,10 @@ void TriggerTopicSubscriber::retry_pending_subscriptions() {
     std::vector<std::string> expired_keys;
 
     for (auto & [handle_key, entry] : pending_) {
-      if (now - entry.created_at > std::chrono::seconds(kPendingTimeoutSec)) {
+      if (now - entry.created_at > pending_timeout_) {
         RCLCPP_ERROR(node_->get_logger(),
-                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %ds, giving up",
-                     handle_key.c_str(), entry.topic_name.c_str(), kPendingTimeoutSec);
+                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %llds, giving up",
+                     handle_key.c_str(), entry.topic_name.c_str(), static_cast<long long>(pending_timeout_.count()));
         expired_keys.push_back(handle_key);
         continue;
       }
@@ -400,9 +450,12 @@ void TriggerTopicSubscriber::retry_pending_subscriptions() {
 
     auto slot_or_err = create_slot_unlocked(r.handle_key, r.topic_name, r.msg_type);
     if (!slot_or_err) {
-      RCLCPP_ERROR(node_->get_logger(),
-                   "TriggerTopicSubscriber: retry failed to create subscription for '%s' (handle '%s'): %s",
-                   r.topic_name.c_str(), r.handle_key.c_str(), slot_or_err.error().c_str());
+      // Throttled per topic for the same reason as in subscribe().
+      if (should_log_create_failure(r.topic_name)) {
+        RCLCPP_ERROR(node_->get_logger(),
+                     "TriggerTopicSubscriber: retry failed to create subscription for '%s' (handle '%s'): %s",
+                     r.topic_name.c_str(), r.handle_key.c_str(), slot_or_err.error().c_str());
+      }
       continue;  // leave it pending; a later tick retries until the timeout
     }
     // Populate the entry BEFORE the lock. If live_'s insert throws bad_alloc

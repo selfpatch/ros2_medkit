@@ -45,6 +45,7 @@ from ros2_medkit_test_utils.constants import (
     DISCOVERY_TIMEOUT,
     get_test_domain_id,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
@@ -134,6 +135,8 @@ def generate_test_description():
             'aggregation.peer_urls': [f'http://localhost:{LIVE_PORT}',
                                       f'http://localhost:{GHOST_PORT}'],
             'aggregation.peer_names': [LIVE, GHOST],
+            # The default 2 s fan-out budget is too short for a live peer under ASan.
+            'aggregation.timeout_ms': int(2000 * get_time_scale()),
         },
     )
     live_gateway = create_gateway_node(

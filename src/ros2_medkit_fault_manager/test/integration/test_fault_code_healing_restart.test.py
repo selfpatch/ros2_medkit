@@ -136,8 +136,6 @@ class TestFaultCodeHealingRestart(unittest.TestCase):
             self.node.destroy_client(client)
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=30), 0)
-        # Let discovery forget the old services before the next run.
-        time.sleep(1.0)
 
     def _call(self, client, request):
         future = client.call_async(request)

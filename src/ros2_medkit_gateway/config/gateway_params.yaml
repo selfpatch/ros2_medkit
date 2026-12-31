@@ -44,7 +44,8 @@ ros2_medkit_gateway:
       bind_wait_sec: 70
 
       # Port for REST API
-      # Valid range: 1024-65535
+      # Valid range: 0 or 1024-65535. 0 = a free port the kernel picks at bind time; the
+      # gateway names it in its "ready on" log line.
       port: 8080
 
       # Number of worker threads in the HTTP request pool (cpp-httplib).
@@ -369,6 +370,13 @@ ros2_medkit_gateway:
             status: ""
             metadata: ""
 
+    # Request auditing works independently of authentication.
+    audit:
+      enabled: false
+      record_for: "write"  # Options: none, write, all
+      # No paths are excluded by default.
+      # exclude_paths: ["/api/v1/health", "/api/v1/docs", "/api/v1/**/docs"]
+
     # Authentication Configuration (REQ_INTEROP_086, REQ_INTEROP_087)
     # JWT-based authentication with Role-Based Access Control (RBAC)
     auth:
@@ -576,6 +584,17 @@ ros2_medkit_gateway:
         # Empty string = in-memory only (default for development)
         # Example: "/var/lib/ros2_medkit/triggers.db"
         path: ""
+
+      # Period of the retry that subscribes a data trigger whose topic is not
+      # resolvable yet (publisher not up, or trigger restored before discovery).
+      # Range 100-60000; a value outside it is clamped with a warning.
+      # Default: 5000
+      topic_retry_interval_ms: 5000
+
+      # How long a data trigger keeps trying to resolve its topic before it gives
+      # up and logs why. Range 1-3600; clamped with a warning.
+      # Default: 60
+      topic_resolve_timeout_sec: 60
 
     # OpenAPI Documentation Endpoints
     # Controls the /docs endpoints that serve OpenAPI capability descriptions

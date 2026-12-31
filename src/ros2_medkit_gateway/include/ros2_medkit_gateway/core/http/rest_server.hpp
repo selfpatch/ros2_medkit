@@ -16,6 +16,7 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -29,6 +30,7 @@
 #include "ros2_medkit_gateway/core/http/handlers/handlers.hpp"
 #include "ros2_medkit_gateway/core/http/http_server.hpp"
 #include "ros2_medkit_gateway/core/http/rate_limiter.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 
 // Forward declare RouteRegistry to avoid pulling in full header
@@ -64,7 +66,7 @@ class RESTServer {
   RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStateReader> lifecycle_reader,
              const std::string & host, int port, const CorsConfig & cors_config, const AuthConfig & auth_config,
              const RateLimitConfig & rate_limit_config, const RestConfig & rest_config,
-             const TlsConfig & tls_config = TlsConfig{});
+             const TlsConfig & tls_config = TlsConfig{}, std::unique_ptr<RequestAuditSink> audit_sink = nullptr);
   ~RESTServer();
 
   RESTServer(const RESTServer &) = delete;
@@ -79,6 +81,11 @@ class RESTServer {
   /// failed bind is logged and start() returns.
   void start();
   void stop();
+
+  /// The port the socket is bound to: the configured port, or the one the kernel picked for port 0. 0 until bound.
+  int bound_port() const {
+    return bound_port_.load();
+  }
 
   /// Set trigger handlers (called by GatewayNode after TriggerManager is created).
   /// Creates TriggerHandlers using the existing handler context and SSE client tracker.
@@ -105,6 +112,9 @@ class RESTServer {
     return auth_manager_.get();
   }
 
+  std::size_t audit_dropped_writes() const;
+  bool audit_healthy() const;
+
  private:
   void setup_routes();
 
@@ -129,12 +139,15 @@ class RESTServer {
   int port_;
   int64_t bind_wait_sec_{70};
   bool bound_{false};
+  std::atomic<int> bound_port_{0};
   CorsConfig cors_config_;
   AuthConfig auth_config_;
   TlsConfig tls_config_;
   std::unique_ptr<AuthManager> auth_manager_;
   std::unique_ptr<AuthMiddleware> auth_middleware_;
   std::unique_ptr<RateLimiter> rate_limiter_;
+  const RequestAuditFilter audit_filter_;
+  std::unique_ptr<AsyncRequestAudit> request_audit_;
 
   // HTTP/HTTPS server manager
   std::unique_ptr<HttpServerManager> http_server_;

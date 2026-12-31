@@ -33,7 +33,7 @@ All packages in the repository share the same version number.
 
 ### Version Stability [1.ii]
 
-The current version is **0.7.2**.
+The current version is **0.8.0**.
 The package follows semver; the pre-1.0 version reflects that the public API may still evolve
 based on early adopter feedback, not a lack of quality infrastructure.
 The 1.0.0 release is planned after the API has been validated through pilot deployments.
@@ -102,7 +102,7 @@ Reported on pushes to `main`, not run on pull requests:
 
 - **Coverage:** Debug build with coverage instrumentation. Reports are archived as artifacts and uploaded to [Codecov](https://codecov.io/gh/selfpatch/ros2_medkit)
 
-These jobs keep each test's result and duration (`ctest --output-junit`): Build & Test (each distro, and its graph_watchdog and PostgreSQL jobs), the Sanitizers (graph_watchdog included) and Coverage. Quality's linter tests, clang-tidy and the OPC-UA plugin workflow keep none. The last job of each CI and Quality run turns them, with every job's minutes, into one `test-ledger-rows` artifact. A daily workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) merges those rows and reports, over the last 8 days, which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
+These jobs keep each test's result and duration (`ctest --output-junit`): Build & Test (each distro, and its graph_watchdog and PostgreSQL jobs), the Sanitizers (graph_watchdog included) and Coverage. Quality's linter tests, clang-tidy and the OPC-UA plugin workflow keep none. The last job of each CI and Quality run turns them, with every job's minutes, into one `test-ledger-rows` artifact. A new push to a pull request cancels the CI, Quality and OPC-UA runs of the older commit; a cancelled run writes no rows, so the ledger leaves its tests and minutes out. A daily workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) merges those rows and reports, over the last 8 days, which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
 
 Merging additionally requires one approving review. Branch rules enforce the
 review requirement, a linear history, and two required status checks: `ci-ok`
@@ -247,7 +247,7 @@ Security issues can be reported via GitHub Security Advisories on the
 
 | Requirement | Status | Notes |
 |---|---|---|
-| Version policy | Met | Semver, all packages at 0.7.2 |
+| Version policy | Met | Semver, all packages at 0.8.0 |
 | Stable version (>=1.0.0) | Caveat | Pre-1.0; API versioned, 1.0.0 planned post-pilot |
 | Change requests | Met | All changes via PR |
 | CI | Met | Build + test on every PR that changes code, coverage on pushes to main |
@@ -259,6 +259,6 @@ Security issues can be reported via GitHub Security Advisories on the
 | Platform support | Met | Ubuntu Noble / ROS 2 Jazzy + Ubuntu Jammy / ROS 2 Humble + Ubuntu Resolute / ROS 2 Lyrical |
 | Security policy | Met | REP-2006 compliant |
 
-**Caveat:** Version is 0.7.2 (pre-1.0.0, requirement 1.ii). The REST API is versioned (`/api/v1/`)
+**Caveat:** Version is 0.8.0 (pre-1.0.0, requirement 1.ii). The REST API is versioned (`/api/v1/`)
 and the package meets all other Level 3 requirements. The 1.0.0 release is planned after
 API validation through pilot deployments.

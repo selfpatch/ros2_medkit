@@ -11,6 +11,11 @@
 #      the reporting source node's own published topics are captured
 #      (parameter snapshots.entity_default, on by default)
 #
+# Resolution is by fault CODE: this file says what a code means, not who reported
+# it. What is written belongs to the RECORD, so two per_source records of one code
+# (fault_thresholds.config_file) capture the same topics into two separate freeze
+# frames.
+#
 # A fault code listed in fault_specific (or matched by a pattern) with an
 # EMPTY topic list is an explicit per-fault opt-out: nothing is captured and
 # the entity-default fallback is skipped for that code.
@@ -111,7 +116,7 @@ rosbag:
   # Options:
   #   "entity"   - DEFAULT. Subscribe broadly for pre-roll, but on fault confirmation
   #                write only the faulting source node's topics (+ /tf, /tf_static),
-  #                resolved from the fault's reporting source. Useful black box with
+  #                resolved from the record's reporting sources. Useful black box with
   #                zero per-topic config. Falls back to the full buffer if the source
   #                cannot be resolved to a live node.
   #   "config"   - Use same topics as JSON snapshots (from this config file)
@@ -158,9 +163,13 @@ rosbag:
   format: "mcap"
 
   # Storage path for bag files (default: "" = system temp directory)
-  # Empty string uses /tmp/rosbag_snapshots/
+  # Empty string writes the bags directly into the system temp directory (TMPDIR, else /tmp),
+  # which a reboot usually empties; that directory gets no store marker.
+  # A set path gets an empty store marker file .ros2_medkit_rosbag_store.<id>.
   # Bag files are named: fault_{fault_code}_{timestamp}/ and that directory name is
-  # the recording's public id - the last segment of its bulk-data URL.
+  # the recording's public id - the last segment of its bulk-data URL. The name carries
+  # the code only: a burst of records sharing one window shares one recording, and each
+  # of them gets its own metadata row pointing at it.
   storage_path: ""
 
   # Maximum size per bag file in MB (default: 50)
@@ -172,20 +181,25 @@ rosbag:
   # Oldest bags are deleted when this limit is exceeded. This is the real disk bound;
   # max_bags_per_fault below only decides how the budget is shared out.
   # The recording just written is never deleted by this limit, even when it alone
-  # is larger: it is kept and a warning is logged.
+  # is larger: it is kept and a warning is logged. This holds without retention
+  # rules (snapshots.rosbag.retention.*, see docs/config/fault-manager.rst); with
+  # rules, or while their configuration is invalid, a new recording that does not
+  # fit can be dropped.
   max_total_storage_mb: 500
 
-  # Recordings kept per fault code (default: 1, 0 = unlimited)
-  # A fault that keeps re-confirming leaves a trail of black boxes instead of only
-  # the latest one. Past the cap the fault's OLDEST recording is dropped, and the bag
-  # is deleted once no fault still references it (a burst shares one recording).
+  # Recordings kept per record (default: 1, 0 = unlimited)
+  # A record that keeps re-confirming leaves a trail of black boxes instead of only
+  # the latest one. Past the cap the record's OLDEST recording is dropped, and the bag
+  # is deleted once no record still references it (a burst shares one recording).
   #
   # 1 is the historical behaviour: each re-confirmation replaces the previous bag.
+  # While the retention configuration is invalid no cap is applied.
   # 3 is a good starting point for an intermittent fault you are chasing.
   #
   # Think of this as fairness rather than depth: the disk is bounded by
   # max_total_storage_mb either way, and a high value lets one flapping fault consume
   # the budget and evict every other fault's recording.
+  # A retention rule's max_bags (snapshots.rosbag.retention) replaces it for its faults.
   max_bags_per_fault: 1
 
   # Maximum in-memory ring buffer size in MB (default: 256)
@@ -201,8 +215,10 @@ rosbag:
   # Auto-cleanup bag files when fault is cleared (default: true)
   # When true, bag files are deleted when ClearFault is called
   # When false, bag files persist until manually deleted or storage limit hit
-  # No effect once max_bags_per_fault is anything other than 1: a configured
-  # history governs retention instead, and an acknowledgement leaves it alone
+  # No effect for a fault whose cap is anything other than 1 (its retention rule's
+  # max_bags, else max_bags_per_fault): a configured history governs retention
+  # instead, and an acknowledgement leaves it alone
+  # A retention rule's on_cleared (keep or delete) replaces it for the faults it covers
   auto_cleanup: true
 
 # =============================================================================

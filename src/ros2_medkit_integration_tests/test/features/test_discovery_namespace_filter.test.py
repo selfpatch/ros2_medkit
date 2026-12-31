@@ -29,7 +29,6 @@ import unittest
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -85,15 +84,12 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=demo_nodes + [unmanifested_chassis_node, unmanifested_engine_node],
-    )
-
     return (
         LaunchDescription([
             gateway_node,
-            delayed,
+            *demo_nodes,
+            unmanifested_chassis_node,
+            unmanifested_engine_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway_node},

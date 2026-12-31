@@ -33,14 +33,16 @@ because the qualifier itself is ambiguous.
 ADDRESSING SECOND, and it has exactly two cases, decided per collection rather
 than per handler:
 
-  a LEAF-OWNED item  - a topic, an operation, a configuration key - belongs to
-                       one leaf, and is addressed "<leaf>:<item>".
-  an AGGREGATE item  - a fault, which has one code and a SET of reporting
-                       sources - belongs to the aggregate itself, and is
+  a LEAF-OWNED item  - a topic, an operation, a configuration key, a fault
+                       record - belongs to one leaf, and is addressed
+                       "<leaf>:<item>". A fault record is (fault_code,
+                       reporting source), and the source is the leaf.
+  an AGGREGATE item  - one a grouping computes over its members rather than
+                       holds - belongs to the aggregate itself, and is
                        addressed by its own id while naming its contributors.
 
-Faults, logs and bulk-data are not exceptions to the model; they are the second
-case. Which case a collection is, is declared once.
+Logs and bulk-data are not exceptions to the model. Which case a collection is,
+is declared once.
 
 WHAT THIS SUITE EXISTS TO PREVENT, all three measured on this topology:
 
@@ -98,7 +100,7 @@ import unittest
 from urllib.parse import quote
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing.actions
 import requests
@@ -402,56 +404,53 @@ def generate_test_description():
         extra_env=peer_domain_env,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=(
-            create_demo_nodes(PRIMARY_NODES, lidar_faulty=False)
-            + create_demo_nodes(PEER_NODES, lidar_faulty=False, extra_env=peer_domain_env)
-            # Built inline because create_demo_nodes takes its namespace from a
-            # fixed registry and cannot place a node elsewhere.
-            + [launch_ros.actions.Node(
-                package='ros2_medkit_integration_tests',
-                executable='demo_calibration_service',
-                name='calibration',
-                namespace=PEER_CALIBRATION_NAMESPACE,
-                output='screen',
-                additional_env=peer_domain_env,
-            )]
-            + [launch_ros.actions.Node(
-                package='ros2_medkit_integration_tests',
-                executable='demo_long_calibration_action',
-                name='long_calibration',
-                namespace=PEER_LONG_NAMESPACE,
-                output='screen',
-                additional_env=peer_domain_env,
-            )]
-            + [launch_ros.actions.Node(
-                package='ros2_medkit_integration_tests',
-                executable='demo_shared_leaf',
-                name=SHARED_LEAF_NODE,
-                namespace=PRIMARY_SHARED_NAMESPACE,
-                output='screen',
-            )]
-            + [launch_ros.actions.Node(
-                package='ros2_medkit_integration_tests',
-                executable='demo_shared_leaf',
-                name=SHARED_LEAF_NODE,
-                namespace=PEER_SHARED_NAMESPACE,
-                output='screen',
-                additional_env=peer_domain_env,
-            )]
-            + [
-                create_fault_manager_node(rosbag_enabled=False),
-                create_fault_manager_node(rosbag_enabled=False, extra_env=peer_domain_env),
-            ]
-        ),
+    started = (
+        create_demo_nodes(PRIMARY_NODES, lidar_faulty=False)
+        + create_demo_nodes(PEER_NODES, lidar_faulty=False, extra_env=peer_domain_env)
+        # Built inline because create_demo_nodes takes its namespace from a
+        # fixed registry and cannot place a node elsewhere.
+        + [launch_ros.actions.Node(
+            package='ros2_medkit_integration_tests',
+            executable='demo_calibration_service',
+            name='calibration',
+            namespace=PEER_CALIBRATION_NAMESPACE,
+            output='screen',
+            additional_env=peer_domain_env,
+        )]
+        + [launch_ros.actions.Node(
+            package='ros2_medkit_integration_tests',
+            executable='demo_long_calibration_action',
+            name='long_calibration',
+            namespace=PEER_LONG_NAMESPACE,
+            output='screen',
+            additional_env=peer_domain_env,
+        )]
+        + [launch_ros.actions.Node(
+            package='ros2_medkit_integration_tests',
+            executable='demo_shared_leaf',
+            name=SHARED_LEAF_NODE,
+            namespace=PRIMARY_SHARED_NAMESPACE,
+            output='screen',
+        )]
+        + [launch_ros.actions.Node(
+            package='ros2_medkit_integration_tests',
+            executable='demo_shared_leaf',
+            name=SHARED_LEAF_NODE,
+            namespace=PEER_SHARED_NAMESPACE,
+            output='screen',
+            additional_env=peer_domain_env,
+        )]
+        + [
+            create_fault_manager_node(rosbag_enabled=False),
+            create_fault_manager_node(rosbag_enabled=False, extra_env=peer_domain_env),
+        ]
     )
 
     launch_description = LaunchDescription([
         SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
         primary_gateway,
         peer_gateway,
-        delayed,
+        *started,
         launch_testing.actions.ReadyToTest(),
     ])
 

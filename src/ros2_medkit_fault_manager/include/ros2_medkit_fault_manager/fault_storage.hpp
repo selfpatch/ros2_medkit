@@ -21,7 +21,9 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "ros2_medkit_fault_detection/fault_types.hpp"
@@ -60,7 +62,9 @@ struct DebounceConfig {
   /// Default: 3 (3 more PASSED than FAILED events to heal).
   int32_t healing_threshold{3};
 
-  /// Whether CRITICAL severity bypasses debounce and confirms immediately.
+  /// Whether a CRITICAL record confirms immediately on a FAILED report, bypassing debounce and the
+  /// HEALED latch. A shared record (owner kSharedOwner) goes by the report's severity, any other
+  /// record by its stored severity.
   bool critical_immediate_confirm{true};
 
   /// Time-based auto-confirmation. If > 0, PREFAILED faults older than this are auto-confirmed.
@@ -89,21 +93,67 @@ bool is_near_miss(bool is_failed_event, const std::string & resulting_status);
 /// defaults (-1 / 3). Returns true if the config was already valid.
 bool sanitize_debounce_config(DebounceConfig & config);
 
-/// Internal fault state stored in memory. Times are wall-clock ns >= 0; 0 means never.
+/// Owner of a record that every reporting source of its fault code shares.
+///
+/// Reserved: ReportFault refuses it as a source_id, so a shared record can never be
+/// mistaken for the per-source record of a source that happens to be called `*`.
+inline constexpr const char * kSharedOwner = "*";
+
+/// Identity of one fault record: a fault code plus the owner of the record.
+///
+/// FaultManagerCore::record_id_for decides the owner. A code configured `per_source` gives
+/// each reporting source its own record (owner = the report's source_id), any other code has
+/// one record shared by every source (owner = kSharedOwner). Every piece of per-record state
+/// (status, debounce counter, occurrence count, timestamps, severity, freeze frame, snapshots,
+/// near misses, rosbag links) belongs to one record. A clear or a heal of one record never
+/// touches another record of the same code.
+///
+/// An aggregate on purpose: FaultId{code, owner} is the only way to build one, so no
+/// call site can silently pass a bare code where a record identity is required.
+struct FaultId {
+  std::string fault_code;
+  std::string owner;
+
+  bool operator==(const FaultId & other) const {
+    return fault_code == other.fault_code && owner == other.owner;
+  }
+
+  bool operator!=(const FaultId & other) const {
+    return !(*this == other);
+  }
+
+  /// Ordered by code first, so the records of one code are contiguous in a map and
+  /// the ids of one code are a range scan rather than a full sweep.
+  bool operator<(const FaultId & other) const {
+    return std::tie(fault_code, owner) < std::tie(other.fault_code, other.owner);
+  }
+};
+
+/// A stored record together with the identity it is stored under.
+struct FaultEntry {
+  FaultId id;
+  fd::FaultRecord record;
+};
+
+/// Internal fault state of one record, stored in memory. Times are wall-clock ns >= 0; 0 means never.
 struct FaultState {
   std::string fault_code;
+  /// Owner of this record. Half of the record identity.
+  std::string owner;
+  /// Every source that reported FAILED for this record. One source for a per-source record.
+  std::set<std::string> reporting_sources;
   uint8_t severity{0};
   std::string description;
   int64_t first_occurred_ns{0};
   int64_t last_occurred_ns{0};
   uint32_t occurrence_count{0};  ///< Count of genuine occurrences (new fault + each re-raise after CLEARED)
   std::string status;
-  std::set<std::string> reporting_sources;
 
   // Debounce state (internal, not exposed in Fault.msg)
   int32_t debounce_counter{0};  ///< FAILED decrements (-1), PASSED increments (+1)
   int64_t last_failed_ns{0};    ///< Wall-clock ns of last FAILED event (0 = never)
   int64_t last_passed_ns{0};    ///< Wall-clock ns of last PASSED event (0 = never)
+  int64_t confirmed_at_ns{0};   ///< Wall-clock ns of the last transition into CONFIRMED (0 = never)
 
   /// Convert to the neutral record.
   fd::FaultRecord to_record() const;
@@ -115,6 +165,7 @@ struct FaultState {
 /// one moment and only mean anything together.
 struct SnapshotData {
   std::string fault_code;
+  std::string owner{kSharedOwner};  ///< Owner of the record this reading belongs to; the shared record by default
   std::string topic;
   std::string message_type;
   std::string data;  ///< JSON-encoded message data
@@ -126,13 +177,15 @@ struct SnapshotData {
 
 /// Compact freeze-frame captured when a fault confirms: a single JSON object mapping
 /// each captured topic to its latest value at confirmation time. Unlike per-topic
-/// snapshots, a freeze-frame is keyed by fault_code (one row per code) and is RETAINED
-/// across clear_fault, so the confirmed-state record persists after acknowledgement.
-/// A row exists only for fault codes with a configured capture set; a fault code with
-/// no capture configured gets no row at all (lookup returns nullopt, never an empty {}).
+/// snapshots, a freeze-frame is keyed by the record identity (one row per
+/// (fault_code, owner) pair) and is RETAINED across clear_fault, so the confirmed-state
+/// record persists after acknowledgement. A row exists only for fault codes with a
+/// configured capture set. A fault code with no capture configured gets no row at all
+/// (lookup returns nullopt, never an empty {}).
 struct FreezeFrameData {
   std::string fault_code;
-  std::string data;  ///< Compact JSON object: {"<topic>": <value>, ...}
+  std::string owner{kSharedOwner};  ///< Owner of the record this frame belongs to; the shared record by default
+  std::string data;                 ///< Compact JSON object: {"<topic>": <value>, ...}
   int64_t captured_at_ns{0};
 };
 
@@ -146,7 +199,7 @@ struct FreezeFrameData {
 /// off the wire with its own copy of this rule; keep the two in step.
 std::string rosbag_recording_id(const std::string & file_path);
 
-/// One entry of the near-miss series for a fault code.
+/// One entry of the near-miss series of one fault record.
 ///
 /// A near miss is a FAILED report that moved the debounce counter WITHOUT the fault
 /// ending up CONFIRMED - the fault nearly happened. PASSED reports move the counter
@@ -156,21 +209,21 @@ std::string rosbag_recording_id(const std::string & file_path);
 ///
 /// The series is append-only: one entry per qualifying report, never updated in place,
 /// and RETAINED across clear_fault, because acknowledging a fault cycle must not erase
-/// the record of how often that code approached confirmation. It is bounded per fault
-/// code (see set_max_near_misses_per_fault) and evicts the OLDEST entries first, so a
+/// the record of how often that record approached confirmation. It is bounded per
+/// record (see set_max_near_misses_per_fault) and evicts the OLDEST entries first, so a
 /// long-running appliance keeps the recent series rather than freezing it at boot.
 struct NearMissRecord {
   std::string fault_code;
-  int64_t occurred_at_ns{0};    ///< Timestamp of the report that moved the counter
-  int32_t debounce_counter{0};  ///< Counter value AFTER this report
+  std::string owner{kSharedOwner};  ///< Owner of the record the series belongs to; the shared record by default
+  int64_t occurred_at_ns{0};        ///< Timestamp of the report that moved the counter
+  int32_t debounce_counter{0};      ///< Counter value AFTER this report
 
-  /// Confirmation threshold the report was evaluated against. With per-entity overrides this is
-  /// the threshold of the REPORTING SOURCE, while the counter is shared by every source of the
-  /// code, so it is not by itself the distance to confirmation for the fault as a whole.
+  /// Confirmation threshold the report was evaluated against: the distance to confirmation of
+  /// the record's counter at that moment.
   int32_t confirmation_threshold{0};
 
   uint8_t severity{0};    ///< Severity carried by the report
-  std::string source_id;  ///< Reporting source
+  std::string source_id;  ///< Source that sent the report; one record can hold reports of several
 
   /// Fault status after the report was applied. Never CONFIRMED - that is what makes the report a
   /// near miss. It separates a counter climbing from a resting state (PREFAILED) from one walking
@@ -186,7 +239,8 @@ struct NearMissRecord {
 /// only when its last row goes.
 struct RosbagFileInfo {
   std::string fault_code;
-  std::string recording_id;  ///< Basename of file_path; shared by every row of a burst
+  std::string owner{kSharedOwner};  ///< Owner of the record holding this link; the shared record by default
+  std::string recording_id;         ///< Basename of file_path; shared by every row of a burst
   std::string file_path;
   std::string format;        ///< "sqlite3" or "mcap"
   double duration_sec{0.0};  ///< Total duration of recorded data
@@ -194,7 +248,45 @@ struct RosbagFileInfo {
   int64_t created_at_ns{0};  ///< Timestamp when bag was created
 };
 
+/// One link between a fault record and a recording: the unit a rosbag row stores.
+struct RosbagLink {
+  std::string fault_code;
+  std::string file_path;
+  std::string owner{kSharedOwner};  ///< Owner of the record holding the link; the shared record by default
+};
+
+/// Rosbag row changes applied together by FaultStorage::apply_rosbag_changes().
+struct RosbagChangeSet {
+  std::vector<RosbagFileInfo> insert;          ///< Upsert on (fault_code, owner, file_path)
+  std::vector<RosbagLink> remove;              ///< Remove these links
+  std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
+};
+
+/// What apply_rosbag_changes() reports back.
+struct RosbagApplyResult {
+  /// Each path whose last link the call removed, once, in ascending order. A path another link
+  /// still references is not listed. The caller decides what to do with the directory.
+  std::vector<std::string> orphaned_paths;
+};
+
+/// Thrown by FaultStorage::apply_rosbag_changes() when a commit was sent and the storage cannot tell
+/// whether it was applied: the rows may or may not have changed.
+class RosbagCommitInDoubt : public std::runtime_error {
+ public:
+  explicit RosbagCommitInDoubt(const std::string & detail)
+    : std::runtime_error("the commit outcome is unknown: " + detail) {
+  }
+};
+
+/// Check the precondition of FaultStorage::apply_rosbag_changes() the same way in every backend.
+/// @throws std::invalid_argument when @p changes inserts and removes the same link, directly or
+///         through remove_recordings of an inserted row's recording id
+void check_rosbag_change_set(const RosbagChangeSet & changes);
+
 /// Abstract interface for fault storage backends
+///
+/// A read that fails throws. An empty result, a nullopt, false or 0 from a read always means the
+/// storage holds nothing that matches, never that the read failed.
 class FaultStorage {
  public:
   /// Thrown by a backend that cannot reach its database server. The node keeps running and answers with an error.
@@ -210,10 +302,43 @@ class FaultStorage {
       return message.c_str();
     }
 
-    virtual ~IgnorableConnectionException() = default;
+    ~IgnorableConnectionException() override = default;
+  };
+
+  /// Thrown by report_fault_event() and clear_fault() when a commit was sent and the storage cannot tell whether it
+  /// was applied.
+  class CommitInDoubtException : public IgnorableConnectionException {
+   public:
+    explicit CommitInDoubtException(const std::string & msg, std::optional<int64_t> transaction_id = std::nullopt)
+      : IgnorableConnectionException(msg), transaction_id_(transaction_id) {
+    }
+
+    /// The id of the transaction, for commit_status(). Unset when the storage did not read one.
+    const std::optional<int64_t> & transaction_id() const {
+      return transaction_id_;
+    }
+
+   private:
+    std::optional<int64_t> transaction_id_;
+  };
+
+  /// Whether a transaction committed, as far as the storage knows.
+  enum class CommitStatus {
+    kCommitted,     ///< The transaction committed.
+    kNotCommitted,  ///< The transaction did not commit, and never will.
+    kUnknown,       ///< The storage cannot tell.
   };
 
   virtual ~FaultStorage() = default;
+
+  /// Whether the transaction @p transaction_id committed. The id comes from a CommitInDoubtException; the caller
+  /// asks only after one. The default answers kUnknown.
+  /// @throws IgnorableConnectionException when the storage cannot be reached; the caller asks again later.
+  ///         The caller takes any other exception as kUnknown.
+  virtual CommitStatus commit_status(int64_t transaction_id) const {
+    (void)transaction_id;
+    return CommitStatus::kUnknown;
+  }
 
   /// Set debounce configuration
   virtual void set_debounce_config(const DebounceConfig & config) = 0;
@@ -222,16 +347,19 @@ class FaultStorage {
   virtual DebounceConfig get_debounce_config() const = 0;
 
   /// Report a fault event (FAILED or PASSED)
-  /// @param fault_code Global fault identifier
+  /// @param id The record this event applies to, as FaultManagerCore::record_id_for decided it.
+  ///        The event creates that record when none exists and the event is FAILED.
   /// @param kind Whether the report is a FAILED or a PASSED event
   /// @param severity Fault severity level (only used for FAILED events)
   /// @param description Human-readable description (only used for FAILED events)
-  /// @param source_id Reporting source identifier
+  /// @param source_id Source that sent the report. A FAILED event adds it to the record's
+  ///        reporting sources and the near-miss series keeps it per entry.
   /// @param timestamp_ns Wall-clock time of the event, ns (>= 0)
-  /// @param config Debounce configuration to apply for this event (resolved per-entity by the node)
-  /// @return true if this is a new occurrence (new fault or reactivated CLEARED fault),
-  ///         false if existing active fault was updated
-  virtual bool report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
+  /// @param config Debounce configuration to apply for this event (resolved per entity and code by the core)
+  /// @return true if this is a new occurrence (new record or reactivated CLEARED record),
+  ///         false if an existing active record was updated
+  /// @throws CommitInDoubtException when the outcome of the commit is unknown
+  virtual bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity,
                                   const std::string & description, const std::string & source_id, int64_t timestamp_ns,
                                   const DebounceConfig & config) = 0;
 
@@ -240,48 +368,57 @@ class FaultStorage {
   /// @param severity Severity level to filter (if filter_by_severity is true)
   /// @param statuses List of statuses to include (empty = CONFIRMED only)
   /// @return Vector of matching faults
-  virtual std::vector<fd::FaultRecord> list_faults(bool filter_by_severity, uint8_t severity,
-                                                   const std::vector<std::string> & statuses) const = 0;
-
-  /// Get a single fault by fault_code
-  /// @param fault_code The fault code to look up
-  /// @return The fault if found, nullopt otherwise
-  virtual std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const = 0;
-
-  /// Clear a fault by fault_code (manual acknowledgment). Drops the fault's per-topic snapshots;
-  /// the freeze-frame and the near-miss series are RETAINED, because they outlive a single fault
-  /// cycle and cannot be reconstructed afterwards.
-  /// @param fault_code The fault code to clear
-  /// @return true if fault was found and cleared, false if not found
-  virtual bool clear_fault(const std::string & fault_code) = 0;
-
-  /// Get total number of stored faults
-  virtual size_t size() const = 0;
-
-  /// Check if a fault exists
-  virtual bool contains(const std::string & fault_code) const = 0;
-
-  /// Check and confirm PREFAILED faults that have been pending too long (time-based confirmation)
-  /// @param now_ns Wall-clock time for age calculation, ns
-  /// @return Fault codes that were confirmed by this call (so the caller can audit each).
-  virtual std::vector<std::string> check_time_based_confirmation(int64_t now_ns) = 0;
-
-  /// Set maximum snapshots per fault code (0 = unlimited)
-  virtual void set_max_snapshots_per_fault(size_t /*max_count*/) {
+  std::vector<fd::FaultRecord> list_faults(bool filter_by_severity, uint8_t severity,
+                                           const std::vector<std::string> & statuses) const {
+    std::vector<fd::FaultRecord> records;
+    for (auto & entry : list_fault_entries(filter_by_severity, severity, statuses)) {
+      records.push_back(std::move(entry.record));
+    }
+    return records;
   }
 
-  /// Cap on RECORDINGS retained per fault code (0 = unlimited).
+  /// list_faults with the identity each record is stored under.
+  virtual std::vector<FaultEntry> list_fault_entries(bool filter_by_severity, uint8_t severity,
+                                                     const std::vector<std::string> & statuses) const = 0;
+
+  /// Get a single fault record
+  /// @param id The record to look up
+  /// @return The record, or nullopt when the storage holds no record with this id
+  /// @throws std::exception when the read fails; a failed read never returns nullopt
+  virtual std::optional<fd::FaultRecord> get_fault(const FaultId & id) const = 0;
+
+  /// The identity of every record carrying @p fault_code: one shared record, or one per
+  /// source for a per-source code, or both after the mode of the code changed.
   ///
-  /// Enforced inside store_rosbag_file(s), atomically with the insert: past the cap
-  /// the fault's OLDEST recordings lose their row, and a bag whose last referencing
-  /// row goes is unlinked once the store is durable.
-  ///
-  /// Keep-newest, the same direction as set_max_snapshots_per_fault. The two caps
-  /// differ in unit, not in policy: that one evicts whole capture SETS, this one
-  /// evicts RECORDINGS. A bag is evidence about a machine you are about to inspect,
-  /// so the recent one wins; and keep-newest at 1 is exactly the pre-#620
-  /// behaviour, which is what makes the default a no-op.
-  virtual void set_max_rosbags_per_fault(size_t /*max_count*/) {
+  /// The candidates behind an unscoped service call; the core picks among them by status
+  /// and the configured mode of the code (FaultManagerCore::resolve_target).
+  /// Returns them ordered by owner, so an ambiguity message is stable.
+  /// @param fault_code The fault code to look up
+  /// @return Every record id carrying the code, empty when none does
+  virtual std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const = 0;
+
+  /// Clear one fault record (manual acknowledgment). Drops that record's per-topic snapshots.
+  /// The freeze-frame and the near-miss series are RETAINED, because they outlive a single fault
+  /// cycle and cannot be reconstructed afterwards. Another record of the same code is
+  /// untouched, snapshots included.
+  /// @param id The record to clear
+  /// @return true if the record was found and cleared, false if not found
+  /// @throws CommitInDoubtException when the outcome of the commit is unknown
+  virtual bool clear_fault(const FaultId & id) = 0;
+
+  /// Get total number of stored fault records
+  virtual size_t size() const = 0;
+
+  /// Check if a fault record exists
+  virtual bool contains(const FaultId & id) const = 0;
+
+  /// Check and confirm PREFAILED records that have been pending too long (time-based confirmation)
+  /// @param now_ns Wall-clock time for age calculation, ns
+  /// @return The records that were confirmed by this call (so the caller can audit each).
+  virtual std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) = 0;
+
+  /// Set maximum snapshots per fault record (0 = unlimited)
+  virtual void set_max_snapshots_per_fault(size_t /*max_count*/) {
   }
 
   /// Whether acknowledging a fault keeps the value snapshots it captured.
@@ -318,16 +455,15 @@ class FaultStorage {
   /// @param snapshot The snapshot data to store
   virtual void store_snapshot(const SnapshotData & snapshot) = 0;
 
-  /// Get snapshots for a fault, NEWEST capture set first.
+  /// Get snapshots of one fault record, NEWEST capture set first.
   ///
   /// Ordered by capture_id descending, then captured_at_ns descending, in every
   /// backend. Readers fold rows into a per-topic map, so insertion order would let
   /// an older capture's values win on one backend and not the other.
-  /// @param fault_code The fault code to get snapshots for
+  /// @param id The record to get snapshots for
   /// @param topic_filter Optional topic filter (empty = all topics)
-  /// @return Vector of snapshots for the fault
-  virtual std::vector<SnapshotData> get_snapshots(const std::string & fault_code,
-                                                  const std::string & topic_filter = "") const = 0;
+  /// @return Vector of snapshots of the record
+  virtual std::vector<SnapshotData> get_snapshots(const FaultId & id, const std::string & topic_filter = "") const = 0;
 
   /// Highest capture_id any stored snapshot holds, across every fault (0 when none).
   ///
@@ -339,22 +475,23 @@ class FaultStorage {
     return 0;
   }
 
-  /// Store the compact freeze-frame captured for a fault (JSON dict of topic values).
-  /// Keyed by fault_code: a later capture for the same code replaces the frame. The frame
+  /// Store the compact freeze-frame captured for a fault record (JSON dict of topic values).
+  /// Keyed by the record identity carried on @p frame: a later capture for the same record
+  /// replaces the frame, and another owner's record of the same code keeps its own. The frame
   /// is retained across clear_fault so the confirmed-state record survives acknowledgement.
-  /// Storage is bounded by the number of distinct fault codes (one row per code, replaced
-  /// in place); rows are never evicted. Faults themselves are never deleted (clear_fault
-  /// only flips status), so there is currently no delete hook to tie eviction to.
-  /// @param frame The freeze-frame to store
+  /// Storage is bounded by the number of distinct records (one row per record, replaced in
+  /// place), and rows are never evicted. Records themselves are never deleted (clear_fault only
+  /// flips status), so there is currently no delete hook to tie eviction to.
+  /// @param frame The freeze-frame to store, carrying fault_code and owner
   virtual void store_freeze_frame(const FreezeFrameData & frame) = 0;
 
-  /// Get the freeze-frame captured for a fault, if any.
-  /// @param fault_code The fault code to look up
-  /// @return The freeze-frame if one was captured, nullopt otherwise (including fault
-  ///         codes with no capture configured, which never get a row)
-  virtual std::optional<FreezeFrameData> get_freeze_frame(const std::string & fault_code) const = 0;
+  /// Get the freeze-frame captured for a fault record, if any.
+  /// @param id The record to look up
+  /// @return The freeze-frame if one was captured, nullopt otherwise (including records
+  ///         with no capture configured, which never get a row)
+  virtual std::optional<FreezeFrameData> get_freeze_frame(const FaultId & id) const = 0;
 
-  /// Set the maximum number of near-miss entries retained per fault code.
+  /// Set the maximum number of near-miss entries retained per fault record.
   ///
   /// Entries beyond the bound are evicted oldest-first, including entries already stored when the
   /// bound is applied. 0 means unlimited, and so does any bound larger than the storage backend
@@ -367,81 +504,43 @@ class FaultStorage {
     return 0;
   }
 
-  /// Get the near-miss series for a fault code, oldest entry first.
-  /// The series survives clear_fault; an unknown or never-near-missed code returns empty.
-  /// @param fault_code The fault code to look up
+  /// Get the near-miss series of one fault record, oldest entry first.
+  /// The series survives clear_fault. An unknown or never-near-missed record returns empty.
+  /// @param id The record to look up
   /// @return The retained near-miss entries in chronological order
-  virtual std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const = 0;
+  virtual std::vector<NearMissRecord> get_near_misses(const FaultId & id) const = 0;
 
-  /// Store rosbag file metadata for a fault
-  /// @param info The rosbag file info to store (replaces any existing entry for fault_code)
-  virtual void store_rosbag_file(const RosbagFileInfo & info) = 0;
+  /// Apply a set of rosbag row changes in one transaction. The only write of the rosbag rows;
+  /// core::RosbagRetention makes every retention decision on top of it.
+  ///
+  /// - All or nothing: when anything throws, no row has changed. Except RosbagCommitInDoubt: the rows
+  ///   may then be either way.
+  /// - Applies no per-fault cap.
+  /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
+  /// - Precondition: the set never inserts and removes the same link, directly or through
+  ///   remove_recordings of an inserted row's recording id. A violation throws
+  ///   std::invalid_argument before any row changes. With it, applying a set twice leaves the
+  ///   same rows and the second call returns no orphaned paths.
+  /// An empty recording id in remove_recordings matches nothing.
+  virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
 
-  /// Store one row per fault of a burst that shares a recording.
+  /// The MOST RECENT recording of a fault record, or nullopt.
   ///
-  /// Implementations MUST be all-or-nothing. The caller treats a throw as "no row
-  /// was written" and discards the recording, so a batch that stored some rows and
-  /// then threw would leave those rows naming a bag that has just been removed:
-  /// unreadable for good, and still charged against the storage quota, which sums
-  /// rows. Both in-tree backends satisfy this - SQLite through a transaction, the
-  /// in-memory one by publishing the whole batch at once.
-  ///
-  /// The default below does NOT satisfy it and exists only so a backend that cannot
-  /// fail per row keeps compiling. Override it in anything that can.
-  ///
-  /// @param infos The rows to store (typically all pointing at one file_path)
-  virtual void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) {
-    for (const auto & info : infos) {
-      store_rosbag_file(info);
-    }
-  }
-
-  /// The MOST RECENT recording of a fault, or nullopt.
-  ///
-  /// A fault can hold several recordings, so "the" recording is a choice: newest
+  /// A record can hold several recordings, so "the" recording is a choice: newest
   /// wins, because a black box is evidence about the machine you are about to
   /// inspect. Implementations must order deterministically - an unordered pick
   /// serves an arbitrary recording, which no test catches reliably.
-  /// @param fault_code The fault code to get rosbag for
+  /// @param id The record to get rosbag for
   /// @return Rosbag file info if exists, nullopt otherwise
-  virtual std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const = 0;
+  virtual std::optional<RosbagFileInfo> get_rosbag_file(const FaultId & id) const = 0;
 
-  /// Every recording of a fault, newest first.
-  virtual std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const = 0;
+  /// Every recording of a fault record, newest first.
+  virtual std::vector<RosbagFileInfo> get_rosbag_files(const FaultId & id) const = 0;
 
-  /// Every row of one recording - one per fault the recording covers. Backs the
+  /// Every row of one recording - one per record the recording covers. Backs the
   /// bulk-data download and the entity authorization scope check, both of which
   /// start from a recording id and need the faults behind it.
   virtual std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const = 0;
-
-  /// Delete one whole recording: every fault's link to it, and the bag. This is the
-  /// right unit for quota eviction and for a bag that has vanished from disk - both
-  /// are facts about the recording, not about one fault that happens to reference it.
-  /// @return number of rows removed
-  virtual size_t delete_rosbag_recording(const std::string & recording_id) = 0;
-
-  /// Delete rosbag file record and the actual file for a fault. Faults from one
-  /// burst can share a recording; the file is unlinked only with the last record
-  /// that references it.
-  /// @param fault_code The fault code to delete rosbag for
-  /// @return true if record was deleted, false if not found
-  virtual bool delete_rosbag_file(const std::string & fault_code) = 0;
-
-  /// Delete the records of several faults (typically the whole burst behind one
-  /// recording). Backends with real transactions (SQLite) remove the rows
-  /// atomically and unlink the file only after the commit, so a crash mid-delete
-  /// never leaves a row pointing at a removed bag. Default: plain loop.
-  /// @param fault_codes The fault codes to delete rosbag records for
-  /// @return Number of records actually deleted
-  virtual size_t delete_rosbag_files(const std::vector<std::string> & fault_codes) {
-    size_t deleted = 0;
-    for (const auto & code : fault_codes) {
-      if (delete_rosbag_file(code)) {
-        ++deleted;
-      }
-    }
-    return deleted;
-  }
 
   /// Get total size of all stored rosbag files in bytes, counting a shared
   /// recording once regardless of how many faults reference it
@@ -452,25 +551,35 @@ class FaultStorage {
   /// @return Vector of rosbag file info
   virtual std::vector<RosbagFileInfo> get_all_rosbag_files() const = 0;
 
-  /// Get rosbags for all faults associated with an entity
-  /// @param entity_fqn The entity's fully qualified name to filter by
-  /// @return Vector of rosbag file info for faults reported by this entity
+  /// Get the rosbags of every record with a reporting source equal to @p entity_fqn, newest first.
+  /// A node below the entity (`<entity_fqn>/...`) is another entity and does not match. An empty @p entity_fqn matches
+  /// nothing; the ListRosbags service refuses one before asking the store.
   virtual std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const = 0;
 
-  /// Get all stored faults regardless of status (for filtering)
-  /// @return Vector of all faults in storage
+  /// Get all stored fault records regardless of status (for filtering)
+  /// @return Vector of all records in storage
   virtual std::vector<fd::FaultRecord> get_all_faults() const = 0;
 
-  /// Predicate for reclassify_healed_as_cleared: true keeps that fault code HEALED.
+  /// The id of the rosbag store: what the store marker in storage_path must hold. nullopt while none is saved.
+  /// @throws a storage failure
+  virtual std::optional<std::string> get_rosbag_store_id() const = 0;
+
+  /// Save @p store_id as the id of the rosbag store, replacing the one saved before.
+  /// @throws a storage failure
+  virtual void set_rosbag_store_id(const std::string & store_id) = 0;
+
+  /// Predicate for reclassify_healed_as_cleared: true keeps records of that fault code HEALED.
   using KeepHealedFn = std::function<bool(const std::string & fault_code)>;
 
-  /// One-time startup cleanup: reclassify HEALED faults as CLEARED, so a HEALED row left by a
+  /// One-time startup cleanup: reclassify HEALED records as CLEARED, so a HEALED row left by a
   /// previous (healing-enabled) run does not behave inconsistently under the latch.
   /// Default is a no-op (in-memory storage starts empty).
   /// @param keep_healed Codes for which this returns true stay HEALED (their own healing is still
-  ///        enabled). Empty means reclassify every HEALED fault.
-  /// @return fault codes of the reclassified faults, so the caller can audit each transition
-  virtual std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) {
+  ///        enabled). Empty means reclassify every HEALED record.
+  /// @return the reclassified records, so the caller can audit each transition. Identities,
+  ///         not codes: one code can hold a HEALED record for one owner and an untouched
+  ///         CONFIRMED one for another, and auditing by code would claim both moved.
+  virtual std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) {
     (void)keep_healed;
     return {};
   }
@@ -491,22 +600,23 @@ class InMemoryFaultStorage : public FaultStorage {
   void set_debounce_config(const DebounceConfig & config) override;
   DebounceConfig get_debounce_config() const override;
 
-  bool report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
-                          const std::string & description, const std::string & source_id, int64_t timestamp_ns,
-                          const DebounceConfig & config) override;
+  bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity, const std::string & description,
+                          const std::string & source_id, int64_t timestamp_ns, const DebounceConfig & config) override;
 
-  std::vector<fd::FaultRecord> list_faults(bool filter_by_severity, uint8_t severity,
-                                           const std::vector<std::string> & statuses) const override;
+  std::vector<FaultEntry> list_fault_entries(bool filter_by_severity, uint8_t severity,
+                                             const std::vector<std::string> & statuses) const override;
 
-  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override;
+  std::optional<fd::FaultRecord> get_fault(const FaultId & id) const override;
 
-  bool clear_fault(const std::string & fault_code) override;
+  std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
+
+  bool clear_fault(const FaultId & id) override;
 
   size_t size() const override;
 
-  bool contains(const std::string & fault_code) const override;
+  bool contains(const FaultId & id) const override;
 
-  std::vector<std::string> check_time_based_confirmation(int64_t now_ns) override;
+  std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) override;
 
   void set_max_snapshots_per_fault(size_t max_count) override;
   void set_retain_snapshots_on_clear(bool retain) override;
@@ -514,56 +624,50 @@ class InMemoryFaultStorage : public FaultStorage {
 
   void store_snapshot(const SnapshotData & snapshot) override;
   void store_snapshots(const std::vector<SnapshotData> & snapshots) override;
-  std::vector<SnapshotData> get_snapshots(const std::string & fault_code,
-                                          const std::string & topic_filter = "") const override;
+  std::vector<SnapshotData> get_snapshots(const FaultId & id, const std::string & topic_filter = "") const override;
   int64_t get_max_capture_id() const override;
 
   void store_freeze_frame(const FreezeFrameData & frame) override;
-  std::optional<FreezeFrameData> get_freeze_frame(const std::string & fault_code) const override;
-
-  void set_max_rosbags_per_fault(size_t max_count) override;
+  std::optional<FreezeFrameData> get_freeze_frame(const FaultId & id) const override;
 
   size_t set_max_near_misses_per_fault(size_t max_count) override;
-  std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
+  std::vector<NearMissRecord> get_near_misses(const FaultId & id) const override;
 
-  void store_rosbag_file(const RosbagFileInfo & info) override;
-  /// All-or-nothing, as the base class requires: the batch is built beside the live
-  /// map and swapped in, so a throw leaves the store exactly as it was.
-  void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) override;
-  std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
-  std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
+  std::optional<RosbagFileInfo> get_rosbag_file(const FaultId & id) const override;
+  std::vector<RosbagFileInfo> get_rosbag_files(const FaultId & id) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
-  bool delete_rosbag_file(const std::string & fault_code) override;
-  size_t delete_rosbag_recording(const std::string & recording_id) override;
   size_t get_total_rosbag_storage_bytes() const override;
   std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
-  std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
+  std::optional<std::string> get_rosbag_store_id() const override;
+  void set_rosbag_store_id(const std::string & store_id) override;
+  std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
  private:
   /// Update fault status based on debounce counter and given config
   void update_status(FaultState & state, const DebounceConfig & config);
+
+  /// Apply one report to the stored @p state, whose status was @p status_before. Returns whether
+  /// it is a new occurrence. @p shared: a shared record (it confirms a CRITICAL report on the report's own
+  /// severity, a per-source record on its stored one). The caller restores @p state when this throws.
+  bool update_fault_state(FaultState & state, const std::string & status_before, bool is_failed, uint8_t severity,
+                          const std::string & description, const std::string & source_id, int64_t timestamp_ns,
+                          const DebounceConfig & config, bool shared);
 
   /// Append one entry to the near-miss series for @p state and evict the oldest entries beyond
   /// max_near_misses_per_fault_. Caller holds mutex_ and has already applied the report to @p state.
   void record_near_miss(const FaultState & state, const DebounceConfig & config, uint8_t severity,
                         const std::string & source_id, int64_t timestamp_ns);
 
-  /// Whether a fault other than @p fault_code still references @p file_path.
-  /// One recording can back several faults of the same burst, so the bag must
-  /// only be unlinked once the last of them is gone. Caller holds mutex_.
-
-  /// Whether any row at all still references @p file_path. Caller holds mutex_.
-  bool path_referenced(const std::string & file_path) const;
-
   mutable std::mutex mutex_;
-  std::map<std::string, FaultState> faults_;
+  std::map<FaultId, FaultState> faults_;
   std::vector<SnapshotData> snapshots_;
-  std::map<std::string, FreezeFrameData> freeze_frames_;  ///< fault_code -> freeze-frame (retained across clear)
+  std::map<FaultId, FreezeFrameData> freeze_frames_;  ///< record -> freeze-frame (retained across clear)
   /// One entry per LINK, mirroring the flat SQLite table rather than a map keyed by
-  /// fault code - a fault holds several recordings now, and a recording several
-  /// faults.
+  /// the record - a record holds several recordings now, and a recording several
+  /// records.
   ///
   /// `seq` is the in-memory twin of SQLite's autoincrement id and is load-bearing,
   /// not decoration: a burst stamps ONE created_at_ns across every row it writes, so
@@ -576,15 +680,12 @@ class InMemoryFaultStorage : public FaultStorage {
   };
   std::vector<RosbagRow> rosbag_files_;
   uint64_t rosbag_seq_{0};
-  /// Defaults to 1, the pre-#620 behaviour: a new recording replaces the old one.
-  /// A backend constructed directly (tests, embedders) therefore behaves exactly as
-  /// it always did until someone opts into a history. 0 = unlimited.
-  size_t max_rosbags_per_fault_{1};
-  std::map<std::string, std::vector<NearMissRecord>> near_misses_;  ///< fault_code -> series (retained across clear)
+  std::map<FaultId, std::vector<NearMissRecord>> near_misses_;  ///< record -> series (retained across clear)
   DebounceConfig config_;
   size_t max_snapshots_per_fault_{0};  ///< 0 = unlimited
   bool retain_snapshots_on_clear_{false};
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
+  std::optional<std::string> rosbag_store_id_;
 };
 
 }  // namespace ros2_medkit_fault_manager

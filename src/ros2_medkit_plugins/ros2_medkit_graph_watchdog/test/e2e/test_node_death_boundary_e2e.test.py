@@ -81,8 +81,8 @@ launch and which assertions run:
   entity cannot decide the row - then, once the configured grace has had time to elapse, the
   fault must still arrive and name the node: the large value delays the report, it does not
   swallow it. RED.
-- "b6_never_armed_below_grace_then_gone": TARGET_NODE launched WITHOUT auto_activate, so it
-  sits at "unconfigured" its entire life and never once reaches "active" - the gate's
+- "b6_never_armed_below_grace_then_gone": TARGET_NODE, started by the row without
+  auto_activate, stays "unconfigured" its entire life and never once reaches "active" - the gate's
   per-entity `armed` precondition (LifecycleWatcher::node_ok()) is therefore false for the
   whole test, and node_death can never track it (NodeLivenessTracker only ever tracks a key
   the gate has armed at least once). Killed after being observed non-active for only a
@@ -141,11 +141,12 @@ a DISAPPEARED claim depends on.
 
 import os
 import signal
+import subprocess
 import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
+from ament_index_python.packages import get_package_prefix
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -167,7 +168,9 @@ from harness import (  # noqa: E402, I100
     create_watchdog_test_launch,
     poll_cleared,
     poll_detector_status,
+    poll_every_visible_node_tracked,
     poll_faults,
+    wait_for_watchdog_ticks,
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
 )
@@ -188,6 +191,7 @@ PORT = get_test_port()
 FAULT_CODE_INACTIVE = 'GRAPH_NODE_INACTIVE'
 FAULT_CODE_DISAPPEARED = 'GRAPH_NODE_DISAPPEARED'
 DETECTOR_ID_LIFECYCLE = 'lifecycle_expectation'
+DETECTOR_ID_NODE_DEATH = 'node_death'
 _LIFECYCLE_PREFIX = f'plugins.graph_watchdog.detectors.{DETECTOR_ID_LIFECYCLE}'
 _NODE_DEATH_PREFIX = 'plugins.graph_watchdog.detectors.node_death'
 
@@ -214,6 +218,10 @@ B2_GRACE = 15
 # advances from the tracker's first SETTLED reading of "unconfigured" (LifecycleWatcher seeds
 # get_state at a bounded rate and the tracker corroborates over several ticks before trusting a
 # label), not from the moment the gateway arms or the moment this row starts polling.
+# The row starts this clock itself: it starts the node only after the armed and faults-live
+# waits, and kills it as soon as settled_inactive_nodes reaches 1, with no wait on the gateway's
+# discovery in between. (Launched with the gateway, the node's clock ran during that wait, and
+# under TSan the 15 ticks matured before the pre-kill check.)
 B6_GRACE = 15
 # B5's own grace: large relative to one restart cycle's uptime. Not load-bearing for what this
 # row actually asserts (see the module docstring - B5 checks GRAPH_NODE_DISAPPEARED only), kept
@@ -426,7 +434,7 @@ def generate_test_description():
         # see TestBoundaryInactiveBelowGraceThenGone's own class docstring and the module
         # docstring's "Which arming gate" section.
         target = _lifecycle_node_action(TARGET_NODE, respawn=False, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b3_matured_then_gone':
@@ -435,20 +443,12 @@ def generate_test_description():
         # see TestBoundaryMaturedThenGone's own class docstring and
         # _lifecycle_node_action's.
         target = _lifecycle_node_action(TARGET_NODE, respawn=False, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b4_healthy_then_gone':
         target = _lifecycle_node_action(ACTIVE_NODE, respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
-        context['target_node'] = target
-
-    if SCENARIO == 'b6_never_armed_below_grace_then_gone':
-        # auto_activate deliberately omitted (defaults False for TARGET_NODE): this row's
-        # whole claim is that the node NEVER arms - see the module docstring's "Which arming
-        # gate" section and TestBoundaryNeverArmedBelowGraceThenGone's own class docstring.
-        target = _lifecycle_node_action(TARGET_NODE, respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b5_restart_loop_still_caught':
@@ -457,7 +457,7 @@ def generate_test_description():
         # class docstring and _lifecycle_node_action's.
         target = _lifecycle_node_action(
             TARGET_NODE, respawn=True, respawn_delay=B5_RESPAWN_DELAY_SEC, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'd2_ungated_clear':
@@ -473,7 +473,7 @@ def generate_test_description():
             # No respawn: the node must STAY gone across the gateway restart, or there would be
             # nothing "stored" left for the warmup window to wrongly move toward healing.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'c4_config_endpoint_e2e':
@@ -487,7 +487,7 @@ def generate_test_description():
             sigterm_timeout='30',
             sigkill_timeout='15',
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     return launch_description, context
@@ -731,6 +731,25 @@ def _poll_lifecycle_label(client_node, service_name, expected_label, timeout=30.
         client_node.destroy_client(client)
 
 
+def _wait_until_node_death_owns(test):
+    """Wait until node_death has OWNED the target node, before it is deactivated.
+
+    node_death earns a managed node only on its own tick, with the node online and its label
+    read "active"; a deactivate that lands first leaves the node disowned. Then node_death never
+    reports the departure: absence keeps advancing lifecycle_expectation's below-grace streak
+    (B2: GRAPH_NODE_INACTIVE matures, seen under ASan where the whole sequence took 1.5 s) and
+    GRAPH_NODE_DISAPPEARED is never raised (B3). The caller's armed wait already
+    saw the label "active"; two full ticks after it, plus every visible node tracked, mean
+    node_death has run with that label in hand.
+    """
+    wait_for_watchdog_ticks(test, PORT, 2, TICK_INTERVAL_MS)
+    test.assertIsNotNone(
+        poll_every_visible_node_tracked(
+            PORT, type(test)._client_node, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC),
+        f'node_death never tracked every visible node, so {TARGET_NODE} may never have been '
+        'owned before the DEACTIVATE')
+
+
 def _call_change_state_once(client_node, service_name, transition_id, timeout=30.0):
     """One ``ChangeState`` call against `service_name`. ``True`` on ``result.success``."""
     client = client_node.create_client(ChangeState, service_name)
@@ -857,6 +876,7 @@ class TestBoundaryInactiveBelowGraceThenGone(unittest.TestCase):
             f'{TARGET_NODE} never reached "active" on its own - the trigger this row needs (a '
             'node armed for node_death, then driven non-active BELOW grace) was never set up',
         )
+        _wait_until_node_death_owns(self)
         self.assertTrue(
             _call_change_state_once(
                 type(self)._client_node, change_state_service,
@@ -979,6 +999,7 @@ class TestBoundaryMaturedThenGone(unittest.TestCase):
             f'{TARGET_NODE} never reached "active" on its own - the trigger this row needs (a '
             'node armed for node_death, then driven non-active) was never set up',
         )
+        _wait_until_node_death_owns(self)
         self.assertTrue(
             _call_change_state_once(
                 type(self)._client_node, change_state_service,
@@ -1161,19 +1182,33 @@ class TestBoundaryNeverArmedBelowGraceThenGone(unittest.TestCase):
     gate never armed, which would be its own defect, not evidence this row's fix works).
     """
 
-    @classmethod
-    def setUpClass(cls):
-        rclpy.init()
-        cls._client_node = Node('node_death_boundary_b6_client')
+    def _start_target(self):
+        """Start TARGET_NODE from the test, so this row decides when its grace clock starts.
 
-    @classmethod
-    def tearDownClass(cls):
-        cls._client_node.destroy_node()
-        rclpy.shutdown()
+        The installed binary directly, not ``ros2 run``, so the Popen pid is the node's pid
+        (see test_node_death_e2e.test.py's _spawn_renamed_node). auto_activate stays off:
+        this row's whole claim is that the node NEVER arms - see the module docstring's
+        "Which arming gate" section.
+        """
+        executable, ros_name, namespace = DEMO_NODE_REGISTRY[TARGET_NODE]
+        exe = os.path.join(
+            get_package_prefix('ros2_medkit_integration_tests'), 'lib',
+            'ros2_medkit_integration_tests', executable)
+        args = [exe, '--ros-args', '-r', f'__node:={ros_name}']
+        if namespace:
+            args += ['-r', f'__ns:={namespace}']
+        env = dict(os.environ, **get_coverage_env('ros2_medkit_integration_tests'))
+        proc = subprocess.Popen(args, env=env)
 
-    def test_never_armed_departure_matures_inactive_disappeared_silent(self, target_node):
-        get_state_service = f'/{TARGET_NODE}/get_state'
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            # The gate sees no kill inside an if, and a reaped child returns at once.
+            proc.wait(timeout=10.0 * TIME_SCALE)
+        self.addCleanup(stop)
+        return proc
 
+    def test_never_armed_departure_matures_inactive_disappeared_silent(self):
         # Global gate: see the module docstring's "Which arming gate" section - this target
         # never reaches "active", so the app_id-scoped form would wait for something that
         # never becomes true.
@@ -1183,29 +1218,17 @@ class TestBoundaryNeverArmedBelowGraceThenGone(unittest.TestCase):
         self.assertTrue(
             wait_until_faults_endpoint_live(PORT, timeout=FAULTS_LIVE_TIMEOUT_SEC),
             'GET /faults never answered 200 - nothing below would prove anything')
-        self.assertTrue(
-            _poll_apps_present(PORT, TARGET_NODE, timeout=PRESENCE_TIMEOUT_SEC),
-            f'{TARGET_NODE} never appeared on GET /apps - there is no present node here for '
-            'this row to measure',
-        )
-        self.assertTrue(
-            _poll_lifecycle_label(
-                type(self)._client_node, get_state_service, 'unconfigured',
-                timeout=PRESENCE_TIMEOUT_SEC),
-            f'{TARGET_NODE} did not sit at "unconfigured" - the trigger this row needs (a '
-            'required node that never arms) was never set up',
-        )
 
-        # settled_inactive_nodes, NOT tracked_nodes. The label above was read by the TEST's
-        # own client, which says nothing about what the watchdog has managed to read: it has
-        # its own service client, its own seed queue and a per-tick budget, and leaves the
-        # cached label empty until a seed succeeds. A node is counted in tracked_nodes the
+        # The B6_GRACE clock starts once the watchdog settles on the node's label, so the
+        # node starts only now, and nothing between here and the kill waits on discovery.
+        target = self._start_target()
+
+        # settled_inactive_nodes, NOT tracked_nodes. A node is counted in tracked_nodes the
         # moment an expectation matches it, so that counter is satisfied while the watchdog
         # still holds the node unreadable - and a kill in that state matures a different
         # clock, so GRAPH_NODE_INACTIVE never arrives and the failure looks like a broken
         # detector. This counter moves only once the watchdog's own measurement settled on
-        # inactive. B6_GRACE is generous enough that the handful of extra ticks this poll's
-        # own interval can cost before the kill below still leaves the node below grace.
+        # inactive, which is also when the B6_GRACE clock starts: kill right after it.
         self.assertTrue(
             poll_detector_status(
                 PORT, DETECTOR_ID_LIFECYCLE, 'settled_inactive_nodes', 1,
@@ -1230,8 +1253,8 @@ class TestBoundaryNeverArmedBelowGraceThenGone(unittest.TestCase):
             'violation',
         )
 
-        os.kill(target_node.process_details['pid'], signal.SIGTERM)
-        assert_process_exited(self, target_node.process_details['pid'], TARGET_NODE)
+        os.kill(target.pid, signal.SIGTERM)
+        assert_process_exited(self, target.pid, TARGET_NODE)
         self.assertTrue(
             _poll_apps_absent(PORT, TARGET_NODE, timeout=DEPARTURE_TIMEOUT_SEC),
             f'{TARGET_NODE} never left GET /apps after SIGTERM')

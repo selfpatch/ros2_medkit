@@ -59,7 +59,7 @@ struct FaultReport {
   std::string source_id;
 };
 
-/// Fault.msg field for field. A time of 0 ns means never.
+/// Fault.msg field for field, plus confirmed_at_ns. A time of 0 ns means never.
 struct FaultRecord {
   std::string fault_code;
   uint8_t severity{0};
@@ -70,6 +70,12 @@ struct FaultRecord {
   uint32_t occurrence_count{0};
   std::string status;
   std::vector<std::string> reporting_sources;
+  /// Owner of the record, half of its identity. The fault manager stores every record as shared by all
+  /// reporting sources, owner "*". Empty when the record did not come from the fault manager storage.
+  std::string owner;
+  /// The last transition into CONFIRMED, as the fault storage keeps it. Not in Fault.msg: 0 in a
+  /// record built from a message, and 0 for a row stored before the fault manager recorded it.
+  int64_t confirmed_at_ns{0};
 };
 
 /// FaultEvent.msg field for field.

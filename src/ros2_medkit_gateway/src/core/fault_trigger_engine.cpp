@@ -176,16 +176,18 @@ tl::expected<FaultTriggerRule, std::pair<int, std::string>> FaultTriggerEngine::
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  // fault_code is the PRIMARY KEY of the fault-manager store, so two rules
-  // sharing one code would fight over the same stored fault (one rule's clear
-  // erases the other's assertion) and make per-app delete/clear ambiguous.
+  // One rule per fault_code across every app, checked with no app filter. A code
+  // is how an operator names a rule's condition, and one code asserted by two
+  // rules cannot be read back to either of them. Unless the code is per_source
+  // in the fault manager, two rules on two apps would also share one record.
   const auto dup = std::find_if(rules_.begin(), rules_.end(), [&](const FaultTriggerRule & r) {
     return r.fault_code == rule.fault_code;
   });
   if (dup != rules_.end()) {
-    return tl::make_unexpected(
-        std::make_pair(409, "fault_code '" + rule.fault_code + "' is already used by rule '" + dup->id + "' on app '" +
-                                dup->app_id + "' - fault codes are global to the fault store, pick a distinct one"));
+    return tl::make_unexpected(std::make_pair(
+        409, "fault_code '" + rule.fault_code + "' is already used by rule '" + dup->id + "' on app '" + dup->app_id +
+                 "'. The trigger engine keeps one rule per fault code across every app, so "
+                 "that a code names exactly one rule's condition. Pick a distinct fault_code."));
   }
   rule.id = "ftr_" + std::to_string(next_seq_++);
   rules_.push_back(rule);
@@ -197,7 +199,11 @@ tl::expected<FaultTriggerRule, std::pair<int, std::string>> FaultTriggerEngine::
   return rule;
 }
 
-bool FaultTriggerEngine::remove(const std::string & app_id, const std::string & id) {
+bool FaultTriggerEngine::remove(const std::string & app_id, const std::string & id,
+                                std::optional<ClearedFault> * cleared_fault) {
+  if (cleared_fault) {
+    cleared_fault->reset();
+  }
   // Serialize the whole erase+clear against evaluate_once()'s report/clear (see
   // dispatch_mutex_): otherwise a DELETE landing between evaluate's snapshot and
   // its report_ would clear the fault here while evaluate re-asserts it, leaving
@@ -205,7 +211,6 @@ bool FaultTriggerEngine::remove(const std::string & app_id, const std::string & 
   std::lock_guard<std::mutex> dispatch(dispatch_mutex_);
   std::string fault_code;
   bool was_crossed = false;
-  bool found = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::find_if(rules_.begin(), rules_.end(), [&](const FaultTriggerRule & r) {
@@ -218,14 +223,16 @@ bool FaultTriggerEngine::remove(const std::string & app_id, const std::string & 
     was_crossed = it->crossed;
     rules_.erase(it);
     save_locked();
-    found = true;
   }
   // Clear outside mutex_ (the fault report path may re-enter unrelated code) but
   // still under dispatch_mutex_ so it is ordered against evaluate_once().
-  if (found && was_crossed && clear_) {
-    clear_(app_id, fault_code);
+  if (was_crossed && clear_) {
+    auto result = clear_(app_id, fault_code);
+    if (cleared_fault && result) {
+      cleared_fault->emplace(ClearedFault{std::move(fault_code), std::move(*result)});
+    }
   }
-  return found;
+  return true;
 }
 
 void FaultTriggerEngine::evaluate_once() {

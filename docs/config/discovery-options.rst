@@ -434,6 +434,7 @@ without parsing prose.
      "discovery": {
        "mode": "hybrid",
        "strategy": "hybrid",
+       "refresh": {"passes": 12, "pending": false},
        "pipeline": {
          "layers": ["manifest", "runtime"],
          "total_entities": 9,

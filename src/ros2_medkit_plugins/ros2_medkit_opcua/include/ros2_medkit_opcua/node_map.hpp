@@ -258,8 +258,9 @@ struct NodeMapEntry {
     return browse_path.empty() || browse_session == session;
   }
 
+  /// One limit alone is a range too, open on the other side.
   bool has_range() const {
-    return min_value.has_value() && max_value.has_value();
+    return min_value.has_value() || max_value.has_value();
   }
 };
 

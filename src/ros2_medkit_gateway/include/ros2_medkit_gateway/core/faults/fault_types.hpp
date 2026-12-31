@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 
@@ -37,9 +38,13 @@ enum class FaultFailure : uint8_t {
   /// The fault manager answered and declined: no such fault, a code it will
   /// not accept, or a fault outside the requested scope. A client error.
   Declined,
-  /// No answer was obtained at all - the service was missing, uninitialised,
-  /// or timed out. The only genuinely server-side case.
+  /// No answer was obtained, and the fault manager is not there to give one:
+  /// the transport is uninitialised or the service is not on the graph.
   Unavailable,
+  /// No answer was obtained in time from a service that is on the graph. Also
+  /// server-side, but the fault manager is running: a caller must not act as
+  /// if there were no fault manager, as it may for `Unavailable`.
+  TimedOut,
 };
 
 /// Outcome of a fault-management operation that returns JSON. `data` carries
@@ -66,6 +71,21 @@ struct FaultWithEnvJsonResult {
   std::string error_message;
   json data;
   FaultFailure failure = FaultFailure::Declined;
+};
+
+/// Outcome of a delete of one rosbag recording (`delete_rosbag`).
+struct RosbagDeleteResult {
+  enum class Status : uint8_t {
+    kDeleted,      ///< The rows are gone and the directory is queued for removal
+    kNotFound,     ///< No recording has the id, or none of the scope codes is linked to it
+    kFaultActive,  ///< A linked fault is PREFAILED, PREPASSED or CONFIRMED: nothing was deleted
+    /// No answer, or the fault manager's store or audit log could not answer: nothing was deleted, or the
+    /// outcome of the removal is unknown
+    kUnavailable,
+  };
+  Status status{Status::kUnavailable};
+  std::vector<std::string> active_fault_codes;  ///< With kFaultActive
+  std::string error_message;
 };
 
 }  // namespace ros2_medkit_gateway

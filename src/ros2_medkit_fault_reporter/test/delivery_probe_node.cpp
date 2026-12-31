@@ -33,10 +33,12 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-void poll_until(const rclcpp::Node::SharedPtr & node, std::chrono::seconds limit, const std::function<bool()> & done) {
+constexpr auto kLimit = std::chrono::seconds(60);
+
+void poll_until(rclcpp::Executor & exec, std::chrono::seconds limit, const std::function<bool()> & done) {
   const auto deadline = Clock::now() + limit;
   while (rclcpp::ok() && !done() && Clock::now() < deadline) {
-    rclcpp::spin_some(node);
+    exec.spin_some();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
@@ -75,30 +77,63 @@ size_t total_pending(const std::vector<std::unique_ptr<FaultReporter>> & reporte
   return n;
 }
 
+// Polls until every reporter sees service. Past kLimit prints NOT_READY naming what is missing and
+// returns false.
+bool wait_ready(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
+                const std::string & service) {
+  poll_until(exec, kLimit, [&]() {
+    return all_ready(reporters);
+  });
+  size_t blind = 0;
+  for (const auto & r : reporters) {
+    if (!r->is_service_ready()) {
+      ++blind;
+    }
+  }
+  if (blind == 0) {
+    return true;
+  }
+  std::printf("NOT_READY %zu of %zu reporters do not see %s\n", blind, reporters.size(), service.c_str());
+  return false;
+}
+
 // Each reporter reports WARM_<prefix>_<i> and waits for the answer: the manager then knows the
-// request writer and the client knows the response writer.
-void warm_up(const rclcpp::Node::SharedPtr & node, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
-             const std::string & prefix) {
+// request writer and the client knows the response writer. Past kLimit prints NOT_READY and
+// returns false.
+bool warm_up(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
+             const std::string & prefix, const std::string & service) {
   for (size_t i = 0; i < reporters.size(); ++i) {
     // ERROR bypasses the local filter.
     reporters[i]->report("WARM_" + prefix + "_" + std::to_string(i), ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
                          "warm-up");
   }
-  poll_until(node, std::chrono::seconds(60), [&]() {
+  poll_until(exec, kLimit, [&]() {
     return total_pending(reporters) == 0;
   });
+  const size_t unanswered = total_pending(reporters);
+  if (unanswered == 0) {
+    return true;
+  }
+  std::printf("NOT_READY %zu warm-up reports unanswered by %s\n", unanswered, service.c_str());
+  return false;
 }
 
-// Spins until shutdown and prints PENDING <n> whenever the pending count changes from last.
-void spin_printing_pending(const rclcpp::Node::SharedPtr & node,
-                           const std::vector<std::unique_ptr<FaultReporter>> & reporters, size_t last) {
+// Spins until shutdown and prints PENDING <n> whenever the pending count changes from last. Calls
+// on_drained once, the first time nothing is pending.
+void spin_printing_pending(rclcpp::Executor & exec, const std::vector<std::unique_ptr<FaultReporter>> & reporters,
+                           size_t last, const std::function<void()> & on_drained = {}) {
+  bool drained = false;
   while (rclcpp::ok()) {
-    rclcpp::spin_some(node);
+    exec.spin_some();
     const size_t now = total_pending(reporters);
     if (now != last) {
       last = now;
       std::printf("PENDING %zu\n", now);
       std::fflush(stdout);
+    }
+    if (now == 0 && !drained && on_drained) {
+      drained = true;
+      on_drained();
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
@@ -113,8 +148,11 @@ int run(int argc, char * argv[]) {
   const auto count = static_cast<size_t>(node->declare_parameter<int64_t>("count", 24));
   const int rounds = static_cast<int>(node->declare_parameter<int64_t>("rounds", 1));
   const auto prefix = node->declare_parameter<std::string>("prefix", "P");
-  constexpr auto kLimit = std::chrono::seconds(60);
   const auto severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  // One executor for every loop, made before any shutdown. Spinning the node alone makes a new
+  // executor per call, and that throws once a SIGINT has shut the context down.
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
 
   if (mode == "config") {
     FaultReporter reporter(node, "/delivery_probe");
@@ -125,7 +163,7 @@ int run(int argc, char * argv[]) {
     for (int r = 0; r < rounds; ++r) {
       auto reporters = fresh_reporters(node, count);
       std::vector<bool> sent(count, false);
-      poll_until(node, kLimit, [&]() {
+      poll_until(exec, kLimit, [&]() {
         bool all = true;
         for (size_t i = 0; i < count; ++i) {
           if (!sent[i] && reporters[i]->is_service_ready()) {
@@ -136,7 +174,7 @@ int run(int argc, char * argv[]) {
         }
         return all;
       });
-      poll_until(node, kLimit, [&]() {
+      poll_until(exec, kLimit, [&]() {
         return total_pending(reporters) == 0;
       });
       std::printf("ROUND %d pending=%zu\n", r, total_pending(reporters));
@@ -145,7 +183,7 @@ int run(int argc, char * argv[]) {
   } else if (mode == "order") {
     // FAILED then PASSED at once, on a fresh reporter per code.
     auto reporters = fresh_reporters(node, count);
-    poll_until(node, kLimit, [&]() {
+    poll_until(exec, kLimit, [&]() {
       return all_ready(reporters);
     });
     for (size_t i = 0; i < count; ++i) {
@@ -153,7 +191,7 @@ int run(int argc, char * argv[]) {
       reporters[i]->report(code, severity, "order");
       reporters[i]->report_passed(code);
     }
-    poll_until(node, kLimit, [&]() {
+    poll_until(exec, kLimit, [&]() {
       return total_pending(reporters) == 0;
     });
     std::printf("DONE pending=%zu\n", total_pending(reporters));
@@ -161,11 +199,12 @@ int run(int argc, char * argv[]) {
     // One reporter reports every code and is not spun until the test creates go_file, so the
     // manager's answers wait in the client.
     const auto go_file = node->declare_parameter<std::string>("go_file", "");
-    auto reporters = fresh_reporters(node, 1);
-    poll_until(node, kLimit, [&]() {
-      return all_ready(reporters);
-    });
-    warm_up(node, reporters, prefix);
+    const std::string service = "/fault_manager/report_fault";
+    auto reporters = fresh_reporters(node, 1, "node", service);
+    if (!wait_ready(exec, reporters, service) || !warm_up(exec, reporters, prefix, service)) {
+      rclcpp::shutdown();
+      return 1;
+    }
     for (size_t i = 0; i < count; ++i) {
       reporters[0]->report(prefix + "_" + std::to_string(i), severity, "held");
     }
@@ -175,30 +214,25 @@ int run(int argc, char * argv[]) {
     while (rclcpp::ok() && !std::ifstream(go_file).good() && Clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    spin_printing_pending(node, reporters, total_pending(reporters));
+    spin_printing_pending(exec, reporters, total_pending(reporters));
   } else if (mode == "stalled") {
-    // The manager is stopped by the test: report and then log the pending count as it changes.
+    // Reports once every reporter sees the service, then logs the pending count as it changes.
     // Code i goes to reporter i % reporters. With `destroy` the reporters are destroyed after reporting.
+    // With `fence`, once nothing is pending, reporter i reports <prefix>_FENCE_<i>. Requests of one
+    // client arrive in order, so a server that took the fence took every earlier request of it.
     const auto reporter_count =
         static_cast<size_t>(node->declare_parameter<int64_t>("reporters", static_cast<int64_t>(count)));
     const auto ctor = node->declare_parameter<std::string>("ctor", "node");
     const auto service = node->declare_parameter<std::string>("service", "/fault_manager/report_fault");
     const bool destroy = node->declare_parameter<bool>("destroy", false);
-    const bool warm = node->declare_parameter<bool>("warm", false);
+    const bool fence = node->declare_parameter<bool>("fence", false);
     auto reporters = fresh_reporters(node, reporter_count, ctor, service);
-    const auto go_file = node->declare_parameter<std::string>("go_file", "");
-    poll_until(node, kLimit, [&]() {
-      return all_ready(reporters);
-    });
-    if (warm) {
-      warm_up(node, reporters, prefix);
+    if (!wait_ready(exec, reporters, service)) {
+      rclcpp::shutdown();
+      return 1;
     }
-    // The test stops the manager after READY and then creates go_file.
     std::printf("READY\n");
     std::fflush(stdout);
-    poll_until(node, kLimit, [&]() {
-      return std::ifstream(go_file).good();
-    });
     for (size_t i = 0; i < count; ++i) {
       reporters[i % reporter_count]->report(prefix + "_" + std::to_string(i), severity, "stalled");
     }
@@ -211,7 +245,15 @@ int run(int argc, char * argv[]) {
       std::printf("DESTROYED\n");
       std::fflush(stdout);
     }
-    spin_printing_pending(node, reporters, last);
+    std::function<void()> on_drained;
+    if (fence) {
+      on_drained = [&]() {
+        for (size_t i = 0; i < reporters.size(); ++i) {
+          reporters[i]->report(prefix + "_FENCE_" + std::to_string(i), severity, "fence");
+        }
+      };
+    }
+    spin_printing_pending(exec, reporters, last, on_drained);
   }
   std::fflush(stdout);
   rclcpp::shutdown();

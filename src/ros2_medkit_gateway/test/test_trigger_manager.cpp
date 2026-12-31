@@ -14,13 +14,18 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
@@ -304,11 +309,172 @@ TEST_F(TriggerManagerTest, EventFrameCarriesTimestampAndPayloadAndNoError) {
   ASSERT_TRUE(event.has_value());
   EXPECT_TRUE(event->at("timestamp").is_string());
   EXPECT_EQ(event->at("payload"), json(42.0));
-  // No error member: a trigger frame exists only because the condition fired,
-  // so unlike SubscriptionEventFrame there is no failed-sample case to report.
+  // No error member: a fired condition gives a payload frame. The error branch
+  // is only the stream's lost-events report (events_lost_frame).
   EXPECT_FALSE(event->contains("error")) << event->dump();
   // And nothing beyond the two declared members.
   EXPECT_EQ(event->size(), 2u) << event->dump();
+}
+
+// An event gets the trigger's next stream id when it fires, so a reconnecting
+// client's Last-Event-ID says which events it has not read.
+TEST_F(TriggerManagerTest, EventsGetConsecutiveStreamIdsWhenTheyFire) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+
+  const auto before = manager_->newest_stream_id(created->id);
+  ASSERT_TRUE(before.has_value());
+  EXPECT_LT(*before, kMaxFirstStreamId);
+
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(1.0));
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(2.0));
+  // shutdown() lets the worker drain its queue before it joins: both changes
+  // have reached the trigger when it returns.
+  notifier_.shutdown();
+  EXPECT_EQ(manager_->newest_stream_id(created->id), *before + 2);
+
+  auto read = manager_->read_stream_events(created->id, *before);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 0u);
+  ASSERT_EQ(read->events.size(), 2u);
+  EXPECT_EQ(read->events[0].id, *before + 1);
+  EXPECT_EQ(read->events[1].id, *before + 2);
+  EXPECT_EQ(read->events[0].frame.at("payload"), json(1.0));
+
+  // A cursor at the newest event has nothing to read.
+  read = manager_->read_stream_events(created->id, *before + 2);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 0u);
+  EXPECT_TRUE(read->events.empty());
+
+  EXPECT_FALSE(manager_->newest_stream_id("no_such_trigger").has_value());
+  EXPECT_FALSE(manager_->read_stream_events("no_such_trigger", 0).has_value());
+}
+
+// Readers do not take events from each other: two cursors at the same point
+// read the same events, and the trigger's own reader (consume_pending_event)
+// moves neither.
+TEST_F(TriggerManagerTest, EveryReaderGetsEveryEvent) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+  const uint64_t cursor = *manager_->newest_stream_id(created->id);
+
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(1.0));
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(2.0));
+  notifier_.shutdown();
+
+  ASSERT_TRUE(manager_->consume_pending_event(created->id).has_value());
+  ASSERT_TRUE(manager_->consume_pending_event(created->id).has_value());
+  EXPECT_FALSE(manager_->consume_pending_event(created->id).has_value());
+
+  for (int reader = 0; reader < 2; ++reader) {
+    auto read = manager_->read_stream_events(created->id, cursor);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->events.size(), 2u) << "reader " << reader;
+    EXPECT_EQ(read->events[0].frame.at("payload"), json(1.0));
+    EXPECT_EQ(read->events[1].frame.at("payload"), json(2.0));
+  }
+  // A new stream starts after the newest event a stream sent, never lower.
+  EXPECT_EQ(manager_->stream_cursor_range(created->id)->delivered, cursor);
+  manager_->mark_delivered(created->id, cursor + 2);
+  manager_->mark_delivered(created->id, cursor + 1);
+  EXPECT_EQ(manager_->stream_cursor_range(created->id)->delivered, cursor + 2);
+
+  EXPECT_TRUE(manager_->wait_for_stream_event(created->id, cursor, std::chrono::milliseconds(0)));
+  EXPECT_FALSE(manager_->wait_for_stream_event(created->id, cursor + 2, std::chrono::milliseconds(0)));
+}
+
+// A trigger in another run (or another trigger) starts at an unrelated point,
+// so an earlier run's cursor is not this stream's newest id.
+TEST_F(TriggerManagerTest, EachTriggerStartsItsStreamIdsAtARandomPoint) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto a = manager_->create(req);
+  auto b = manager_->create(req);
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+  EXPECT_NE(manager_->newest_stream_id(a->id), manager_->newest_stream_id(b->id));
+}
+
+// The log keeps the newest kMaxPendingEvents. A reader behind them is told
+// how many it lost, and the cursor range says where a reader can resume.
+TEST_F(TriggerManagerTest, LogOverflowReportsLostEventsToAReaderBehindIt) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+  const uint64_t cursor = *manager_->newest_stream_id(created->id);
+
+  const int fired = static_cast<int>(TriggerManager::kMaxPendingEventsPerTrigger) + 5;
+  for (int i = 0; i < fired; ++i) {
+    notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(i));
+  }
+  notifier_.shutdown();  // drains the queue: every change above reached the trigger
+
+  auto read = manager_->read_stream_events(created->id, cursor);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 5u);
+  ASSERT_EQ(read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+  EXPECT_EQ(read->events.front().frame.at("payload"), json(5));
+  EXPECT_EQ(read->events.front().id, cursor + 6);
+
+  auto range = manager_->stream_cursor_range(created->id);
+  ASSERT_TRUE(range.has_value());
+  EXPECT_EQ(range->lowest, cursor + 5);
+  EXPECT_EQ(range->newest, cursor + static_cast<uint64_t>(fired));
+  EXPECT_EQ(range->first, cursor);
+  EXPECT_EQ(range->delivered, cursor) << "no stream sent anything, also not what the log dropped";
+  EXPECT_EQ(manager_->read_stream_events(created->id, range->lowest)->lost, 0u);
+
+  // A stream without Last-Event-ID starts at `delivered`, below the log: its
+  // first read reports the dropped events, then gets every event held.
+  auto fresh = manager_->open_stream(created->id, std::nullopt);
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_FALSE(fresh->unknown_id);
+  EXPECT_EQ(fresh->cursor, cursor);
+  auto fresh_read = manager_->read_stream_events(created->id, fresh->cursor);
+  EXPECT_EQ(fresh_read->lost, 5u);
+  EXPECT_EQ(fresh_read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+
+  // A Last-Event-ID of this run behind the log resumes there: lost count,
+  // then the events the log still holds (none skipped).
+  auto behind = manager_->open_stream(created->id, std::to_string(cursor + 2));
+  ASSERT_TRUE(behind.has_value());
+  EXPECT_FALSE(behind->unknown_id);
+  EXPECT_EQ(behind->cursor, cursor + 2);
+  auto behind_read = manager_->read_stream_events(created->id, behind->cursor);
+  EXPECT_EQ(behind_read->lost, 3u);
+  EXPECT_EQ(behind_read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+
+  // An id outside this run (below the first cursor, above the newest, or not
+  // a number) is unknown: the stream starts at the newest event.
+  for (const std::string id : {std::to_string(cursor - 1), std::to_string(range->newest + 1), std::string("abc")}) {
+    auto unknown = manager_->open_stream(created->id, id);
+    ASSERT_TRUE(unknown.has_value()) << id;
+    EXPECT_TRUE(unknown->unknown_id) << id;
+    EXPECT_EQ(unknown->cursor, range->newest) << id;
+  }
+  EXPECT_FALSE(manager_->open_stream("no_such_trigger", std::nullopt).has_value());
+
+  // The trigger's own reader skips what the log dropped.
+  auto oldest_left = manager_->consume_pending_event(created->id);
+  ASSERT_TRUE(oldest_left.has_value());
+  EXPECT_EQ(oldest_left->at("payload"), json(5));
+  EXPECT_FALSE(manager_->stream_cursor_range("no_such_trigger").has_value());
+}
+
+TEST_F(TriggerManagerTest, EventsLostFrameHasTimestampAndVendorErrorAndNoPayload) {
+  const auto frame = TriggerManager::events_lost_frame("3 event(s) lost");
+  EXPECT_TRUE(frame.at("timestamp").is_string());
+  EXPECT_FALSE(frame.contains("payload")) << frame.dump();
+  EXPECT_EQ(frame.at("error").at("error_code"), "vendor-error");
+  EXPECT_EQ(frame.at("error").at("vendor_code"), "x-medkit-events-lost");
+  EXPECT_EQ(frame.at("error").at("message"), "3 event(s) lost");
+  EXPECT_EQ(frame.size(), 2u) << frame.dump();
 }
 
 // @verifies REQ_INTEROP_097
@@ -470,6 +636,77 @@ TEST_F(TriggerManagerTest, ChangeOfAppDoesNotFireComponentSharingItsId) {
   auto comp_event = manager_->consume_pending_event(comp_trig->id);
   ASSERT_TRUE(comp_event.has_value());
   EXPECT_EQ(comp_event->at("payload"), json(7.0)) << "the App's change fired the Component's trigger";
+}
+
+// ===========================================================================
+// Collection scope function
+// ===========================================================================
+
+namespace {
+
+TriggerCreateRequest make_fault_trigger(const std::string & entity_type, const std::string & entity_id) {
+  TriggerCreateRequest req;
+  req.entity_id = entity_id;
+  req.entity_type = entity_type;
+  req.resource_uri = "/api/v1/" + entity_type + "/" + entity_id + "/faults";
+  req.collection = "faults";
+  req.condition_type = "OnChange";
+  req.protocol = "sse";
+  req.multishot = true;
+  return req;
+}
+
+}  // namespace
+
+TEST_F(TriggerManagerTest, CollectionScope_DecidesFromPayloadNotFromEntityId) {
+  // The hierarchy would route a change for "goal_status" to "plant" and to the
+  // app itself; with a scope function only the payload decides.
+  manager_->set_entity_children_fn(
+      [](const std::string & entity_id, const std::string & /*entity_type*/) -> std::vector<std::string> {
+        return entity_id == "plant" ? std::vector<std::string>{"goal_status"} : std::vector<std::string>{};
+      });
+  manager_->set_collection_scope_fn(
+      "faults", [](const std::string & entity_type, const std::string & entity_id, const json & value) {
+        return value.value("owner_type", "") == entity_type && value.value("owner_id", "") == entity_id;
+      });
+
+  auto area = manager_->create(make_fault_trigger("areas", "plant"));
+  auto app = manager_->create(make_fault_trigger("apps", "goal_status"));
+  ASSERT_TRUE(area.has_value());
+  ASSERT_TRUE(app.has_value());
+
+  notifier_.notify("faults", SovdEntityType::APP, "goal_status", "/F1",
+                   json{{"owner_type", "areas"}, {"owner_id", "plant"}});
+  // A later change for the app proves the earlier one was already judged:
+  // the notifier delivers in order on one worker.
+  notifier_.notify("faults", SovdEntityType::UNKNOWN, "", "/F2",
+                   json{{"owner_type", "apps"}, {"owner_id", "goal_status"}});
+
+  ASSERT_TRUE(manager_->wait_for_event(app->id, std::chrono::milliseconds(2000)));
+  auto app_event = manager_->consume_pending_event(app->id);
+  ASSERT_TRUE(app_event.has_value());
+  EXPECT_EQ((*app_event)["payload"]["owner_id"], "goal_status");
+  EXPECT_FALSE(manager_->consume_pending_event(app->id).has_value());
+
+  auto area_event = manager_->consume_pending_event(area->id);
+  ASSERT_TRUE(area_event.has_value());
+  EXPECT_EQ((*area_event)["payload"]["owner_id"], "plant");
+  EXPECT_FALSE(manager_->consume_pending_event(area->id).has_value());
+}
+
+TEST_F(TriggerManagerTest, CollectionScope_LeavesOtherCollectionsOnIdMatching) {
+  manager_->set_collection_scope_fn("faults", [](const std::string &, const std::string &, const json &) {
+    return false;
+  });
+
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(42.0));
+  ASSERT_TRUE(manager_->wait_for_event(created->id, std::chrono::milliseconds(2000)));
+  EXPECT_TRUE(manager_->consume_pending_event(created->id).has_value());
 }
 
 // ===========================================================================
@@ -1372,6 +1609,265 @@ TEST(LoadPersistentTriggers, SweepRemovesRestoredTriggerAfterItsEntityIsDiscover
 
   manager.shutdown();
   notifier.shutdown();
+}
+
+// ===========================================================================
+// Restore replay
+// ===========================================================================
+
+namespace {
+
+TriggerInfo make_persistent_logs_trigger(const std::string & id, bool multishot = true) {
+  auto info = make_persistent_trigger(id, "late_app");
+  info.resource_uri = "/api/v1/apps/late_app/logs";
+  info.collection = "logs";
+  info.resource_path = "";
+  info.resolved_topic_name = "";
+  info.multishot = multishot;
+  return info;
+}
+
+json log_item(int n) {
+  return json{{"id", "log_" + std::to_string(n)}, {"message", "m" + std::to_string(n)}};
+}
+
+std::vector<std::string> drain_event_ids(TriggerManager & manager, const std::string & trigger_id) {
+  std::vector<std::string> ids;
+  while (auto event = manager.consume_pending_event(trigger_id)) {
+    ids.push_back((*event)["payload"].value("id", ""));
+  }
+  return ids;
+}
+
+/// OnChange that records the id of every value it evaluates.
+class RecordingOnChange : public OnChangeEvaluator {
+ public:
+  bool evaluate(const std::optional<json> & previous, const json & current, const json & params) const override {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      seen_.push_back(current.is_object() ? current.value("id", "") : std::string{});
+    }
+    return OnChangeEvaluator::evaluate(previous, current, params);
+  }
+
+  std::vector<std::string> seen() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return seen_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  mutable std::vector<std::string> seen_;
+};
+
+/// Restored logs trigger whose entity the test "discovers" by flipping a flag.
+struct RestoredLogsTrigger {
+  explicit RestoredLogsTrigger(bool multishot = true, bool with_gone_trigger = false) : store(":memory:") {
+    registry.register_condition("OnChange", evaluator);
+    EXPECT_TRUE(store.save(make_persistent_logs_trigger("trig_logs", multishot)).has_value());
+    if (with_gone_trigger) {
+      EXPECT_TRUE(store.save(make_persistent_trigger("trig_gone", "gone_app")).has_value());
+    }
+    TriggerConfig config;
+    config.max_triggers = 100;
+    config.on_restart_behavior = "restore";
+    manager = std::make_unique<TriggerManager>(notifier, registry, store, config);
+    manager->set_collection_scope_fn("logs", [this](const std::string &, const std::string &, const json &) {
+      return discovered.load();
+    });
+    manager->set_restore_replay_fn(
+        "logs",
+        [this](const std::string & entity_type, const std::string & entity_id) -> std::optional<std::vector<json>> {
+          ++replay_calls;
+          if (!discovered.load()) {
+            return std::nullopt;
+          }
+          if (failing_listings.load() > 0) {
+            --failing_listings;
+            return std::nullopt;
+          }
+          EXPECT_EQ(entity_type, "apps");
+          EXPECT_EQ(entity_id, "late_app");
+          return listed;
+        });
+    manager->set_entity_exists_fn([this](const std::string & id, const std::string &) {
+      return id == "gone_app" ? gone_present.load() : discovered.load();
+    });
+    manager->load_persistent_triggers();
+  }
+
+  ~RestoredLogsTrigger() {
+    manager->shutdown();
+    notifier.shutdown();
+  }
+  RestoredLogsTrigger(const RestoredLogsTrigger &) = delete;
+  RestoredLogsTrigger & operator=(const RestoredLogsTrigger &) = delete;
+  RestoredLogsTrigger(RestoredLogsTrigger &&) = delete;
+  RestoredLogsTrigger & operator=(RestoredLogsTrigger &&) = delete;
+
+  /// Event ids drained until the one for `last_id`. The notifier delivers in
+  /// order, so every earlier change was judged by then.
+  std::vector<std::string> events_through(const std::string & last_id) {
+    std::vector<std::string> ids;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::find(ids.begin(), ids.end(), last_id) == ids.end() && std::chrono::steady_clock::now() < deadline) {
+      manager->wait_for_event("trig_logs", std::chrono::milliseconds(100));
+      auto more = drain_event_ids(*manager, "trig_logs");
+      ids.insert(ids.end(), more.begin(), more.end());
+    }
+    return ids;
+  }
+
+  ResourceChangeNotifier notifier;
+  std::shared_ptr<RecordingOnChange> evaluator = std::make_shared<RecordingOnChange>();
+  ConditionRegistry registry;
+  SqliteTriggerStore store;
+  std::unique_ptr<TriggerManager> manager;
+  std::atomic<bool> discovered{false};
+  std::atomic<bool> gone_present{true};
+  std::atomic<int> replay_calls{0};
+  /// Replay listings that fail before one succeeds.
+  std::atomic<int> failing_listings{0};
+  std::vector<json> listed;
+};
+
+}  // namespace
+
+TEST(RestoreReplay, SweepReplaysWhatTheEntityListsOnceItIsDiscovered) {
+  RestoredLogsTrigger t;
+  t.listed = {log_item(1), log_item(2)};
+
+  t.manager->sweep_orphaned_triggers();
+  EXPECT_TRUE(drain_event_ids(*t.manager, "trig_logs").empty()) << "nothing to replay before discovery";
+
+  t.discovered = true;
+  t.manager->sweep_orphaned_triggers();
+  EXPECT_EQ(drain_event_ids(*t.manager, "trig_logs"), (std::vector<std::string>{"log_1", "log_2"}));
+
+  // Replays once; a replayed entry arriving live is not delivered again.
+  t.manager->sweep_orphaned_triggers();
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(3), ChangeType::CREATED);
+  EXPECT_EQ(t.events_through("log_3"), (std::vector<std::string>{"log_3"}));
+  EXPECT_EQ(t.replay_calls.load(), 1) << "the sweep asks only once the entity exists";
+}
+
+TEST(RestoreReplay, FirstLiveChangeReplaysBeforeItIsEvaluated) {
+  RestoredLogsTrigger t;
+  t.listed = {log_item(1), log_item(2)};
+  t.discovered = true;
+
+  // No sweep yet: the live change for entry 2 makes the trigger replay first.
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(3), ChangeType::CREATED);
+  EXPECT_EQ(t.events_through("log_3"), (std::vector<std::string>{"log_1", "log_2", "log_3"}));
+
+  t.manager->sweep_orphaned_triggers();
+  EXPECT_TRUE(drain_event_ids(*t.manager, "trig_logs").empty());
+}
+
+TEST(RestoreReplay, LiveReplayBetweenSweepPhasesIsNotRepeated) {
+  // trig_gone's entity goes away, so the sweep calls the warn function
+  // between collecting trig_logs and replaying it.
+  RestoredLogsTrigger t(/*multishot=*/true, /*with_gone_trigger=*/true);
+  t.listed = {log_item(1), log_item(2)};
+  t.manager->sweep_orphaned_triggers();  // sees gone_app once
+
+  std::vector<std::string> during;
+  t.manager->set_warn_log_fn([&](const std::string &) {
+    // The worker replays for the live change before the sweep's own replay.
+    t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+    during = t.events_through("log_2");
+  });
+  t.discovered = true;
+  t.gone_present = false;
+  t.manager->sweep_orphaned_triggers();
+
+  EXPECT_EQ(during, (std::vector<std::string>{"log_1", "log_2"}));
+  EXPECT_TRUE(drain_event_ids(*t.manager, "trig_logs").empty()) << "the sweep replayed a second time";
+}
+
+TEST(RestoreReplay, LiveReplayMarksTheEntitySeenForTheOrphanSweep) {
+  RestoredLogsTrigger t;
+  t.listed = {log_item(1)};
+  t.discovered = true;
+
+  // A live change finds the entity and replays; no sweep runs while it exists.
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  EXPECT_EQ(t.events_through("log_2"), (std::vector<std::string>{"log_1", "log_2"}));
+
+  t.discovered = false;
+  t.manager->sweep_orphaned_triggers();
+  EXPECT_FALSE(t.manager->get("trig_logs").has_value()) << "an entity that was found and then lost is an orphan";
+  auto loaded = t.store.load_all();
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_TRUE(loaded->empty()) << "sweeping an orphan drops its store row as well";
+}
+
+// GET lists an entry before it is dispatched, so a replay after a failed one
+// covers the live entry the failed attempt was triggered by.
+TEST(RestoreReplay, LiveChangeAfterAFailedReplayWaitsForTheReplay) {
+  RestoredLogsTrigger t;
+  t.discovered = true;
+  t.failing_listings = 1;
+  t.listed = {log_item(1), log_item(2), log_item(3)};
+
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(3), ChangeType::CREATED);
+
+  EXPECT_EQ(t.events_through("log_3"), (std::vector<std::string>{"log_1", "log_2", "log_3"}));
+  EXPECT_EQ(t.evaluator->seen(), (std::vector<std::string>{"log_1", "log_2", "log_3"}))
+      << "each entry is judged once, in log order";
+}
+
+TEST(RestoreReplay, OneShotTriggerAfterAFailedReplayFiresOnTheEarliestEntry) {
+  RestoredLogsTrigger t(/*multishot=*/false);
+  t.discovered = true;
+  t.failing_listings = 1;
+  t.listed = {log_item(1), log_item(2), log_item(3)};
+
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(3), ChangeType::CREATED);
+
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        return !t.manager->get("trig_logs").has_value();
+      },
+      std::chrono::seconds(2)))
+      << "a one-shot trigger ends when it fires";
+  EXPECT_EQ(t.evaluator->seen(), (std::vector<std::string>{"log_1"})) << "it fires on the earliest entry";
+}
+
+TEST(RestoreReplay, OneShotTriggerEndsAtTheFirstReplayedEvent) {
+  RestoredLogsTrigger t(/*multishot=*/false);
+  t.listed = {log_item(1), log_item(2)};
+  t.discovered = true;
+
+  t.manager->sweep_orphaned_triggers();
+  EXPECT_FALSE(t.manager->get("trig_logs").has_value()) << "a one-shot trigger ends when it fires";
+  auto loaded = t.store.load_all();
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_TRUE(loaded->empty());
+}
+
+TEST(RestoreReplay, TriggerCreatedThroughTheApiDoesNotReplay) {
+  RestoredLogsTrigger t;
+  t.listed = {log_item(1)};
+  t.discovered = true;
+  TriggerCreateRequest req;
+  req.entity_id = "late_app";
+  req.entity_type = "apps";
+  req.resource_uri = "/api/v1/apps/late_app/logs";
+  req.collection = "logs";
+  req.condition_type = "OnChange";
+  req.protocol = "sse";
+  req.multishot = true;
+  auto created = t.manager->create(req);
+  ASSERT_TRUE(created.has_value());
+
+  t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
+  ASSERT_TRUE(t.manager->wait_for_event(created->id, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(drain_event_ids(*t.manager, created->id), (std::vector<std::string>{"log_2"}));
 }
 
 // ===========================================================================

@@ -53,8 +53,9 @@ ros2_medkit is in the ROS index, so most packages install with ``apt``:
 
 ``ros2_medkit_opcua``, ``ros2_medkit_graph_watchdog`` and ``ros2_medkit_husarion_ugv`` are the
 three packages not distributed this way and have to be built from source. ``ros2_medkit_opcua`` is
-waiting on open62541pp being vendored. ``ros2_medkit_graph_watchdog`` compiles
-gateway sources from the workspace, so it builds only inside the full source tree.
+waiting on open62541pp being vendored. ``ros2_medkit_graph_watchdog`` can also be built
+in a separate workspace against an installed ``ros2_medkit_gateway`` that exports
+``ros2_medkit_gateway::plugin_support``.
 ``ros2_medkit_husarion_ugv`` depends on ``husarion_ugv_msgs``, which is released for Humble and
 Jazzy and not for Lyrical, so it has no binary package.
 

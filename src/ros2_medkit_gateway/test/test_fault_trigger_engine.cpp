@@ -145,6 +145,25 @@ TEST(FaultTriggerEngineTest, CreateWithoutEnumeratorSkipsExistenceCheck) {
   EXPECT_TRUE(engine.create("tank", make_body("whatever", ">", 1.0, "F", "ERROR")));
 }
 
+// A code another app's rule holds is refused, and the refusal states the
+// engine's own rule. The fault manager would keep the two apps' records apart,
+// so a message blaming the fault store sends the operator after the wrong cause.
+TEST(FaultTriggerEngineTest, ADuplicateCodeIsRefusedWithTheEnginesOwnRule) {
+  FaultTriggerEngine engine("", nullptr, nullptr, nullptr, nullptr);
+  auto first = engine.create("app_a", make_body("x", ">", 1.0, "SHARED", "ERROR"));
+  ASSERT_TRUE(first);
+
+  auto second = engine.create("app_b", make_body("y", ">", 1.0, "SHARED", "ERROR"));
+
+  ASSERT_FALSE(second);
+  EXPECT_EQ(second.error().first, 409);
+  const auto & msg = second.error().second;
+  EXPECT_NE(msg.find("rule '" + first->id + "' on app 'app_a'"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("The trigger engine keeps one rule per fault code across every app"), std::string::npos) << msg;
+  EXPECT_EQ(msg.find("fault store"), std::string::npos) << "the refusal is the engine's rule, not the store's: " << msg;
+  EXPECT_TRUE(engine.list("app_b").empty());
+}
+
 TEST(FaultTriggerEngineTest, ListIsScopedPerApp) {
   FaultTriggerEngine engine("", nullptr, nullptr, nullptr, nullptr);
   ASSERT_TRUE(engine.create("app_a", make_body("x", ">", 1.0, "FA", "ERROR")));
@@ -166,6 +185,7 @@ TEST(FaultTriggerEngineTest, EvaluateFiresOnCrossAndClearsOnRecover) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -203,6 +223,7 @@ TEST(FaultTriggerEngineTest, UnreadableValueHoldsState) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -268,6 +289,42 @@ TEST(FaultTriggerEngineTest, RejectsRuleOnUnknownApp) {
   EXPECT_TRUE(engine.create("tank", make_body("level", ">", 10.0, "F2", "ERROR")));
 }
 
+TEST(FaultTriggerEngineTest, DeleteReturnsOnlyConfirmedClearEffects) {
+  auto fetcher = [](const std::string &, const std::string &) {
+    return 95.0;
+  };
+  std::vector<std::string> clear_requests;
+  auto clear = [&](const std::string &, const std::string & code) -> std::optional<nlohmann::json> {
+    clear_requests.push_back(code);
+    if (code == "CONFIRMED") {
+      return nlohmann::json{{"auto_cleared_codes", {"RELATED"}}};
+    }
+    return std::nullopt;
+  };
+  FaultTriggerEngine engine("", fetcher, nullptr, clear);
+  const auto confirmed = engine.create("tank", make_body("level", ">", 80.0, "CONFIRMED", "ERROR"));
+  const auto declined = engine.create("tank", make_body("level", ">", 80.0, "DECLINED", "ERROR"));
+  const auto uncrossed = engine.create("tank", make_body("level", ">", 100.0, "UNCROSSED", "ERROR"));
+  ASSERT_TRUE(confirmed);
+  ASSERT_TRUE(declined);
+  ASSERT_TRUE(uncrossed);
+  engine.evaluate_once();
+
+  std::optional<FaultTriggerEngine::ClearedFault> effect;
+  ASSERT_TRUE(engine.remove("tank", confirmed->id, &effect));
+  ASSERT_TRUE(effect);
+  EXPECT_EQ(effect->code, "CONFIRMED");
+  EXPECT_EQ(effect->data.at("auto_cleared_codes"), nlohmann::json::array({"RELATED"}));
+
+  EXPECT_TRUE(engine.remove("tank", declined->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_TRUE(engine.remove("tank", uncrossed->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_FALSE(engine.remove("tank", confirmed->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_EQ(clear_requests, (std::vector<std::string>{"CONFIRMED", "DECLINED"}));
+}
+
 TEST(FaultTriggerEngineTest, DeleteRacingEvaluateDoesNotResurrectFault) {
   // Reproduce the TOCTOU: a DELETE lands between evaluate_once()'s rule snapshot
   // and its report_. The fetcher runs in evaluate's lock-free fetch phase, so
@@ -289,6 +346,7 @@ TEST(FaultTriggerEngineTest, DeleteRacingEvaluateDoesNotResurrectFault) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -324,6 +382,7 @@ TEST(FaultTriggerEngineTest, CrossedLatchSurvivesReloadAndClearsOnFallingEdge) {
     };
     auto clear = [&rec](const std::string & app, const std::string & code) {
       rec.clears.push_back(app + "/" + code);
+      return std::nullopt;
     };
     FaultTriggerEngine engine(path, fetcher, report, clear, nullptr);
     ASSERT_TRUE(engine.create("tank", make_body("level", ">", 80.0, "TANK_OVERFILL", "ERROR")));
@@ -338,6 +397,7 @@ TEST(FaultTriggerEngineTest, CrossedLatchSurvivesReloadAndClearsOnFallingEdge) {
     };
     auto clear = [&rec](const std::string & app, const std::string & code) {
       rec.clears.push_back(app + "/" + code);
+      return std::nullopt;
     };
     live = 50.0;  // recovered before the reloaded engine's first poll
     FaultTriggerEngine reloaded(path, fetcher, report, clear, nullptr);

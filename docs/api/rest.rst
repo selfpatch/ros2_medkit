@@ -92,7 +92,7 @@ Server Capabilities
 
       {
         "name": "ROS 2 Medkit Gateway",
-        "version": "0.7.2",
+        "version": "0.8.0",
         "api_base": "/api/v1",
         "endpoints": [
           "GET /api/v1/health",
@@ -147,7 +147,7 @@ Server Capabilities
             "version": "1.0.0",
             "base_uri": "/api/v1",
             "vendor_info": {
-              "version": "0.7.2",
+              "version": "0.8.0",
               "name": "ros2_medkit"
             }
           }
@@ -198,6 +198,12 @@ Server Capabilities
    enabled**: ``runtime_only`` and ``manifest_only`` run no linker, and
    neither does a hybrid gateway configured with
    ``discovery.runtime.enabled: false``.
+
+   The ``discovery`` object always carries ``refresh``: ``passes`` (refresh
+   passes completed since start) and ``pending`` (true while a graph change
+   the gateway has seen waits for its pass). See
+   :ref:`waiting-for-a-refresh` for how a client waits on them. An
+   aggregator reports its own passes; a peer's are in the peer's ``/health``.
 
    The body also always includes two subscription-pool vendor-extension
    sections, populated from atomic reads so ``/health`` never blocks even
@@ -259,6 +265,10 @@ Server Capabilities
         "discovery": {
           "mode": "hybrid",
           "strategy": "hybrid",
+          "refresh": {
+            "passes": 42,
+            "pending": false
+          },
           "pipeline": {
             "layers": ["manifest", "runtime", "graph_watchdog"],
             "total_entities": 48,
@@ -592,7 +602,9 @@ Functions
    lifecycle state of any managed lifecycle nodes. Served by the
    ``ros2_medkit_graph_watchdog`` plugin. Read-only; it raises nothing and changes nothing.
 
-   The payload carries ``schema_version``, the configured ``warmup_cycles``, a global state,
+   The payload carries ``schema_version``, the configured ``warmup_cycles``, the ``tick`` of the
+   last successful gate update (0 at each gateway start, then only grows, so a client can wait
+   for N watchdog cycles), a global state,
    and a per-entity map. An entity that is present but not yet armed is normal during
    bringup: the watchdog holds every raise until an entity has been continuously present for
    ``warmup_cycles`` ticks, so a joining node does not read as a failure.
@@ -1576,9 +1588,29 @@ Manage ROS 2 node parameters.
    - **Content-Type:** application/json
    - **200:** Parameter updated
    - **400:** Invalid value - the node rejected it, or it cannot be converted to
-     the parameter's type at all (e.g. a mixed-type array). Both are the
-     caller's body, so both are ``400``, never ``500``.
+     the parameter's type at all (e.g. a mixed-type array, or a JSON ``null``:
+     a ROS parameter has no null value). Both are the caller's body, so both
+     are ``400``, never ``500``.
+   - **403:** The parameter is read-only
    - **404:** Parameter not found
+
+   The gateway reads the parameter's current value and its descriptor before the
+   write. The JSON value is converted to the current value's type (``1.5`` to the
+   integer ``1``, a string other than ``"true"`` or ``"1"`` to ``false``, any value
+   to a string when the current value is one), except for a parameter whose
+   descriptor allows dynamic typing: that one is sent with the JSON's own type
+   (``1.5`` as a double, an array of numbers with a float among them such as
+   ``[1, 2.5]`` as a ``double[]``), so the node checks what the client sent. A
+   ``null`` is refused with ``400`` for every parameter before anything is sent.
+   An empty array has no type of its own: on such a
+   parameter it keeps the current type when that is an array type (``[]`` on an
+   ``int[]`` stays ``int[]``, on a ``byte[]`` stays ``byte[]``), and is an empty
+   ``string[]`` otherwise.
+   A rejection answers ``403`` when the descriptor says the
+   parameter is read-only, and ``400`` otherwise, whatever the node's reason says.
+   When the descriptor cannot be read, a reason that contains "read-only" or
+   "read only" answers ``403``. The gateway's own parameters follow the same
+   rule, for example the read-only ``plugins.<name>.path``.
 
    **Example:**
 
@@ -1645,23 +1677,92 @@ Query and manage faults.
 
 .. note::
 
-   **Per-entity fault scope (``/{entity-path}/faults`` routes).** The gateway keys
-   faults by ``fault_code`` only, and a fault's ``reporting_sources`` set is the
-   union of every app that has reported that code. Per-entity routes apply a
-   strict all-sources scope check: a fault is in scope for an entity iff **every**
-   entry in ``reporting_sources`` is an app owned by that entity (exact FQN
-   match, or strict path-child).
+   **Per-entity fault scope (``/{entity-path}/faults`` routes).** A fault record
+   is the pair (``fault_code``, owner). For a code the fault manager keeps
+   ``per_source`` (see ``fault_thresholds.yaml``), the owner is the ``source_id``
+   the reporter used and the single entry of the record's ``reporting_sources``,
+   so two apps reporting one such ``fault_code`` are two records, each with its
+   own status, occurrence count and timestamps, and each cleared on its own. Any
+   other code has one shared record that every source reports into. A record is
+   in scope for an entity when one of its reporting sources equals one of the
+   entity's owned sources or is a path child of one (``<owned>/...``). A shared
+   record that apps A and B both reported is therefore in the scope of A, of B
+   and of every entity above either, and it is still one record:
+   ``DELETE /apps/A/faults/{fault_code}`` clears it for B too, and is refused
+   while another client locks B's faults. The owned sources are:
 
-   This means a ``fault_code`` reported by apps in two different entities
-   (for example ``SENSOR_TIMEOUT`` reported by both the lidar and the
-   temperature sensor app) is **not** visible or clearable through either
-   entity's per-entity routes - per-fault routes return ``404``, collection
-   responses omit it, and per-entity ``DELETE`` skips it. To see, list, or
-   clear such shared faults use the global ``GET /api/v1/faults`` /
-   ``DELETE /api/v1/faults`` routes.
+   - an app: its node FQN, or its own id when the app is external
+   - a component: the owned sources of its hosted apps, plus its own id when the
+     component is external
+   - an area: the owned sources of every component in the area and in its
+     subareas
+   - a function: the owned sources of its host apps and host components
+
+   The same rule, applied to the record whatever its status, decides which
+   ``/{entity-path}/faults`` triggers see the record's events, which locks a
+   clear honours (while another client locks any entity holding the record, the
+   per-code ``DELETE`` refuses it and the bulk and global ``DELETE`` skip it, see
+   :doc:`locking`), and which recordings an entity lists and serves (with one
+   fallback, see List Bulk Data Items).
+   ``GET /api/v1/faults/stream`` names one entity per event, the one whose scope
+   holds the record's first reporting source. The last path segment of an owner
+   is never read as an entity id.
+
+   An entity shows each ``fault_code`` once per gateway. The entry of a code
+   covers every record of it in the entity's scope: on an app, the record of its own source
+   and the records of its sub-sources (``<owned>/<suffix>``); on a component, an
+   area or a function, every record of the code under it. An entry of one record
+   is that record. An entry of several records is their merge:
+
+   - ``status``: the most advanced, ``CONFIRMED`` > ``PREFAILED`` > ``PREPASSED``
+     > ``HEALED`` > ``CLEARED``
+   - ``severity``: the highest
+   - ``occurrence_count``: the sum
+   - ``first_occurred``: the earliest; ``last_occurred`` and ``last_passed``: the
+     latest
+   - ``reporting_sources``: the union
+   - ``description`` and the detail's environment data: from the ``CONFIRMED``
+     record that occurred last, else from the record that occurred last
+
+   An entity that two aggregated gateways both hold lists the records of each
+   gateway separately: the peer's entries are appended after this gateway's
+   merge, so one code can show once per gateway. The per-code ``GET``, the
+   per-code ``DELETE`` and the bulk ``DELETE`` read only this gateway's fault
+   manager: a ``DELETE`` clears this gateway's records and leaves the peer's
+   records as they are.
+
+   ``x-medkit.records`` on a list item and on a detail names each record the
+   entry covers: ``app_id`` and ``source_id`` (the owner) for a ``per_source``
+   record, ``reporting_sources`` for a shared one, and its ``status``. A fault
+   item carries vendor fields only inside ``x-medkit``, so it has no top-level
+   ``source_id``. The detail of one ``per_source`` record also names its owner as
+   ``x-medkit.owner``. A shared record names no owner anywhere: alone in an
+   entry, its item and its detail look as they did before records had owners.
+
+   A ``per_source`` ``SENSOR_TIMEOUT`` reported by both the lidar app and the
+   temperature sensor app therefore appears on each app's own ``/faults`` page as
+   that app's record, and on the component hosting both as one entry with two
+   ``x-medkit.records``.
+
+   ``GET /{entity-path}/faults/{fault_code}`` serves the entry of the code over
+   every record of it in scope, whatever its status and muted or not, and
+   ``DELETE /{entity-path}/faults/{fault_code}`` clears each of those records
+   with its own owner. ``DELETE /{entity-path}/faults`` clears each record the
+   entity's fault list shows, with its own owner. Like that list, it leaves muted
+   records alone; the per-code ``DELETE`` clears a muted record. When the fault
+   manager refuses to clear a record, the bulk route answers ``500`` with the
+   codes it could not clear in ``parameters.failed_codes``, and so does the
+   per-code route when the code covers several records. The records it could
+   clear stay cleared.
+
+   A fault LIST's ``x-medkit.source_id`` is something else: the addressed
+   entity's own namespace path, which is empty for an external app. Never read it
+   as an owner.
 
 ``GET /api/v1/faults``
-   List all faults across the system.
+   List all faults across the system, one item per record. A ``per_source`` code
+   reported by two sources is two items, each with an ``x-medkit.records`` entry
+   naming its app and source. A shared record is one item that names no owner.
 
 ``GET /api/v1/components/{id}/faults``
    List all faults for an entity.
@@ -1754,6 +1855,14 @@ Query and manage faults.
         "x-medkit": {
           "occurrence_count": 3,
           "reporting_sources": ["/powertrain/motor_controller"],
+          "owner": "/powertrain/motor_controller",
+          "records": [
+            {
+              "app_id": "motor_controller",
+              "source_id": "/powertrain/motor_controller",
+              "status": "CONFIRMED"
+            }
+          ],
           "severity_label": "ERROR"
         }
       }
@@ -1828,11 +1937,24 @@ Query and manage faults.
 ``DELETE /api/v1/components/{id}/faults/{fault_code}``
    Clear a fault.
 
+   - **200:** Fault cleared by the plugin that serves this entity's faults, with
+     the plugin's acknowledgement as the body
    - **204:** Fault cleared
    - **400:** ``fault_code`` empty or longer than 256 characters
    - **404:** Fault not found, reported by an app outside this entity's scope,
      or declined by the fault manager
-   - **503:** Fault manager unavailable
+   - **409:** The entity, or another entity holding one of the code's records,
+     is locked by another client. ``parameters.entity_id`` names the locked
+     entity, and no record is cleared
+   - **500:** The code covers several records and the fault manager refused to
+     clear at least one; ``parameters.failed_codes`` names the code
+   - **503:** Fault manager unavailable. On an entity whose faults a plugin
+     serves, the gateway first reads the fault manager to learn which records
+     the code names. When that read times out, the answer is ``503`` and
+     nothing is cleared: the fault manager runs and may hold records locked
+     through another entity. Only when there is no fault manager on the graph
+     is the code taken as the plugin's own: the plugin gets the clear with an
+     empty owner, and the answer is the plugin's.
 
 .. note::
 
@@ -1852,11 +1974,22 @@ Query and manage faults.
    Clear all faults for an entity.
 
    Accepts the optional ``?status=`` query parameter (same values as ``GET /faults``).
-   Without it, clears pending and confirmed faults.
+   Without it, clears pending and confirmed faults. Muted records are not cleared,
+   because the entity's fault list does not show them. Clear one with its per-code
+   ``DELETE``. A record that another entity holding it has locked for another
+   client is skipped, as the global ``DELETE /api/v1/faults`` skips it.
+
+   On an entity whose faults a plugin serves, the filter applies to the
+   fault manager's records and to the plugin's listed items alike, by their
+   ``status``. A plugin item whose status is none of the fault manager's is
+   cleared only without ``?status=`` or with ``?status=all``.
 
    - **204:** Faults cleared (or none to clear)
    - **400:** Invalid status parameter
-   - **503:** Fault manager unavailable
+   - **500:** The fault manager refused to clear at least one record;
+     ``parameters.failed_codes`` names their codes
+   - **503:** Fault manager unavailable. On a plugin entity, also when the
+     fault manager is on the graph but its read of the held records timed out
 
 ``DELETE /api/v1/faults``
    Clear all faults across the system *(ros2_medkit extension, not SOVD)*.
@@ -2065,6 +2198,8 @@ List all bulk-data items in a category for the entity.
            "fault_codes": ["MOTOR_OVERHEAT", "MOTOR_STALL"],
            "duration_sec": 6.0,
            "format": "mcap",
+           "priority": 900,
+           "deletable": false,
            "recording_id": "fault_MOTOR_OVERHEAT_1738664999000",
            "storage_files": 1
          }
@@ -2075,10 +2210,47 @@ List all bulk-data items in a category for the entity.
 For ``rosbags``, the descriptor ``id`` is the recording id - the bag directory
 name - and it is what the download URL takes. There is **one descriptor per
 recording**, not one per fault: faults confirmed in one burst share a single
-recording, and ``x-medkit.fault_codes`` lists every fault attached to it. A
-recording therefore reports its size once. One fault code can appear on several
-descriptors, one per occurrence it kept, told apart by ``creation_date``, which
-is the time that recording was made.
+recording, and ``x-medkit.fault_codes`` lists the code of every record of the
+entity attached to it. A recording therefore reports its size once. One fault
+code can appear on several descriptors, one per occurrence it kept, told apart
+by ``creation_date``, which is the time that recording was made.
+
+An entity lists a recording when a record it was captured for is in the
+entity's fault scope (see Faults Endpoints), whatever the record's status and
+including a muted record. An entity whose scope resolves no reporting source at
+all, for example a manifest component that hosts no app, matches reporting
+sources against its own node FQN, or its namespace when it has no FQN, instead.
+A function that hosts nothing lists no recording. The listing reads the fault
+list first, then the recordings of each source the entity owns. When either
+read fails, it answers ``503`` rather than an empty or partial list. The
+fault manager's own App lists every recording: its source is the fault
+manager's FQN, ``/fault_manager``, or ``<fault_manager.namespace>/fault_manager``.
+A Component or Function whose sources include that FQN, such as the host
+Component of runtime discovery, lists every recording too. A recording that is
+stored but whose directory cannot be looked up now is not an item: it is named
+in ``x-medkit.errors``.
+
+``x-medkit.priority`` is the recording's retention priority: the highest
+``priority`` of every fault attached to the recording, also the faults this
+entity's list leaves out, from each fault's current severity (see Rosbag
+Retention Rules in :doc:`/config/fault-manager`). It is ``0`` when the fault
+manager runs without a valid retention configuration. A client that fetches the
+most important recordings first sorts by ``priority``, then by
+``creation_date``.
+
+``x-medkit.deletable`` is ``true`` when every fault linked to the recording,
+also the faults this entity's list leaves out, is CLEARED or HEALED at the time
+of the listing: the status the :ref:`rosbag delete <rest-rosbag-delete>` needs.
+It says nothing else: a delete can still answer ``503`` when the fault manager's
+store or audit log cannot answer.
+
+**Which entity downloads a recording.** The download route and the
+:ref:`manifest and file routes <rest-rosbag-recording-files>` serve a recording
+to an entity whose sources include the fault manager's FQN, or when one of the
+records the recording is attached to is in the entity's fault scope, the rule
+of the list above. A fault-code URL serves the newest recording among the
+entity's records of that code.
+
 
 ``x-medkit.storage_files`` is how many storage files the recording is held in,
 read from the recording's own metadata. A ``1`` is the normal case and says the
@@ -2188,6 +2360,22 @@ and OpenAPI 3.1 has no way to say "bytes" - ``format: binary`` was an OpenAPI
 3.0 idiom that 3.1 dropped when it aligned with JSON Schema 2020-12. A
 schema-free media type entry is the accurate description.
 
+**Which recordings an entity serves.** A recording belongs to the fault records
+it is attached to, each a (``fault_code``, owner) pair, and a burst attaches
+several. An entity serves a recording when one of those records is in the
+entity's fault scope, the scope its fault list uses, so every recording an
+entity lists downloads through it, here and on the manifest and file routes. The
+recording of a shared record follows the record to every app that reported it.
+A fault code the entity also owns a record of is not enough: two apps reporting
+one ``per_source`` code each download their own recording and get ``404`` on
+the other's, whether or not either record has been cleared, while the component
+hosting both serves both.
+
+A ``rosbags`` URL whose last segment is a fault code rather than a recording id,
+the form that predates recording ids, serves the newest recording among this
+entity's records of that code: the newest of the recordings its listing shows
+for the code. ``404`` when the listing shows none.
+
 **Range requests.** A request carrying a ``Range`` header is answered with
 **206 Partial Content** and a ``Content-Range: bytes <first>-<last>/<total>``
 header instead of ``200``; the body is the requested slice. Several ranges in
@@ -2220,11 +2408,16 @@ ranged request carries the whole error document.
 
 - **200 OK**: File content
 - **206 Partial Content**: The byte range requested via ``Range``, with ``Content-Range``
-- **404 Not Found**: Entity, category, or bulk-data ID not found
+- **404 Not Found**: Entity, category, or bulk-data ID not found, or a
+  recording none of this entity's records is attached to
 - **416 Range Not Satisfiable**: No range of the ``Range`` header starts inside
   the file, with ``Content-Range: bytes */<total>``. Also sent when the header
   could not be parsed, which is not specific to this endpoint - see
   :ref:`rest-range-rejection`.
+- **503 Service Unavailable**: ``rosbags`` only. The fault manager did not
+  answer a call the download needs: the record list, the recording lookup, or,
+  for a URL that names a fault code, the rosbag list of a source the entity
+  owns. A ``404`` would say the recording does not exist.
 
 Upload Bulk Data
 ~~~~~~~~~~~~~~~~
@@ -2232,8 +2425,8 @@ Upload Bulk Data
 ``POST /api/v1/{entity-path}/bulk-data/{category}``
 
 Upload a new bulk-data file to the specified category. Files are sent as
-``multipart/form-data``. The ``rosbags`` category is read-only and cannot be
-used for uploads.
+``multipart/form-data``. The ``rosbags`` category does not accept uploads: its
+recordings are made by the fault manager.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2297,8 +2490,8 @@ Delete Bulk Data
 
 ``DELETE /api/v1/{entity-path}/bulk-data/{category}/{id}``
 
-Delete a specific bulk-data item. The ``rosbags`` category is managed by the
-fault manager and cannot be deleted via this endpoint.
+Delete a specific bulk-data item. In the ``rosbags`` category it deletes one
+recording, see :ref:`rest-rosbag-delete`.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2311,9 +2504,69 @@ fault manager and cannot be deleted via this endpoint.
 **Response Codes:**
 
 - **204 No Content**: Item deleted successfully
-- **400 Bad Request**: ``rosbags`` category (managed by fault manager)
 - **404 Not Found**: Entity, category, or bulk-data ID not found
 - **405 Method Not Allowed**: Delete attempted on areas or functions
+- **409 Conflict**: Another client holds the entity's ``bulk-data`` lock
+  (``lock-broken``), or a fault linked to a rosbag recording is neither CLEARED
+  nor HEALED
+- **503 Service Unavailable**: The fault manager did not answer a rosbag delete
+
+.. _rest-rosbag-delete:
+
+Delete a Rosbag Recording
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``DELETE /api/v1/{apps|components}/{id}/bulk-data/rosbags/{recording_id}``
+
+Deletes one recording: every storage file of it (a split recording goes whole),
+its directory, and every row that links a fault to it, also the faults of other
+entities. A client that keeps copies downloads them first, then deletes the
+recording once its faults are CLEARED or HEALED. The delete does not depend on
+the retention configuration. It needs the OPERATOR role, and a lock another
+client holds on the entity's ``bulk-data`` refuses it with ``409``
+``lock-broken``.
+
+.. code-block:: bash
+
+   curl -X DELETE http://localhost:8080/api/v1/apps/motor_controller/bulk-data/rosbags/fault_MOTOR_OVERHEAT_1738664999000
+
+- **204 No Content**: every fault linked to the recording is CLEARED or HEALED.
+  The rows are gone, so the recording is no longer listed or downloadable, and
+  the fault manager removes the directory right after, on its retention worker,
+  as for every other removal. A directory that cannot be removed is logged by
+  the fault manager.
+- **404 Not Found**: the id is not a recording, or the recording is outside
+  the entity's scope (the rule of the download route), or it was deleted
+  already. Only an id the fault manager holds no recording for carries
+  ``vendor_code`` ``x-medkit-recording-not-found``. A fault code is not a
+  recording id here.
+- **409 Conflict** with ``error_code`` ``precondition-not-fulfilled``: a linked
+  fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
+  other stored status. ``parameters.fault_codes`` names those faults. Nothing is
+  deleted. Clear them, or wait until they heal.
+- **503 Service Unavailable**: the fault manager, its store or its audit log
+  could not answer, or the outcome of removing the rows is unknown (a
+  PostgreSQL connection lost at the commit). The directory then stays. The
+  same answer, with nothing deleted, for a recording the fault manager holds
+  but whose directory it cannot look up now (a permission or I/O error), or
+  does not find while its storage path is unavailable (see
+  ``ROSBAG_STORAGE_UNAVAILABLE`` in :doc:`/config/fault-manager`): the listing
+  names it in ``x-medkit.errors``. Once a listing or a download finds the
+  directory again (on an unavailable storage path: the store marker of the
+  saved store id, or for a store from before the marker a recorded directory),
+  the delete answers as described here. A
+  ``503`` after the gateway's call to the fault manager timed out
+  (``fault_manager.service_timeout_sec``) leaves the outcome unknown: the fault
+  manager can still finish the delete. List the recordings again to see whether
+  the recording is gone.
+
+With the audit log on, the fault manager writes one ``rosbag_deleted`` event per
+linked fault before it removes the rows, in every audit mode. The event records
+the decision: when the removal then fails (``503``), the event stays and so does
+the recording (after a commit of unknown outcome, at least its directory), and a
+later delete writes a new event. With
+``audit_log.fail_closed: true`` an event that cannot be written stops the
+delete: ``503``, nothing deleted.
 
 .. _rest-rosbag-recording-files:
 
@@ -2411,13 +2664,49 @@ the file, and that answer carries ``Content-Range: bytes */<size>``.
   whether the recording exists.
 - **416 Range Not Satisfiable**: no range starts inside the file.
   ``Content-Range: bytes */<size>`` and ``parameters.size`` carry the file size.
-- **503 Service Unavailable**: the fault manager did not answer. Try again
-  later.
+- **503 Service Unavailable**: the fault manager did not answer, or it holds the
+  recording but cannot look up its directory now (a permission or I/O error, or
+  the rosbag storage is unavailable). Try again later.
 
 **The listing is complete or refused.** ``GET
 /api/v1/{entity-path}/bulk-data/rosbags`` answers ``503`` when the fault manager
-cannot be read for any of the sources the entity covers. A ``200`` is a
-complete list, so an empty ``items`` means there are no recordings.
+cannot be read for any of the sources the entity covers, or for every recording
+on the fault manager's own App. A ``200`` names every recording of the entity:
+``items`` holds the readable ones, and ``x-medkit.errors`` holds one SOVD
+``DataError`` for each recording the fault manager stores but whose directory
+it cannot look up now (a permission or I/O error, or the rosbag storage is
+unavailable). Such a recording is not in ``items``, and its manifest and file
+routes answer ``503``. An empty ``items`` with no ``x-medkit.errors`` means
+there are no recordings.
+
+.. code-block:: json
+
+   {
+     "items": [],
+     "x-medkit": {
+       "errors": [
+         {
+           "path": "/items",
+           "error": {
+             "error_code": "vendor-error",
+             "vendor_code": "x-medkit-recording-unavailable",
+             "message": "Recording fault_LIDAR_DEGRADED_1794246561043 is stored, but its directory cannot be looked up now",
+             "parameters": {"recording_id": "fault_LIDAR_DEGRADED_1794246561043"}
+           }
+         }
+       ]
+     }
+   }
+
+``path`` points at ``items``, the list the recording is missing from.
+``parameters.recording_id`` names the recording; it is the descriptor ``id``
+the recording has once its directory can be looked up again.
+
+A recording downloads under an entity, also through the manifest and file
+routes, when the entity's sources include the fault manager's node, which lists
+and downloads every recording, or when one of its faults has a reporting source
+equal to one of the entity's sources, or has every reporting source at or below
+the entity's sources at a ``/`` boundary.
 
 Software Updates
 ----------------
@@ -2813,7 +3102,8 @@ Delete Script
 
 ``DELETE /api/v1/{entity_type}/{entity_id}/scripts/{script_id}``
    Delete an uploaded script. Returns **204 No Content**.
-   Returns **409** if the script is manifest-managed or currently executing.
+   Returns **409** if the script is manifest-managed or currently executing, or was stopped and its
+   process has not exited yet.
 
 Start Execution
 ~~~~~~~~~~~~~~~
@@ -2880,14 +3170,14 @@ Terminate Execution
 
       {"action": "stop"}
 
-   Action values: ``stop`` (SIGTERM), ``forced_termination`` (SIGKILL).
+   Action values: ``stop`` (SIGTERM), ``forced_termination`` (SIGKILL, also after a ``stop`` the script ignored).
 
 Delete Execution
 ~~~~~~~~~~~~~~~~
 
 ``DELETE /api/v1/{entity_type}/{entity_id}/scripts/{script_id}/executions/{execution_id}``
    Remove a completed/terminated execution resource. Returns **204 No Content**.
-   Returns **409** if the execution is still running.
+   Returns **409** if the execution is still running, or was stopped and its process has not exited yet.
 
 Triggers
 --------
@@ -2922,18 +3212,29 @@ list nor read, change or delete the area's. Through the hierarchy a trigger
 catches the changes of the apps under its entity. A software update's status
 names no entity of a type - only its update id - and is matched by that id.
 
-A fault is a change of the entity its first reporting source names. A source
-that is the node a manifest app is bound to names that app. Any other source,
-the FQN of a runtime node included, is a bare id (its last path segment), and
-the fault is a change of each entity that holds that id: a component and an
-app both named ``x`` both see a fault reported under ``x`` or under
-``/ns/x``, and an entity that does not hold the id sees none of it. Each
-trigger fires once for the fault, also when it matches it both directly and
-through the hierarchy, as the component ``x`` does when the app ``x`` is one of
-its apps. A fault under a bare id no entity holds, such as the id of an entity
-discovery has not listed yet, names no entity type and is matched by its id
-alone: a trigger on that id restored before discovery fires, whatever the type
-of its entity.
+A fault event reaches a trigger on ``/{entity-path}/faults`` when the record is
+in the entity's fault scope (see Faults Endpoints) - the rule by which
+``GET /{entity-path}/faults?status=all`` lists the record. Status does not
+matter: confirm, update, clear and heal events are all scoped this way, and the
+payload's ``status`` tells a clear (``CLEARED``) from a heal (``HEALED``). The
+trigger's condition then decides whether the event fires.
+
+A second rule matches a reporting source that is a bare id (no ``/``), as an
+external app or component reports under its own id. Such a source fires the
+triggers of each entity, of any type, whose id it is, and of the components,
+areas and functions above an app with that id: a component's direct apps, an
+area's components' direct apps, a function's hosting apps. The walk goes no
+further: it does not enter subareas, and it does not reach a function through a
+component that hosts it. A bare id that no entity holds yet fires the triggers
+of that id, so a trigger restored before discovery still sees it. This rule
+adds to the fault scope, so a trigger can fire for a fault its entity does not
+list: a fault reported under ``temp_sensor`` fires a trigger on
+``/apps/temp_sensor/faults`` even where ``GET /apps/temp_sensor/faults?status=all``
+does not list it.
+
+Changes of every collection reach the triggers through one gateway-wide queue
+of up to 10000 changes. Past that bound the oldest change is dropped and
+logged, and no trigger sees it.
 
 **Observable resource collections:**
 
@@ -2941,7 +3242,38 @@ of its entity.
 - ``faults`` - Fault state transitions (created, updated, cleared)
 - ``operations`` - Operation execution completions
 - ``updates`` - Software update status changes
-- ``logs`` - Log entries matching configured severity (x-medkit extension)
+- ``logs`` - Log entries (x-medkit extension). A trigger checks each entry by
+  the rule ``GET /{entity}/logs`` lists by: the logger name is one of the
+  entity's log sources, in slash or dot form, and the entry's numeric level is
+  at or above the entity's ``severity_filter``. The check runs when the gateway
+  dispatches the change, against the entity's scope and ``severity_filter`` at
+  that moment, not when the entry arrived. Limits:
+
+  - An entry the log buffer's distinct-logger cap drops fires nothing.
+  - A change the gateway-wide queue drops fires nothing. After such an
+    overflow, a waiting entry logged at a level between the named ones can be
+    compared by its severity name instead of its level: the gateway keeps
+    those exact levels for the last 20000 such entries, dropped ones included.
+  - A trigger keeps at most 100 events that no client has read and drops the
+    oldest.
+  - With a ``LogProvider`` plugin, ``GET /{entity}/logs`` returns what the
+    plugin returns. The trigger still checks only the entries the gateway takes
+    from ``/rosout`` (in observer mode also those the plugin keeps out of the
+    log buffer). In full-ingestion mode the gateway takes no entries from
+    ``/rosout``.
+  - A persistent trigger restored before its entity is discovered checks,
+    once the entity is discovered, the entries ``GET /{entity}/logs`` lists at
+    that moment (at most the entity's ``max_entries``) other than markers, then
+    the entries that follow. If that listing fails, for example in a
+    ``LogProvider`` plugin, the next sweep or entry tries again.
+
+  The entry a trigger's ``log_settings`` writes when it fires (the marker)
+  fires no ``logs`` trigger: not its own trigger, not another trigger on the
+  same entity or on an entity above or below it. The gateway knows the marker
+  by how it was written, so a ``/rosout`` entry with the same text still fires.
+  The marker is logged under the trigger's entity id as logger name, and
+  ``GET /{entity}/logs`` lists it where that name is one of the entity's log
+  sources, for example on an app bound to a root-namespace node of that name.
 
 Create Trigger
 ~~~~~~~~~~~~~~
@@ -3025,14 +3357,14 @@ Create Trigger
           duration. Must be a positive integer. Omit for no expiry.
       * - ``log_settings``
         - No
-        - Temporary log entry injected when the trigger fires.
-          Accepts ``severity`` (log level: ``debug``, ``info``, ``warning``,
-          ``error``, ``fatal``; default: ``info``) and ``marker`` (descriptive
-          message text; default: ``"Trigger fired"``). The log entry includes
-          trigger metadata (trigger ID, condition type, resource URI). It is
-          an entry of the trigger's own entity, by type and id, so it reaches
-          that entity's ``logs`` triggers and not those of an entity of
-          another type that shares the id.
+        - Log entry (the marker) written to the gateway's log buffer each time
+          the trigger fires. Accepts ``severity`` (log level: ``debug``,
+          ``info``, ``warning``, ``error``, ``fatal``; default: ``info``) and
+          ``marker`` (descriptive message text; default: ``"Trigger fired"``).
+          The log entry includes trigger metadata (trigger ID, condition type,
+          resource URI). ``GET /{entity}/logs`` lists the marker where its
+          logger name, the trigger's entity id, is one of the entity's log
+          sources; it fires no ``logs`` trigger.
 
    **Response 201 Created:**
 
@@ -3151,26 +3483,42 @@ Trigger Events (SSE Stream)
 
    .. code-block:: text
 
-      id: 1
+      id: 2873301455120
       data: {"timestamp":"2026-03-19T10:30:00.250Z","payload":{"data":{"data":85.5}}}
 
-   The id counts events on this connection from 1, and unlike the fault stream
-   this route does not read ``Last-Event-ID`` - so the id is a position within
-   one connection, not a replay cursor, and reconnecting restarts it at 1.
+   The id is the trigger's own sequence, not a count on this connection: it
+   starts at a random point for each trigger in each gateway run and goes up
+   by one per event the trigger fires. Every open stream of a trigger gets
+   every event: each connection reads the trigger's events at its own
+   position, and no connection takes an event from another. A stream opened
+   without ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a
+   blank line; no event fires in an ``EventSource``), ``n`` being the newest
+   id any stream sent, so a client has a cursor before the first event, and
+   gets the events after it: those that fired while no stream was open, then
+   the new ones. A stream opened with ``Last-Event-ID`` first replays the
+   events after that id. When more than 100 events fired after ``n`` or after
+   the ``Last-Event-ID``, the stream first sends an events-lost frame (below)
+   with the count of the events the trigger no longer holds, then the 100 it
+   holds. An id from an earlier gateway run starts the stream with an
+   events-lost frame and then goes on from the newest event. Events the
+   client never got are gone, so re-read the resource for its current value.
 
-   A brief disconnect does not by itself lose events. Each trigger holds a
-   queue of up to 100 pending events, filled as conditions fire whether or not
-   a client is attached, and drained on the next connection - so a multishot
-   trigger that is reconnected to promptly delivers what it buffered.
+   A brief disconnect does not by itself lose events. Each trigger keeps its
+   newest 100 events, filled as conditions fire whether or not a client is
+   attached, so a client that reconnects with its ``Last-Event-ID`` (an
+   ``EventSource`` sends it on its own) gets the events it missed, and one
+   that reconnects without it gets those no stream sent yet.
 
-   The queue is in memory and belongs to the trigger's lifetime, not to the
-   connection, so anything that ends or resets the trigger takes the queue with
-   it. Known cases: overflow past 100 discards the oldest; a single-shot
+   The events are in memory and belong to the trigger's lifetime, not to a
+   connection, so anything that ends or resets the trigger takes them with
+   it. Known cases: past 100, the oldest is discarded (a stream that had not
+   read it sends an events-lost frame with the count); a single-shot
    trigger terminates on firing, after which its stream answers ``404``; the
    ``lifetime`` expiring discards the trigger's whole state; deleting the
-   trigger, or restarting the gateway, does the same. Restart loses the queue
-   even for a ``persistent`` trigger - persistence stores the trigger and its
-   last observed value, never its pending events. Treat the buffer as a
+   trigger, or restarting the gateway, does the same. Restart loses the
+   events even for a ``persistent`` trigger - persistence stores the trigger
+   and its last observed value, never its events; a client reconnecting with
+   its old ``Last-Event-ID`` gets an events-lost frame. Treat the buffer as a
    convenience across a reconnect, not as a delivery guarantee; if you need
    one, poll the underlying resource rather than relying on the stream.
 
@@ -3186,14 +3534,26 @@ Trigger Events (SSE Stream)
    - ``timestamp`` (string) - ISO 8601 timestamp of when the event was generated
    - ``payload`` (object) - The observed resource's value at the moment the
      condition fired - the whole value, not the ``path`` sub-document the
-     condition was evaluated against
+     condition was evaluated against. Absent when ``error`` is present.
+   - ``error`` (object) - Events were lost. Absent when ``payload`` is
+     present. ``error_code`` is ``vendor-error``, ``vendor_code``
+     ``x-medkit-events-lost``, and ``message`` says how: more than 100 events
+     fired before this stream read them (with the count), or the trigger no
+     longer holds the events after the ``Last-Event-ID``. The frame has no
+     ``id:`` and the stream stays open.
 
-   There is no ``error`` member. A trigger frame exists only because a
-   condition fired, so there is no failed-evaluation case to report; a
-   resource that cannot be read simply produces no frame. The *cyclic
-   subscription* stream is the one that reports a failed sample inline - see
-   ``SubscriptionEventFrame`` - and the two are easy to confuse because they
-   are otherwise the same shape.
+   .. code-block:: text
+
+      data: {"timestamp":"2026-03-19T10:31:00.000Z","error":{"error_code":"vendor-error","vendor_code":"x-medkit-events-lost","message":"5 event(s) lost: more fired than the 100 the trigger's log holds before the client read them."}}
+
+   A condition that fired gives a ``payload`` frame; a resource that cannot
+   be read simply produces no frame. The *cyclic subscription* stream reports
+   a failed sample inline instead - see ``SubscriptionEventFrame``.
+
+   Breaking changes: the ``id:`` no longer counts from 1 on each connection
+   (it is the trigger's sequence, from a random start); the route now reads
+   ``Last-Event-ID``; a stream opened without it starts with an id-only block;
+   and a frame can now carry ``error`` instead of ``payload``.
 
    The stream closes when:
 
@@ -3333,6 +3693,19 @@ answer ``404`` ``x-medkit-resource-not-supported``, which a client tells apart
 from "no such app or rule" (``entity-not-found``, ``resource-not-found``), and
 are left out of the document and the app's capabilities.
 
+The gateway answers HTTP before it starts the engine. In that short window at
+startup (well under a second) the routes answer ``503``
+``service-unavailable`` with ``Retry-After: 1``; retry, and the routes then
+answer as described here.
+
+A rule reads its value from whichever source the owning plugin serves the app's
+``/data`` through: the plugin's data provider first, its own vendor data route
+only when it exposes no provider. Rule evaluation and the create-time data-point
+check use the same resolution in the same order, so a point that validates on
+create is one the engine can read. A rule the engine cannot read holds its state
+rather than firing on a stale value, which is also what it does while the app's
+link reports itself down.
+
 ``GET /api/v1/apps/{app_id}/fault-triggers``
    List the app's rules. The owning app is the one in the path; it is not
    repeated in the item, and neither is the engine's internal cross latch.
@@ -3364,8 +3737,9 @@ are left out of the document and the app's capabilities.
    ``data_name`` the app does not expose (when enumerable); ``404``
    (``entity-not-found``) when the app itself was never discovered; ``409``
    (``precondition-not-fulfilled``) when the ``fault_code`` is already used by
-   another rule - fault codes are global to the fault store, so two rules
-   sharing one would fight over the same fault.
+   another rule on ANY app - the engine keeps one rule per code across every
+   app, so a code another app's rule already claims is refused. The error names
+   the rule and the app that holds it.
 
 ``DELETE /api/v1/apps/{app_id}/fault-triggers/{trigger_id}``
    Remove a rule (``204``). A fault currently asserted by the rule is cleared;
@@ -4058,6 +4432,13 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
      - A cyclic subscription's sampler could not read the resource on this
        tick. Delivered inside the SSE frame's ``error`` object, never as an
        HTTP status; the stream stays open and the next tick is retried.
+   * - ``x-medkit-events-lost``
+     - n/a
+     - A trigger event stream lost events: more than the trigger's 100 held
+       events fired before the stream read them, or the trigger no longer
+       holds the events after the client's ``Last-Event-ID``. Delivered inside the
+       SSE frame's ``error`` object, never as an HTTP status; the stream stays
+       open. Re-read the resource for its current value.
    * - ``x-medkit-cold-wait-cap-exceeded``
      - 503
      - Too many concurrent /data callers are waiting on cold (publisher-but-no-data)
@@ -4085,7 +4466,12 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``x-medkit-recording-not-found``
      - 404
      - The fault manager answered and holds no recording with that id. Sent by
-       the recording manifest and file routes only, and only in that case
+       the recording manifest, file and delete routes only, and only in that case
+   * - ``x-medkit-recording-unavailable``
+     - n/a
+     - The fault manager stores the recording but cannot look up its directory
+       now. Sent in the ``x-medkit.errors`` entries of the rosbag listing,
+       never as an HTTP status
    * - ``x-medkit-update-already-exists``
      - 400
      - An update package with that id is already registered
@@ -4484,11 +4870,24 @@ Other extensions beyond SOVD:
 - ``DELETE /faults`` - Clear all faults globally
 - ``GET /faults/stream`` - SSE real-time fault notifications. Each event payload carries an
   optional ``x-medkit`` SOVD payload-extension object with ``entity_type`` and ``entity_id``
-  fields when the gateway can resolve the fault's first reporting source back to an entity,
-  so consumers can hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly
-  without enumerating entities - that address serves the fault's newest recording. To reach an
-  older one, list ``/bulk-data/rosbags`` and use the descriptor ``id``. Resolution is snapshotted at event arrival; the entire
-  ``x-medkit`` object is omitted when no entity can be resolved.
+  fields naming the entity whose fault scope holds the record's first reporting source: the app,
+  or else the external component. With nested node paths the app owning the longest source is named, and a
+  tie goes to the smallest id. Consumers can hit
+  ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly without enumerating
+  entities - that address serves the fault's newest recording. To reach an older one, list
+  ``/bulk-data/rosbags`` and use the descriptor ``id``. When the named entity holds several
+  records of the code, for example records owned by two paths below one app's node, that address
+  serves the newest recording among them. Resolution is snapshotted at event
+  arrival, so an event replayed from the buffer after discovery removed that entity still names
+  it. The entire ``x-medkit`` object is omitted when no entity owns the record. Each gateway run starts
+  numbering events at a random id, so a run does not know an id from an earlier one. When
+  the stream cannot resume from ``Last-Event-ID`` (the id was not issued by this run, or the
+  events after it were evicted), the first frame is a ``stream_reset`` event with an empty
+  ``fault`` and a ``reason`` (``id_unknown`` or ``events_evicted``): events were lost, so
+  re-read ``GET /faults``. What is still buffered after the loss is replayed after it. A
+  stream opened without ``Last-Event-ID`` starts with an id-only block, so a client that
+  then gets only keepalives still has a cursor to reconnect with.
+  Breaking changes: event ids are no longer 1, 2, 3 from each start: each run starts at a random id in [1, 2^52], so an id is not comparable with one from an earlier run; a ``Last-Event-ID`` above the newest id issued, which the stream used to treat as caught up, now gets ``stream_reset``; ``stream_reset`` is a new event type whose ``fault`` is empty; and a stream opened without ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a blank line), which fires no event in an ``EventSource``.
 - ``/health`` - Health check with discovery pipeline diagnostics
 - ``/version-info`` - Gateway version information
 - ``/docs`` - OpenAPI capability description
@@ -4634,7 +5033,11 @@ is open only while a client is attached, because it holds one SSE client slot
 on each peer and ``sse.max_clients`` defaults to 2. Replay via
 ``Last-Event-ID`` covers this gateway's own ids: two peers number their events
 independently, so a reconnecting client resumes from what the aggregator has
-buffered rather than from each peer's own history. A request carrying
+buffered rather than from each peer's own history. A ``stream_reset`` a peer
+sends (it restarted, so the relay's cursor was unknown to it) is relayed like
+its fault events, with ``x-medkit.peer``: that peer's events were lost, so
+re-read ``GET /faults``. It is buffered, so it can arrive mid-stream or in a
+later replay, and its ``reason`` describes the peer's stream. A request carrying
 ``X-Medkit-No-Fan-Out`` is served from the local graph only, which is what
 stops a chain of aggregating gateways relaying one event round the loop.
 

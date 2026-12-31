@@ -64,7 +64,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -77,6 +76,7 @@ from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
+    add_greenwave_topics,
     create_demo_nodes,
     create_gateway_node,
     create_greenwave_node,
@@ -106,15 +106,6 @@ EXPECTED_FREQUENCY_HZ = 2.0
 # degraded ratio (~0.15) clears the threshold with a wide safety margin
 # against greenwave's own measurement noise.
 DEGRADED_PUBLISH_RATE_HZ = 0.3
-
-# Demo nodes start on this timer (matches create_test_launch's default).
-DEMO_DELAY_SEC = 2.0
-# greenwave_monitor resolves its monitored topics ONCE at startup and never
-# re-resolves them, so it MUST start strictly after the demo nodes above are
-# already publishing (their publishers must already be advertised in the ROS
-# graph). This gives an 8s buffer past DEMO_DELAY_SEC - generous relative to
-# demo node process/DDS-discovery startup, which is sub-second in practice.
-GREENWAVE_DELAY_SEC = 10.0
 
 
 def _get_graph_plugin_path():
@@ -220,22 +211,9 @@ def generate_test_description():
             sigkill_timeout='15',
         ),
     ]
-    demo_timer = TimerAction(
-        period=DEMO_DELAY_SEC,
-        actions=primary_pair + uncovered_pair,
-    )
-
-    # See create_greenwave_node's docstring and GREENWAVE_DELAY_SEC above:
-    # this MUST fire strictly after demo_timer's nodes are already
-    # publishing, so it gets its own, later TimerAction rather than being
-    # bundled into demo_timer.
-    greenwave_timer = TimerAction(
-        period=GREENWAVE_DELAY_SEC,
-        actions=[create_greenwave_node(
-            monitored_topics=[PRIMARY_TOPIC],
-            name=GREENWAVE_NODE_NAME,
-        )],
-    )
+    # Starts with no topics; setUpClass adds PRIMARY_TOPIC once the demo
+    # publisher exists (see create_greenwave_node's docstring).
+    greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
 
     override_key = (
         f'plugins.graph_provider.function_overrides.{FUNCTION_ID}'
@@ -254,8 +232,9 @@ def generate_test_description():
 
     launch_description = LaunchDescription([
         gateway_node,
-        demo_timer,
-        greenwave_timer,
+        *primary_pair,
+        *uncovered_pair,
+        greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -282,7 +261,7 @@ class TestGraphProviderGreenwave(GatewayTestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Wait for gateway/discovery, then set up a live parameter client.
+        """Wait for gateway/discovery, add the topic to greenwave, set up a param client.
 
         The client (used only by test_03) targets the real temp_sensor
         node's ``set_parameters`` service to drop its publish_rate live,
@@ -293,6 +272,7 @@ class TestGraphProviderGreenwave(GatewayTestCase):
         only) so this suite also loads and runs on Humble.
         """
         super().setUpClass()
+        add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME)
         rclpy.init()
         cls._param_node = Node('graph_provider_greenwave_param_client')
         cls._param_client = cls._param_node.create_client(

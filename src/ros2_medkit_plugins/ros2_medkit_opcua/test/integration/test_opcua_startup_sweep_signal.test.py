@@ -30,11 +30,13 @@ import os
 from pathlib import Path
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'fixtures' / 'test_alarm_server'))
+import alarm_fixture  # noqa: E402
 
 # The only port discovery identifies. Other ports are leads and end the sweep at once.
 OPCUA_PORT = 4840
@@ -119,32 +121,27 @@ def run_case(sig, listener, gateway_bin, plugin, workdir):
         '    plugins.opcua.discovery.binding_file: ""',
     ]) + '\n')
     log_path = workdir / f'gateway_{sig.name}.log'
-    with open(log_path, 'wb') as log:
-        proc = subprocess.Popen(
-            [gateway_bin, '--ros-args', '--params-file', str(params)],
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = alarm_fixture.spawn([gateway_bin, '--ros-args', '--params-file', str(params)],
+                               log_path, name='gateway_node')
     try:
         deadline = time.monotonic() + SWEEP_START_TIMEOUT_SEC
         while (time.monotonic() < deadline and listener.count() < CONNECTS_BEFORE_SIGNAL
-               and proc.poll() is None):
+               and proc.returncode is None):
             time.sleep(0.1)
         if listener.count() < CONNECTS_BEFORE_SIGNAL:
             return (f'{sig.name}: the startup sweep never reached the listener '
-                    f'({listener.count()} connects, gateway exit {proc.poll()})')
-        os.kill(proc.pid, sig)
-        try:
-            code = proc.wait(timeout=EXIT_TIMEOUT_SEC)
-        except subprocess.TimeoutExpired:
+                    f'({listener.count()} connects, gateway exit {proc.returncode})')
+        proc.send_signal(sig)
+        code = proc.wait_exit(EXIT_TIMEOUT_SEC)
+        if code is None:
             return (f'{sig.name}: the gateway still runs {EXIT_TIMEOUT_SEC:.0f} s after the '
                     f'signal ({listener.count()} connects so far)')
         if code not in (0, -sig.value):
             return f'{sig.name}: the gateway exited with {code}'
         return None
     finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        if proc.returncode not in (0, -signal.SIGINT.value, -signal.SIGTERM.value):
+        # SIGKILL whatever still runs; the exit code of a child that already exited is kept.
+        if proc.kill() not in (0, -signal.SIGINT.value, -signal.SIGTERM.value):
             print(log_path.read_text(errors='replace')[-3000:], file=sys.stderr)
 
 

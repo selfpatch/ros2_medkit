@@ -31,7 +31,9 @@
 #include "ros2_medkit_fault_detection/fault_types.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_fault_relay.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/http/response_types.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
@@ -53,9 +55,25 @@ namespace handlers {
  * Features:
  * - Multi-client support (multiple browsers can connect simultaneously)
  * - Keepalive every 30 seconds to prevent connection timeout
- * - Automatic reconnection support via Last-Event-ID header (values above the
- *   newest issued id are clamped to it, so a bogus header cannot starve the
- *   stream or alias the delivery accounting)
+ * - Automatic reconnection support via Last-Event-ID header. Each run starts
+ *   numbering at a random id in [1, 2^52], so a run does not know an id from
+ *   an earlier one (it is no larger or smaller, only unknown). A
+ *   Last-Event-ID the stream cannot resume from - not issued by this run, or
+ *   below the newest event the buffer removed for good (rotated out, or
+ *   dropped from the middle under its byte cap; a front removed only by
+ *   coalescing loses nothing) - gets a `stream_reset` frame first: events it
+ *   never received are gone, so it re-reads GET /faults. The frames that
+ *   follow replay what is still buffered after the newest lost event, and the
+ *   reset's own id is a cursor that resumes.
+ * - A stream opened without Last-Event-ID starts with an id-only block
+ *   (`id: <n>` and a blank line; no event fires), n being the id just before
+ *   the first replayed frame, or the newest id when the buffer is empty. A
+ *   client that then sees only keepalives still has a cursor, so after a
+ *   restart its reconnect gets the reset instead of a silent empty replay.
+ * - A `stream_reset` a peer sends is relayed like its fault events, so it is
+ *   buffered and can reach a client mid-stream or in a later replay. A client
+ *   that reconnects after it still learns that peer lost events; a stale one
+ *   costs one extra GET /faults.
  * - On an aggregating gateway, the peers' streams are relayed into this one.
  *   An aggregator runs on its own ROS domain with its own fault_manager that
  *   no producer reports to, so a stream fed from the local graph alone is open,
@@ -68,10 +86,11 @@ namespace handlers {
  * - Replay buffer of up to 100 events. Eviction order under overflow:
  *   1. entries every live client has already been sent (free),
  *   2. fault_updated entries superseded by a newer event for the same fault
- *      code (coalesced - a lagging client still converges on the correct
- *      current state, and no status transition is erased),
+ *      record, the same code and owner (coalesced - a lagging client still
+ *      converges on the correct current state, and no status transition is
+ *      erased),
  *   3. transition entries (confirmed / cleared) superseded by a newer event
- *      for the same code - the current state survives but the transition
+ *      for the same record - the current state survives but the transition
  *      history is lost, so this IS counted and logged as a drop,
  *   4. the oldest entry, owed and not superseded - counted and logged too.
  */
@@ -86,6 +105,10 @@ class SSEFaultHandler {
    * the stream stays open and silent.
    */
   SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker);
+
+  /// SSE `event:` of the frame sent to a client whose Last-Event-ID cannot be
+  /// resumed from. It carries no fault; the client re-reads GET /faults.
+  static constexpr const char * kStreamResetEvent = "stream_reset";
   /**
    * @brief Test-only constructor that overrides the keepalive interval.
    * @param ctx The shared handler context
@@ -94,6 +117,21 @@ class SSEFaultHandler {
    */
   SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
                   std::chrono::milliseconds keepalive_interval);
+
+  /**
+   * @brief Test-only constructor that sets the run's first event id instead
+   * of drawing it. Lets a test place the new run's ids anywhere relative to a
+   * cursor from an earlier run. Must be in [1, kMaxFirstEventId].
+   */
+  SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
+                  std::chrono::milliseconds keepalive_interval, uint64_t first_event_id);
+
+  /// Upper bound of the random first id (see draw_first_stream_id).
+  static constexpr uint64_t kMaxFirstEventId = kMaxFirstStreamId;
+
+  /// A first event id drawn uniformly in [1, kMaxFirstEventId] (see
+  /// draw_first_stream_id).
+  static uint64_t draw_first_event_id();
 
   /// Destructor. Signals shutdown, then blocks until every stream closure has
   /// been destroyed: the per-stream unregister deleter locks queue_mutex_ and
@@ -156,9 +194,9 @@ class SSEFaultHandler {
 
   /**
    * @brief Events genuinely lost: evicted while still owed to a live client,
-   * except fault_updated entries a newer same-code event supersedes. Includes
-   * superseded transitions - their history is gone even though the current
-   * state survives.
+   * except fault_updated entries a newer event of the same record supersedes.
+   * Includes superseded transitions - their history is gone even though the
+   * current state survives.
    *
    * Rotation of the replay buffer with no client attached is NOT a drop.
    */
@@ -181,6 +219,11 @@ class SSEFaultHandler {
    */
   uint64_t events_received() const;
 
+  /// Id of the first event this gateway run issues (see first_event_id_).
+  uint64_t first_event_id() const {
+    return first_event_id_;
+  }
+
   /**
    * @brief Signal shutdown so in-flight chunked-content-provider loops exit.
    *
@@ -193,6 +236,14 @@ class SSEFaultHandler {
    * promptly. Safe to call more than once.
    */
   void request_shutdown();
+
+  /// The fault event of a peer's stream payload, as the relay queues it: the event type, and the
+  /// fault code, owner and reporting sources that name the record (the supersede key reads them),
+  /// and the cascade's codes. Every field is type-checked; the peer chooses the types.
+  /// @param sse_event_type The SSE event name, used when the payload has no string event_type.
+  /// Public static for direct unit testing.
+  static ros2_medkit::fault_detection::FaultEventRecord relayed_fault_event(const nlohmann::json & payload,
+                                                                            const std::string & sse_event_type);
 
  private:
   /// Build the per-client streaming loop closure used by both `sse_stream`
@@ -262,7 +313,8 @@ class SSEFaultHandler {
   /// live client is attached. Caller holds queue_mutex_.
   std::optional<uint64_t> delivered_watermark_locked() const;
 
-  /// Oldest buffered entry whose state a later same-code entry supersedes.
+  /// Oldest buffered entry whose state a later entry of the same record (fault
+  /// code and owner, from the same peer) supersedes.
   /// With `updates_only` set, only fault_updated entries qualify (erasing them
   /// cannot erase a status transition). Entries carrying auto_cleared_codes
   /// are never chosen: that correlation payload exists nowhere else. Caller
@@ -287,17 +339,23 @@ class SSEFaultHandler {
   /// Format a fault event as SSE message
   static std::string format_sse_event(const QueuedEvent & queued);
 
-  /// Resolve the owning entity for a fault, snapshotting the cache. Manifest
-  /// / hybrid mode uses the cache's node-to-app index; runtime mode falls
-  /// back to the FQN's last segment, and for collision-disambiguated runtime
-  /// apps also to ``<ns_prefix>_<name>`` per
-  /// ros2_runtime_introspection.cpp's renaming rule. Only emits a value when
-  /// an App with the resolved id actually exists in the cache - returns
-  /// ``std::nullopt`` otherwise so the consumer falls back to discovery.
+  /// The stream_reset frame: `id:` is resume_id, a cursor this run can honour:
+  /// max(oldest buffered - 1, newest lost id), which is above the oldest
+  /// buffered event when a victim was dropped from the middle. `reason` is
+  /// `id_unknown` or `events_evicted`.
+  static std::string format_reset_frame(uint64_t resume_id, const std::string & reason);
+
+  /// Resolve the record's owning entity when the event arrives: the app whose
+  /// scope holds the owner (``faults::AppSourceIndex``), else the external
+  /// component that does. A buffered event keeps this answer on replay, even
+  /// after discovery drops the entity. ``std::nullopt`` when no entity owns it.
   std::optional<EntityContext> resolve_entity_context(const ros2_medkit::fault_detection::FaultRecord & fault) const;
 
   HandlerContext & ctx_;
   std::shared_ptr<SSEClientTracker> client_tracker_;
+
+  /// Owned source of each cached app, for resolve_entity_context.
+  mutable faults::AppSourceIndex app_sources_;
 
   /// Relays the peers' fault streams into this one on an aggregating gateway.
   /// Always constructed; it opens nothing when this gateway has no peers.
@@ -308,8 +366,20 @@ class SSEFaultHandler {
   std::condition_variable queue_cv_;
   std::deque<QueuedEvent> event_queue_;
 
+  /// First id of this run, random in [1, kMaxFirstEventId] (see
+  /// draw_first_event_id). Ids are compared only with this run's own first,
+  /// newest and newest lost id; an earlier run's cursor is unknown here
+  /// whatever its value, except with odds of about events / 2^52.
+  const uint64_t first_event_id_;
+
   /// Monotonically increasing event ID for Last-Event-ID support
-  std::atomic<uint64_t> next_event_id_{1};
+  std::atomic<uint64_t> next_event_id_;
+
+  /// Newest id the buffer has removed for good (rotated out, or dropped under
+  /// pressure). A client resuming below it missed that event. Coalescing does
+  /// not count: the superseded update's newer state is still buffered.
+  /// Guarded by queue_mutex_.
+  uint64_t newest_lost_id_{0};
 
   /// Shutdown flag for clean termination
   std::atomic<bool> shutdown_flag_{false};

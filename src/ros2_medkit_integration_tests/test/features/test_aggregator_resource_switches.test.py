@@ -51,7 +51,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_testing
 import launch_testing.actions
 import requests
@@ -136,7 +136,8 @@ def generate_test_description():
             create_fault_manager_node(),
             peer_gateway,
             peer2_gateway,
-            TimerAction(period=2.0, actions=peer_demo_nodes + peer2_demo_nodes),
+            *peer_demo_nodes,
+            *peer2_demo_nodes,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': primary_gateway, 'peer_gateway': peer_gateway},

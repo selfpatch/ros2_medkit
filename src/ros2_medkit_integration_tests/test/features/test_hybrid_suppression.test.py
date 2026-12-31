@@ -41,7 +41,6 @@ import unittest
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 
@@ -119,12 +118,10 @@ def generate_test_description():
     # the engine-temp-monitor app) is not in ALL_DEMO_NODES because most tests
     # do not need it, so it is added explicitly here.
     demo_nodes = create_demo_nodes(ALL_DEMO_NODES + ['temp_monitor'])
-    delayed = TimerAction(period=2.0, actions=demo_nodes)
-
     return (
         LaunchDescription([
             gateway_node,
-            delayed,
+            *demo_nodes,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway_node},
