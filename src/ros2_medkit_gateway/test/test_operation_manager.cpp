@@ -433,8 +433,8 @@ TEST_F(SilentGoalTest, goal_the_server_no_longer_runs_is_evicted) {
   operation_manager_->subscribe_to_action_status(kPath);
   ASSERT_TRUE(wait_for_status_publishers(1));
   track(kOther, ActionGoalStatus::ACCEPTED, std::chrono::seconds(0));
-  ASSERT_TRUE(publish_and_wait(
-      *server, {{0x11, GoalStatus::STATUS_SUCCEEDED}, {0x22, GoalStatus::STATUS_EXECUTING}}, kOther));
+  ASSERT_TRUE(
+      publish_and_wait(*server, {{0x11, GoalStatus::STATUS_SUCCEEDED}, {0x22, GoalStatus::STATUS_EXECUTING}}, kOther));
 
   // Tracked only after its terminal status had already gone by.
   track(kGoal, ActionGoalStatus::EXECUTING, 2 * kMaxAge + std::chrono::seconds(5));
