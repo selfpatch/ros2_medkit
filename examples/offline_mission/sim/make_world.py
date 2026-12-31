@@ -157,17 +157,22 @@ class World:
             f'{x} {y} {float(height(x, y)):.3f} 0 0 0')
 
     def fence(self):
-        poses = []
+        # Position and direction of each piece, 3 m long. The ground ends behind the fence.
+        pieces = []
         for y in (FIELD['y0'], FIELD['y1']):
             for x in np.arange(FIELD['x0'] + 1.5, FIELD['x1'], 3.0):
-                z = float(height(x, y))
-                poses.append(f'{x} {y} {z:.3f} 0 {-slope_angle(x, y, 1.5):.4f} 0')
+                pieces.append((x, y, f'0 {-slope_angle(x, y, 1.5):.4f} 0'))
         for x in (FIELD['x0'], FIELD['x1']):
             for y in np.arange(FIELD['y0'] + 1.5, FIELD['y1'], 3.0):
-                poses.append(f'{x} {y} {float(height(x, y)):.3f} 0 0 1.5708')
-        yield static_model('fence', ''.join(
-            self.visual(f'fence_{i}', 'fence.glb', pose, shadows=False)
-            for i, pose in enumerate(poses)))
+                pieces.append((x, y, '0 0 1.5708'))
+        parts = []
+        for i, (x, y, turn) in enumerate(pieces):
+            z = float(height(x, y))
+            parts.append(self.visual(
+                f'fence_{i}', 'fence.glb', f'{x} {y} {z:.3f} {turn}', shadows=False))
+            parts.append(box_collision(
+                f'fence_{i}', '3 .06 1.6', f'{x} {y} {z + 0.8:.3f} {turn}'))
+        yield static_model('fence', ''.join(parts))
 
     def depot(self):
         yield static_model(

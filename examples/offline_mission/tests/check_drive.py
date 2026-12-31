@@ -135,7 +135,7 @@ def check(node, recorder):
         (f'motor current {flat:.1f} A on the flat part, {slope:.1f} A on the slope',
          slope > 1.5 * flat > 0),
         ('drove backwards without an error', went_back),
-        (f'back on the slope, x={parked[0]:.2f}', abs(parked[0] - PARK_X) < 0.2),
+        (f'back on the slope, x={parked[0]:.2f}', abs(parked[0] - PARK_X) < 0.1),
         (f'at most {off_lane[0]:.2f} m and {off_lane[1]:.2f} m beside the lane',
          max(off_lane) < 0.3),
         (f'moved {creep * 100:.1f} cm in 10 s while parked on the slope', creep < 0.005),

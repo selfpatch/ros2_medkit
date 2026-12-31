@@ -31,5 +31,7 @@ finish() {
 }
 trap finish EXIT
 
+# A robot of an earlier run with KEEP=1 is not at the depot any more.
+docker compose down --timeout 5
 docker compose up --build --detach --wait sim robot
 docker compose exec -T robot /entrypoint.sh python3 - < tests/check_drive.py

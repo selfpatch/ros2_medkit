@@ -30,14 +30,20 @@ if [ ! -e "$egl" ] || [ ! -e "$vendor" ]; then
 fi
 version=${egl##*.so.}
 
+mount() {
+  # Without create_host_path Docker stops when the file is gone after a driver update. Otherwise it
+  # would make a folder with this name in the system of the host.
+  echo "      - {type: bind, source: $1, target: $2, read_only: true, bind: {create_host_path: false}}"
+}
+
 mounts() {
   for name in libEGL_nvidia.so.0 libGLX_nvidia.so.0 libGLESv2_nvidia.so.2 \
     libnvidia-allocator.so.1 libnvidia-{eglcore,glcore,glsi,tls,gpucomp,glvkspirv}.so."$version"; do
     if [ -e "$libraries/$name" ]; then
-      echo "      - $(readlink -f "$libraries/$name"):$libraries/$name:ro"
+      mount "$(readlink -f "$libraries/$name")" "$libraries/$name"
     fi
   done
-  echo "      - $vendor:$vendor:ro"
+  mount "$vendor" "$vendor"
 }
 
 devices() {

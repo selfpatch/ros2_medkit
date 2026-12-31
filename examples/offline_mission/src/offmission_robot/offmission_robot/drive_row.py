@@ -39,8 +39,7 @@ from std_msgs.msg import ColorRGBA
 ORIGIN_LATITUDE = 37.4
 ORIGIN_LONGITUDE = -5.9
 # The GNSS antenna on the robot, seen from base_link.
-ANTENNA_X = -0.38
-ANTENNA_Y = 0.14
+ANTENNA = (-0.38, 0.14, 0.62)
 
 LANE_Y = -2.75
 DEPOT_X = -2.0
@@ -66,11 +65,21 @@ def clamp(value, limit):
     return max(-limit, min(limit, value))
 
 
+def rotate(q, v):
+    """Return x and y of the vector v after the rotation q."""
+    x = ((1 - 2 * (q.y * q.y + q.z * q.z)) * v[0] + 2 * (q.x * q.y - q.w * q.z) * v[1]
+         + 2 * (q.x * q.z + q.w * q.y) * v[2])
+    y = (2 * (q.x * q.y + q.w * q.z) * v[0] + (1 - 2 * (q.x * q.x + q.z * q.z)) * v[1]
+         + 2 * (q.y * q.z - q.w * q.x) * v[2])
+    return x, y
+
+
 class RowDriver(Node):
 
     def __init__(self):
         super().__init__('drive_row')
         self.heading = None
+        self.antenna = None
         self.position = None
         self.heading_time = 0.0
         self.position_time = 0.0
@@ -84,6 +93,8 @@ class RowDriver(Node):
         q = message.orientation
         self.heading = math.atan2(
             2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        # On the slope the antenna is not straight above its place on the ground.
+        self.antenna = rotate(q, ANTENNA)
         self.heading_time = time.monotonic()
 
     def on_gnss(self, message):
@@ -91,9 +102,7 @@ class RowDriver(Node):
             return
         x = (message.longitude - ORIGIN_LONGITUDE) * self.east
         y = (message.latitude - ORIGIN_LATITUDE) * self.north
-        cos, sin = math.cos(self.heading), math.sin(self.heading)
-        self.position = (
-            x - cos * ANTENNA_X + sin * ANTENNA_Y, y - sin * ANTENNA_X - cos * ANTENNA_Y)
+        self.position = (x - self.antenna[0], y - self.antenna[1])
         self.position_time = time.monotonic()
 
     def spin_for(self, seconds):
