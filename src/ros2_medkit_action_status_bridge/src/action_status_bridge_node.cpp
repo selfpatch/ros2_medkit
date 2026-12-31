@@ -19,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <limits>
@@ -41,6 +42,10 @@ constexpr size_t kMaxCodeLen = 64;
 constexpr size_t kMaxActionPart = 48;
 // Longest status suffix that may follow the action part, "_CANCELED".
 constexpr size_t kMaxStatusSuffix = 9;
+
+// Keep timer periods inside the representable nanosecond range with room for
+// conversion to rclcpp's timer duration.
+constexpr double kMaxTimerPeriodSec = 9.0e9;
 
 // How long a first report waits for the action server's node name to resolve
 // before it falls back to the action name as source.
@@ -164,9 +169,11 @@ void ActionStatusBridgeNode::load_parameters() {
   canceled_is_fault_ = declare_parameter<bool>("canceled_is_fault", false);
   heal_on_succeeded_ = declare_parameter<bool>("heal_on_succeeded", true);
   rescan_period_sec_ = declare_parameter<double>("rescan_period_sec", 2.0);
-  if (rescan_period_sec_ <= 0.0) {
-    RCLCPP_WARN(get_logger(), "rescan_period_sec %.3f not positive; using 2.0", rescan_period_sec_);
+  if (!std::isfinite(rescan_period_sec_) || rescan_period_sec_ <= 0.0 || rescan_period_sec_ > kMaxTimerPeriodSec) {
+    RCLCPP_WARN(get_logger(), "rescan_period_sec %.3f outside (0, %.0f]; using 2.0", rescan_period_sec_,
+                kMaxTimerPeriodSec);
     rescan_period_sec_ = 2.0;
+    set_parameter(rclcpp::Parameter("rescan_period_sec", rescan_period_sec_));
   }
 
   // Fast retry cadence for delivering reports deferred while the FaultManager
@@ -174,9 +181,11 @@ void ActionStatusBridgeNode::load_parameters() {
   // freeze-frame snapshot is taken as close to the event as the discovery floor
   // allows; the timer is armed only while a delivery is pending.
   retry_period_sec_ = declare_parameter<double>("retry_period_sec", 0.05);
-  if (retry_period_sec_ <= 0.0) {
-    RCLCPP_WARN(get_logger(), "retry_period_sec %.3f not positive; using 0.05", retry_period_sec_);
+  if (!std::isfinite(retry_period_sec_) || retry_period_sec_ <= 0.0 || retry_period_sec_ > kMaxTimerPeriodSec) {
+    RCLCPP_WARN(get_logger(), "retry_period_sec %.3f outside (0, %.0f]; using 0.05", retry_period_sec_,
+                kMaxTimerPeriodSec);
     retry_period_sec_ = 0.05;
+    set_parameter(rclcpp::Parameter("retry_period_sec", retry_period_sec_));
   }
 
   code_prefix_ = to_upper_snake(declare_parameter<std::string>("code_prefix", "ACTION"), kMaxActionPart);

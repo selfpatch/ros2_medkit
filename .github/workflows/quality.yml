@@ -209,7 +209,12 @@ jobs:
 
       - name: Show results
         if: always()
-        run: colcon test-result --verbose
+        run: |
+          if [[ -d build ]]; then
+            colcon test-result --verbose
+          else
+            echo "No build directory was created; see the build and test steps above."
+          fi
 
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
