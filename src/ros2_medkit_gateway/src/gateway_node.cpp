@@ -948,8 +948,15 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                 clamped_service_call_timeout);
   }
   const auto service_call_timeout_sec = static_cast<int>(clamped_service_call_timeout);
+  auto operation_log_sink = [this](int level, std::string_view msg) {
+    if (level >= OperationManager::kLogLevelError) {
+      RCLCPP_ERROR(get_logger(), "%.*s", static_cast<int>(msg.size()), msg.data());
+    } else {
+      RCLCPP_WARN(get_logger(), "%.*s", static_cast<int>(msg.size()), msg.data());
+    }
+  };
   operation_mgr_ = std::make_unique<OperationManager>(service_transport_, action_transport_, discovery_mgr_.get(),
-                                                      service_call_timeout_sec);
+                                                      service_call_timeout_sec, std::move(operation_log_sink));
 
   // Parameter-service tuning parameters were declared at construction-time
   // alongside the rest of the gateway parameters; resolve them here.
