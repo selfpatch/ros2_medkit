@@ -70,6 +70,26 @@ include_directories(include)
 # scripts/check_cores_without_ros both include it.
 include(cmake/gateway_core.cmake)
 
+# The gateway and plugins share these ROS adapters. Keep gateway_core ROS-free
+# and keep the rest of gateway_ros2 private to the gateway.
+add_library(gateway_plugin_support SHARED
+  src/ros2/status/ros2_lifecycle_state_reader.cpp
+  src/ros2/transports/ros2_parameter_transport.cpp
+  src/ros2_common/helper_node.cpp
+)
+set_target_properties(gateway_plugin_support PROPERTIES
+  OUTPUT_NAME ${PROJECT_NAME}_plugin_support
+  EXPORT_NAME plugin_support
+)
+target_compile_features(gateway_plugin_support PUBLIC cxx_std_17)
+target_include_directories(gateway_plugin_support PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  $<INSTALL_INTERFACE:include/ros2_medkit_gateway/vendored>
+)
+medkit_target_dependencies(gateway_plugin_support rclcpp rcl_interfaces lifecycle_msgs)
+target_link_libraries(gateway_plugin_support nlohmann_json::nlohmann_json)
+
 # ─── ROS adapter static library ────────────────────────────────────────────
 # Files that depend on rclcpp / rcl_interfaces / message-package interfaces.
 # Layered atop gateway_core via PUBLIC link so the executable and tests
@@ -81,11 +101,9 @@ add_library(gateway_ros2 STATIC
   src/ros2/transports/ros2_action_transport.cpp
   src/ros2/transports/ros2_fault_service_transport.cpp
   src/ros2/transports/ros2_log_source.cpp
-  src/ros2/transports/ros2_parameter_transport.cpp
   src/ros2/transports/ros2_service_transport.cpp
   src/ros2/transports/ros2_topic_subscription_transport.cpp
   src/ros2/transports/ros2_topic_transport.cpp
-  src/ros2/status/ros2_lifecycle_state_reader.cpp
   src/ros2/ros2_fault_event_source.cpp
   src/ros2/ros2_log_sink.cpp
   src/ros2/ros2_type_schema_provider.cpp
@@ -103,7 +121,6 @@ add_library(gateway_ros2 STATIC
   src/gateway_node.cpp
   src/plugins/plugin_context.cpp
   src/ros2_common/callback_groups.cpp
-  src/ros2_common/helper_node.cpp
   src/ros2_common/ros2_subscription_executor.cpp
   src/ros2_common/ros2_subscription_slot.cpp
   src/trigger_fault_subscriber.cpp
@@ -117,7 +134,7 @@ target_include_directories(gateway_ros2 PRIVATE
 # Link gateway_core first using plain signature (before medkit_target_dependencies
 # calls ament_target_dependencies which also uses the plain signature). This avoids
 # the CMake "mixed plain/keyword target_link_libraries" error.
-target_link_libraries(gateway_ros2 gateway_core)
+target_link_libraries(gateway_ros2 gateway_core gateway_plugin_support)
 
 medkit_target_dependencies(gateway_ros2
   rclcpp
@@ -389,6 +406,7 @@ if(BUILD_TESTING)
       GTest::gtest
       GTest::gtest_main
   )
+  medkit_test_use_helpers(test_log_manager_routing)
   add_test(
     NAME log_manager_routing
     COMMAND $<TARGET_FILE:test_log_manager_routing>
@@ -466,6 +484,12 @@ if(BUILD_TESTING)
 
   medkit_add_gtest(test_plugin_notify_integration test/test_plugin_notify_integration.cpp)
   target_link_libraries(test_plugin_notify_integration gateway_ros2)
+
+  medkit_add_gtest(test_log_change_owner test/test_log_change_owner.cpp TIMEOUT 180)
+  target_link_libraries(test_log_change_owner gateway_ros2)
+
+  medkit_add_gtest(test_log_trigger_restore test/test_log_trigger_restore.cpp TIMEOUT 120)
+  target_link_libraries(test_log_trigger_restore gateway_ros2)
 
   medkit_add_gtest(test_plugin_context_aggregation test/test_plugin_context_aggregation.cpp)
   target_link_libraries(test_plugin_context_aggregation gateway_ros2)
@@ -632,6 +656,12 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_node_list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
+  # Running-callback registry the shutdown stall report reads (header-only, no ROS node)
+  medkit_add_gtest(test_callback_activity test/test_callback_activity.cpp)
+  if(TARGET test_callback_activity)
+    target_link_libraries(test_callback_activity gateway_core)
+  endif()
+
   # SlotStore object pool (pure C++17, no ROS node)
   medkit_add_gtest(test_slot_store test/test_slot_store.cpp)
   if(TARGET test_slot_store)
@@ -684,6 +714,18 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_auth_environment test/test_auth_environment.cpp)
   target_link_libraries(test_auth_environment gateway_ros2)
   medkit_test_needs_no_domain(test_auth_environment)
+
+  medkit_add_gtest(test_request_audit test/test_request_audit.cpp)
+  target_link_libraries(test_request_audit gateway_core)
+  medkit_test_needs_no_domain(test_request_audit)
+
+  medkit_add_gtest(test_request_audit_http test/test_request_audit_http.cpp TIMEOUT 40)
+  target_link_libraries(test_request_audit_http gateway_core)
+  medkit_test_needs_no_domain(test_request_audit_http)
+
+  medkit_add_gtest(test_audit_caller test/test_audit_caller.cpp)
+  target_link_libraries(test_audit_caller gateway_core)
+  medkit_test_needs_no_domain(test_audit_caller)
 
   medkit_add_gtest(test_bind_address test/test_bind_address.cpp)
   target_link_libraries(test_bind_address gateway_core)
@@ -751,6 +793,9 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_sse_fault_handler test/test_sse_fault_handler.cpp)
   target_link_libraries(test_sse_fault_handler gateway_ros2)
   medkit_target_dependencies(test_sse_fault_handler rclcpp ros2_medkit_msgs)
+  medkit_add_gtest(test_fault_handlers_plugin_clear test/test_fault_handlers_plugin_clear.cpp)
+  target_link_libraries(test_fault_handlers_plugin_clear gateway_ros2)
+  medkit_target_dependencies(test_fault_handlers_plugin_clear rclcpp ros2_medkit_msgs)
 
   # Zero-config entity freeze-frame capture tests
   medkit_add_gtest(test_entity_freeze_frame_capture test/test_entity_freeze_frame_capture.cpp)
@@ -1105,6 +1150,15 @@ if(BUILD_TESTING)
 
   ros2_medkit_relax_vendor_warnings()
 endif()
+
+install(TARGETS gateway_plugin_support
+  EXPORT gateway_plugin_supportTargets
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+ament_export_targets(gateway_plugin_supportTargets HAS_LIBRARY_TARGET)
+ament_export_dependencies(rclcpp rcl_interfaces lifecycle_msgs nlohmann_json)
 
 # Export include directories for downstream packages (plugins)
 install(DIRECTORY include/ DESTINATION include)

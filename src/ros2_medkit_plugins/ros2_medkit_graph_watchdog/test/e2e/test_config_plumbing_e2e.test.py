@@ -87,7 +87,7 @@ PORT = get_test_port()
 # startup, demo-node discovery, per-app arm, global bringup grace - see the
 # plugin README's "Reliability (bringup-quiesce)") comfortably fits inside
 # the poll_faults() timeouts below without any hand-tuned pre-sleep: polling
-# itself absorbs demo_delay + discovery + warmup, retrying every interval
+# itself absorbs node startup + discovery + warmup, retrying every interval
 # until the assertion's own timeout.
 TICK_INTERVAL_MS = 200
 WARMUP_CYCLES = 3

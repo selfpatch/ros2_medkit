@@ -53,11 +53,18 @@ configuration always overrides the zero-config fallback when present.
    of that code's leftover HEALED rows as it reclassifies them, without a clear
    at all. ``snapshots.retain_on_clear: true`` keeps the value snapshots
    across all of it, and only those. The rosbag recording is not covered by that
-   setting. A clear deletes the recording under
+   setting. A clear removes the fault's link to each of its recordings under
    ``snapshots.rosbag.auto_cleanup``, unless that is off or
-   ``snapshots.rosbag.max_bags_per_fault`` keeps a history. The cap then governs
-   retention, except at ``0`` (unlimited), where only
-   ``snapshots.rosbag.max_total_storage_mb`` bounds it.
+   ``snapshots.rosbag.max_bags_per_fault`` keeps a history; a recording is
+   deleted with its last link. A retention rule's ``max_bags`` replaces
+   ``max_bags_per_fault`` for the faults it covers. The cap
+   then governs retention, except at ``0`` (unlimited), where only
+   ``snapshots.rosbag.max_total_storage_mb`` bounds it. A retention rule's
+   ``on_cleared`` (``keep`` or ``delete``) overrides all of this for the faults it
+   covers, and its ``on_healed: delete`` removes the fault's links when the
+   fault heals. Its ``max_age_sec`` (``active``, ``healed``, ``cleared``) removes the
+   fault's link to the recording once the fault's last FAILED report is older than
+   the limit of its status; the recording goes with its last link.
 
 Quick Start
 -----------
@@ -122,11 +129,14 @@ Configure snapshot capture via fault manager parameters:
        appears after the fault manager starts is subscribed once it does.
    * - ``snapshots.recapture_cooldown_sec``
      - ``60.0``
-     - Minimum seconds between snapshot captures for the same fault code.
+     - Minimum seconds between snapshot captures for the same fault record.
        Prevents snapshot storms when a fault is reported repeatedly. Set to 0 to disable.
+       Per-source records of one code that confirm while the code's capture is queued or
+       running share it: it is sampled once and every record lists it under its own owner. A
+       record confirming after the capture was written gets a capture of its own.
    * - ``snapshots.max_per_fault``
      - ``10``
-     - Maximum number of snapshot rows stored per fault code. One confirmation
+     - Maximum number of snapshot rows stored per fault record. One confirmation
        writes one row per configured topic, and those rows are evicted together:
        past the limit the OLDEST capture set is dropped whole. A capture larger
        than the cap is kept anyway rather than torn, since half a freeze frame
@@ -150,7 +160,9 @@ Configure snapshot capture via fault manager parameters:
      - Max pending captures before the full-queue policy applies (>= 1).
    * - ``snapshots.capture_queue_full_policy``
      - ``reject_newest``
-     - Policy when the queue is full: ``reject_newest`` or ``drop_oldest``.
+     - Which capture a full queue drops among those with the lowest retention priority:
+       ``reject_newest`` (the newest) or ``drop_oldest`` (the oldest). Without retention rules
+       every priority is equal.
 
 .. _snapshot-subscription-qos:
 
@@ -309,15 +321,20 @@ them. The file belongs to one gateway. Do not share
 it between gateways: at start, each gateway drops the frames of faults its own
 fault manager does not hold.
 
-Each stored frame carries the fault manager's occurrence of the fault at
-capture: the fault's ``occurrence_count`` and ``first_occurred``. The fault
-manager changes both only when a cleared fault fails again. At startup the
+Frames belong to a fault record: the fault code and its owner, the reporting
+source of a ``per_source`` record or ``*`` for a shared one. A record's frame
+holds the values of each of its reporting sources. A ``per_source`` code
+reported by two entities has two records, and each keeps its own frame,
+occurrence, muting and stored rows. Everything below works per record. Each stored frame carries the fault manager's
+occurrence of its record at capture: the record's ``occurrence_count`` and
+``first_occurred``. The fault manager changes both only when a cleared record
+fails again. At startup the
 gateway asks the fault manager once for its faults of every status, muted ones
 included, and judges every reloaded frame by that one answer. Until then the
 fault detail serves no reloaded frame. When the fault manager does not answer,
 the gateway logs the first failure as a warning and asks again every 5 s. Live confirmations are
 captured in the meantime, and a live capture replaces the reloaded frame of its
-fault. So after a restart, a client that polls the fault detail first sees no
+record. So after a restart, a client that polls the fault detail first sees no
 ``freeze_frame`` for a reloaded fault, from about 10 s to as long as the fault
 manager is down, and then the frame with its original ``captured_at``, older
 than the restart.
@@ -325,9 +342,10 @@ than the restart.
 - The fault lists the stored occurrence: the frame is kept as it is, with no
   read. Clocks play no part, so a gateway clock that differs from the fault
   manager's changes nothing.
-- The fault lists another occurrence (it cleared and failed again while the
-  gateway was down): the frame is discarded, and the gateway logs a warning
-  with the fault code, the entity, both occurrence counts and the status. A
+- The record lists another occurrence (it cleared and failed again while the
+  gateway was down): its frame is discarded, and the gateway logs a warning
+  with the fault code, the entity, both occurrence counts and the status. The
+  other records of the code keep their frames. A
   confirmed fault then gets a startup frame from the catch-up below; any other
   fault has no frame, since a read now would not show the values at that
   occurrence's confirmation.
@@ -550,10 +568,15 @@ Rosbag Capture (Time-Window Recording)
 
 In addition to JSON snapshots, you can enable **rosbag capture** for "black box"
 style recording. This continuously buffers messages in memory and flushes them
-to a bag file when a fault is confirmed. The recording is deleted when the fault
-is cleared, unless ``snapshots.rosbag.auto_cleanup`` is off or
-``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over the
-retention decision.
+to a bag file when a fault is confirmed. When the fault is cleared, its link to
+each of its recordings is removed, unless ``snapshots.rosbag.auto_cleanup`` is
+off or ``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over
+the retention decision. A recording is deleted with its last link. A retention
+rule's ``max_bags`` replaces ``max_bags_per_fault`` for the faults it covers, and
+its ``on_cleared`` (``keep`` or ``delete``) overrides the clear decision. A rule's
+``on_healed: delete`` removes the fault's links when the fault heals, and its
+``max_age_sec`` removes the fault's link to a recording once the fault's last
+FAILED report is older than the limit of its status.
 
 **Key differences from JSON snapshots:**
 
@@ -661,7 +684,9 @@ Rosbag Configuration Options
    * - ``snapshots.rosbag.qos_match``
      - ``true``
      - Subscribe with each topic's publisher-offered QoS (reliable/transient-local
-       where offered) for faithful capture, instead of forcing best-effort.
+       where offered) for faithful capture, instead of forcing best-effort. The latest
+       messages of a transient-local topic (``/tf_static``, a map) are written at the
+       start of every bag, also when they left the ring buffer long ago.
    * - ``snapshots.rosbag.max_buffer_mb``
      - ``256``
      - In-memory ring-buffer cap; oldest buffered messages drop once exceeded, so a
@@ -694,9 +719,11 @@ Rosbag Configuration Options
      - Automatically delete a fault's bag when it is cleared. A recording
        shared by a burst of faults is deleted when the last fault referencing
        it clears. Set to ``false`` to retain bags for manual analysis. Has no
-       effect once ``max_bags_per_fault`` is anything other than ``1``: a
-       history someone configured must not be what an acknowledgement takes
-       away, so the cap governs retention there instead.
+       effect for a fault whose cap is anything other than ``1`` (its retention
+       rule's ``max_bags``, else ``max_bags_per_fault``): a history someone
+       configured must not be what an acknowledgement takes away, so the cap
+       governs retention there instead. A retention rule's ``on_cleared``
+       (``keep`` or ``delete``) overrides it for the faults the rule covers.
    * - ``snapshots.rosbag.lazy_start``
      - ``false``
      - Controls when the ring buffer starts recording. See diagram below.
@@ -707,15 +734,19 @@ Rosbag Configuration Options
        file, see :ref:`below <tutorial-split-recording>`.
    * - ``snapshots.rosbag.max_total_storage_mb``
      - ``500``
-     - Total storage limit for all bag files. Oldest bags are automatically
-       deleted when this limit is exceeded. The recording that was just written
-       is never one of them: when it alone is over the limit it is kept, a
-       warning is logged, and every older bag is deleted. A recording shared by a burst of
-       faults counts once towards the total, and eviction removes a whole
-       burst's bag at a time.
+     - Total storage limit for all bag files. Without retention rules the
+       oldest bags are deleted when this limit is exceeded, and the recording
+       that was just written is never one of them: when it alone is over the
+       limit it is kept, a warning is logged, and every older bag is deleted.
+       With retention rules the bags go in their ranked order and
+       ``over_quota: drop`` can drop the new recording. While their
+       configuration is invalid nothing is deleted and a new recording that
+       does not fit is dropped. See :ref:`rosbag-retention-rules`. A recording
+       shared by a burst of faults counts once towards the total, and eviction
+       removes a whole burst's bag at a time.
    * - ``snapshots.rosbag.max_bags_per_fault``
      - ``1``
-     - Recordings kept per fault code; ``0`` means unlimited. Past the cap the
+     - Recordings kept per fault record (``0`` means unlimited). Past the cap the
        fault's oldest recording is dropped, and a bag is deleted only once no
        fault still references it (a burst shares one recording). ``1`` is the
        historical behaviour - each re-confirmation replaces the previous bag;
@@ -723,7 +754,8 @@ Rosbag Configuration Options
        chasing. This is a fairness knob rather than a depth knob:
        ``max_total_storage_mb`` is the real disk bound, and a high value lets
        one flapping fault consume the budget and evict every other fault's
-       recording.
+       recording. A retention rule's ``max_bags`` replaces it for the faults
+       the rule covers.
 
 Bursts and the Window Boundary
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

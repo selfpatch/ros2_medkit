@@ -23,13 +23,12 @@ Tests cover:
 - Error cases (missing header, invalid body)
 """
 
-import time
 import unittest
 
 import launch_testing
 import requests
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_time_scale
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
@@ -282,6 +281,47 @@ class TestLocking(GatewayTestCase):
         )
         self.assertNotEqual(resp.status_code, 409, resp.text)
 
+    # @verifies REQ_INTEROP_100
+    def test_lock_blocks_subscription_writes_of_other_client(self):
+        """A lock on cyclic-subscriptions blocks create, update and delete by client B."""
+        subscriptions = f'{self.BASE_URL}/apps/temp_sensor/cyclic-subscriptions'
+        body = {
+            'resource': f'{API_BASE_PATH}/apps/temp_sensor/configurations',
+            'interval': 'slow',
+            'duration': 60,
+        }
+        client_a = {'X-Client-Id': 'client_a'}
+        client_b = {'X-Client-Id': 'client_b'}
+
+        # Before the lock client B may subscribe.
+        resp = requests.post(subscriptions, json=body, headers=client_b, timeout=10)
+        self.assertEqual(resp.status_code, 201, resp.text)
+        subscription = f'{subscriptions}/{resp.json()["id"]}'
+
+        resp = self._post_lock(
+            'apps', 'temp_sensor', 'client_a',
+            {'lock_expiration': 300, 'scopes': ['cyclic-subscriptions']},
+        )
+        self.assertEqual(resp.status_code, 201, resp.text)
+
+        refused = {
+            'create': requests.post(subscriptions, json=body, headers=client_b, timeout=10),
+            'update': requests.put(
+                subscription, json={'interval': 'fast'}, headers=client_b, timeout=10),
+            'delete': requests.delete(subscription, headers=client_b, timeout=10),
+        }
+        for write, resp in refused.items():
+            with self.subTest(write=write):
+                self.assertEqual(resp.status_code, 409, resp.text)
+                self.assertEqual(resp.json()['error_code'], 'lock-broken')
+
+        # Reads stay open, and the owner of the lock may write.
+        resp = requests.get(subscriptions, headers=client_b, timeout=10)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(resp.json()['items']), 1)
+        resp = requests.delete(subscription, headers=client_a, timeout=10)
+        self.assertEqual(resp.status_code, 204, resp.text)
+
     # =================================================================
     # Lock breaking
     # =================================================================
@@ -393,13 +433,10 @@ class TestLocking(GatewayTestCase):
         resp = self._get_locks('apps', 'temp_sensor')
         self.assertEqual(len(resp.json()['items']), 1)
 
-        # Wait for expiry + cleanup (TTL=2s, cleanup_interval=1s)
-        time.sleep(4)
-
-        # Lock should be gone
-        resp = self._get_locks('apps', 'temp_sensor')
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(len(resp.json()['items']), 0)
+        # Expiry + cleanup (TTL=2s, cleanup_interval=1s) remove it within about 3 s.
+        self.poll_endpoint_until(
+            '/apps/temp_sensor/locks', lambda d: not d['items'],
+            timeout=(2 + 1 + 1) * get_time_scale())  # TTL + cleanup + margin
 
     # =================================================================
     # Error cases

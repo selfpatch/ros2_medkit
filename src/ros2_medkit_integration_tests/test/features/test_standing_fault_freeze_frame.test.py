@@ -32,7 +32,7 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
+from launch.actions import ExecuteProcess, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 import launch_testing
 import launch_testing.actions
@@ -89,7 +89,9 @@ def generate_test_description():
     return (
         LaunchDescription([
             fault_manager,
-            TimerAction(period=1.0, actions=[seeder]),
+            # The seeder waits for both fault manager services itself, so it
+            # starts with the fault manager.
+            seeder,
             # The gateway starts only after the fault stands CONFIRMED, so
             # the confirm event is guaranteed to predate its subscription.
             RegisterEventHandler(

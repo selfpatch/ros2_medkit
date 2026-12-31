@@ -19,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
@@ -127,6 +128,12 @@ OpcuaValue variant_to_value(const opcua::Variant & var) {
   }
   if (var.isType<bool>()) {
     return var.getScalarCopy<bool>();
+  }
+  if (var.isType<int8_t>()) {
+    return static_cast<int32_t>(var.getScalarCopy<int8_t>());
+  }
+  if (var.isType<uint8_t>()) {
+    return static_cast<int32_t>(var.getScalarCopy<uint8_t>());
   }
   if (var.isType<int16_t>()) {
     return static_cast<int32_t>(var.getScalarCopy<int16_t>());
@@ -375,6 +382,7 @@ struct OpcuaClient::Impl {
   opcua::Client client;
   OpcuaClientConfig config;
   std::atomic<bool> connected{false};
+  std::atomic<bool> inactivity_detected{false};
   mutable std::mutex client_mutex;
 
   // Subscription tracking - store actual Subscription objects
@@ -750,7 +758,15 @@ bool OpcuaClient::connect(const OpcuaClientConfig & config) {
       return false;
     }
 
+    impl_->inactivity_detected.store(false, std::memory_order_release);
     impl_->client.config().setTimeout(static_cast<uint32_t>(config.connect_timeout.count()));
+    if (config.connectivity_check_interval.count() > 0) {
+      impl_->client.config().handle()->connectivityCheckInterval =
+          static_cast<UA_UInt32>(config.connectivity_check_interval.count());
+      impl_->client.onInactive([impl_ptr = impl_.get()]() {
+        impl_ptr->inactivity_detected.store(true, std::memory_order_release);
+      });
+    }
     install_taps(impl_->client.config().handle(), impl_->taps);
     impl_->client.connect(config.endpoint_url);
     impl_->connected = true;
@@ -781,6 +797,7 @@ bool OpcuaClient::connect(const OpcuaClientConfig & config) {
 
 void OpcuaClient::disconnect() {
   std::lock_guard<std::mutex> lock(impl_->client_mutex);
+  impl_->inactivity_detected.store(false, std::memory_order_release);
   if (impl_->connected) {
     // Bump generation FIRST so any in-flight event callbacks fired from the
     // dying subscription drop their work in the trampoline (they read
@@ -1006,6 +1023,9 @@ ReadResult OpcuaClient::read_value(const opcua::NodeId & node_id) {
     result.good = false;
     mark_disconnected_on_transport_error(e);
   }
+  if (handle_inactivity_locked()) {
+    result.good = false;
+  }
 
   return result;
 }
@@ -1024,6 +1044,10 @@ std::vector<ReadResult> OpcuaClient::read_values(const std::vector<opcua::NodeId
   }
 
   for (const auto & nid : node_ids) {
+    if (!impl_->connected) {
+      results.push_back({nid.toString(), {}, now, false});
+      continue;
+    }
     ReadResult r;
     r.node_id = nid.toString();
     r.timestamp = now;
@@ -1038,6 +1062,9 @@ std::vector<ReadResult> OpcuaClient::read_values(const std::vector<opcua::NodeId
       r.good = false;
       impl_->set_last_error(UA_StatusCode_name(e.code()));
       mark_disconnected_on_transport_error(e);
+    }
+    if (handle_inactivity_locked()) {
+      r.good = false;
     }
     results.push_back(std::move(r));
   }
@@ -1103,27 +1130,30 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
         v);
   };
 
-  // The coarse "int" NodeMap hint does not carry the OPC-UA integer width, so
-  // a fixed Int32 write is rejected (BadTypeMismatch) by narrower nodes such as
-  // the S7 "Int" (Int16). Probe the node's real DataType and write the matching
-  // scalar width; fall back to Int32 when the type cannot be resolved.
-  auto write_integer_typed = [&to_int64, &value](auto & node) -> tl::expected<void, WriteErrorInfo> {
-    uint32_t dt = 0;
+  // The node's DataType as a namespace 0 numeric id, or 0 when it cannot be resolved.
+  auto read_builtin_type = [](auto & node) -> uint32_t {
     try {
       const auto data_type = node.readDataType();
       if (data_type.getNamespaceIndex() == 0 && data_type.getIdentifierType() == opcua::NodeIdType::Numeric) {
         // node is a generic (auto) parameter, so data_type is a dependent type.
-        dt = data_type.template getIdentifierAs<uint32_t>();
+        return data_type.template getIdentifierAs<uint32_t>();
       }
     } catch (...) {
-      // leave dt=0 -> Int32 default
+      // unresolved
     }
+    return 0;
+  };
+  auto id = [](opcua::DataTypeId d) {
+    return static_cast<uint32_t>(d);
+  };
+
+  // The coarse "int" NodeMap hint does not carry the OPC-UA integer width, so
+  // a fixed Int32 write is rejected (BadTypeMismatch) by narrower nodes such as
+  // the S7 "Int" (Int16). Probe the node's real DataType and write the matching
+  // scalar width; fall back to Int32 when the type cannot be resolved.
+  auto write_integer_typed = [&](auto & node) -> tl::expected<void, WriteErrorInfo> {
+    const uint32_t dt = read_builtin_type(node);
     const int64_t iv = to_int64(value);
-    // if-else over numeric ids (not a switch: -Werror=switch-enum would demand
-    // every DataTypeId enumerator be listed).
-    auto id = [](opcua::DataTypeId d) {
-      return static_cast<uint32_t>(d);
-    };
     // Range-check before narrowing: an unchecked static_cast wraps (40000 ->
     // Int16 = -25536, any negative -> unsigned = a huge value), and write_data
     // would then echo the wrapped number back as a successful value_written.
@@ -1144,6 +1174,8 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
       node.writeValueScalar(static_cast<T>(iv));
       return {};
     };
+    // if-else over numeric ids (not a switch: -Werror=switch-enum would demand
+    // every DataTypeId enumerator be listed).
     if (dt == id(opcua::DataTypeId::SByte)) {
       return put(int8_t{}, "SByte");
     } else if (dt == id(opcua::DataTypeId::Byte)) {
@@ -1163,18 +1195,31 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
     }
   };
 
+  // Outside the Float range the controller would receive infinity or the nearest limit, not the number asked for.
+  auto write_float = [&](auto & node) -> tl::expected<void, WriteErrorInfo> {
+    const double number = to_double(value);
+    if (std::isfinite(number) && std::abs(number) > static_cast<double>(std::numeric_limits<float>::max())) {
+      return tl::make_unexpected(
+          WriteErrorInfo{WriteError::TypeMismatch, std::to_string(number) + " out of range for Float"});
+    }
+    node.writeValueScalar(static_cast<float>(number));
+    return {};
+  };
+
   try {
     opcua::Node node(impl_->client, node_id);
 
-    // Fast path: use the data_type_hint from NodeMap instead of probing
-    // the server with a readValue round-trip. Halves mutex hold time.
+    // Fast path: the NodeMap hint names the type family, so the current value
+    // is not read. "int" and "float" carry no width: those read the DataType.
     if (!data_type_hint.empty()) {
       if (data_type_hint == "float") {
-        node.writeValueScalar(static_cast<float>(to_double(value)));
-      } else if (data_type_hint == "int") {
-        if (auto r = write_integer_typed(node); !r) {
-          return tl::make_unexpected(r.error());
+        // A Double node refuses a Float.
+        if (read_builtin_type(node) != id(opcua::DataTypeId::Double)) {
+          return write_float(node);
         }
+        node.writeValueScalar(to_double(value));
+      } else if (data_type_hint == "int") {
+        return write_integer_typed(node);
       } else if (data_type_hint == "bool") {
         node.writeValueScalar(to_bool(value));
       } else if (data_type_hint == "string") {
@@ -1190,8 +1235,8 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
             value);
         node.writeValueScalar(opcua::String(sval));
       } else {
-        // Unknown hint - fall through to probe path
-        node.writeValueScalar(static_cast<float>(to_double(value)));
+        // Unknown hint: written as a Float.
+        return write_float(node);
       }
       return {};
     }
@@ -1200,7 +1245,7 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
     auto current = node.readValue();
 
     if (current.isType<float>()) {
-      node.writeValueScalar(static_cast<float>(to_double(value)));
+      return write_float(node);
     } else if (current.isType<double>()) {
       node.writeValueScalar(to_double(value));
     } else if (current.isType<bool>()) {
@@ -1208,9 +1253,7 @@ tl::expected<void, OpcuaClient::WriteErrorInfo> OpcuaClient::write_value(const o
     } else if (current.isType<int8_t>() || current.isType<uint8_t>() || current.isType<int16_t>() ||
                current.isType<uint16_t>() || current.isType<int32_t>() || current.isType<uint32_t>() ||
                current.isType<int64_t>() || current.isType<uint64_t>()) {
-      if (auto r = write_integer_typed(node); !r) {
-        return tl::make_unexpected(r.error());
-      }
+      return write_integer_typed(node);
     } else {
       auto var = value_to_variant(value);
       node.writeValue(var);
@@ -1958,7 +2001,12 @@ void OpcuaClient::run_iterate(uint16_t timeout_ms) {
   try {
     impl_->client.runIterate(timeout_ms);
   } catch (const opcua::BadStatus & e) {
-    mark_disconnected_on_transport_error(e);
+    if (!mark_disconnected_on_transport_error(e)) {
+      handle_inactivity_locked();
+    }
+    return;
+  }
+  if (handle_inactivity_locked()) {
     return;
   }
   // runIterate drives open62541's own connectIterate whenever the session is
@@ -1988,7 +2036,40 @@ void OpcuaClient::run_iterate(uint16_t timeout_ms) {
   drop_session_bookkeeping_locked();
 }
 
+void OpcuaClient::set_connectivity_check_interval(std::chrono::milliseconds interval) {
+  std::lock_guard<std::mutex> lock(impl_->client_mutex);
+  impl_->config.connectivity_check_interval = interval;
+  impl_->client.config().handle()->connectivityCheckInterval =
+      interval.count() > 0 ? static_cast<UA_UInt32>(interval.count()) : 0;
+  if (interval.count() > 0) {
+    impl_->client.onInactive([impl_ptr = impl_.get()]() {
+      impl_ptr->inactivity_detected.store(true, std::memory_order_release);
+    });
+  } else {
+    impl_->client.onInactive({});
+    impl_->inactivity_detected.store(false, std::memory_order_release);
+  }
+}
+
+bool OpcuaClient::handle_inactivity_locked() {
+  if (!impl_->inactivity_detected.exchange(false, std::memory_order_acq_rel)) {
+    return false;
+  }
+  if (!impl_->connected.exchange(false)) {
+    return false;
+  }
+  impl_->set_last_error(UA_StatusCode_name(UA_STATUSCODE_BADTIMEOUT));
+  RCLCPP_WARN(opcua_client_logger(),
+              "OPC-UA server unresponsive (connectivity check timed out); "
+              "disconnecting so the reconnect path owns the next session");
+  // Tear down the dead channel first so UA_Client_disconnect() skips blocking CloseSession.
+  UA_Client_disconnectSecureChannel(impl_->client.handle());
+  drop_session_bookkeeping_locked();
+  return true;
+}
+
 void OpcuaClient::drop_session_bookkeeping_locked() {
+  impl_->inactivity_detected.store(false, std::memory_order_release);
   impl_->generation.fetch_add(1, std::memory_order_release);
   {
     std::lock_guard<std::mutex> sub_lock(impl_->sub_mutex);

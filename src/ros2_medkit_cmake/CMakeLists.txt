@@ -16,12 +16,14 @@ cmake_minimum_required(VERSION 3.8)
 project(ros2_medkit_cmake NONE)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 
 # Install cmake modules to the ament share directory.
 # The *-extras.cmake hook adds this path to CMAKE_MODULE_PATH automatically.
 install(
   FILES
     cmake/ROS2MedkitCompat.cmake
+    cmake/ROS2MedkitYamlCpp.cmake
     cmake/ROS2MedkitCcache.cmake
     cmake/ROS2MedkitCoverage.cmake
     cmake/ROS2MedkitLinting.cmake
@@ -42,7 +44,21 @@ install(
     scripts/medkit_domain.py
     scripts/medkit_domain_runner.py
     scripts/medkit_run_with_domain.py
+    scripts/medkit_test_watchdog.py
   DESTINATION share/${PROJECT_NAME}/cmake
+)
+
+# The child-process harness of the Python tests, a module on the Python path of
+# every package. It lives here because this package is a build dependency of all
+# of them, with no cycle: fault_reporter's tests cannot import a module of
+# ros2_medkit_integration_tests, whose tests depend on fault_reporter.
+ament_python_install_module(python/medkit_test_harness.py)
+
+# The shared C++ test helpers, next to the modules so ROS2MedkitTestDomain.cmake
+# finds them from CMAKE_CURRENT_LIST_DIR the same way as the scripts.
+install(
+  DIRECTORY cmake/include/
+  DESTINATION share/${PROJECT_NAME}/cmake/include
 )
 
 # The shared lint configs are files of this package and are installed next to
@@ -90,6 +106,7 @@ if(BUILD_TESTING)
   # the gate still registers after this package's own tests exist.
   cmake_language(DEFER CALL _medkit_register_domain_gate)
   cmake_language(DEFER CALL _medkit_set_domain_wait_budgets)
+  cmake_language(DEFER CALL _medkit_set_test_deadlines)
 
   # test_domain_band and test_domain_wrapper drive the allocator directly: they hold
   # coordination ports across the whole band, so they hold no domain of their own
@@ -131,6 +148,19 @@ if(BUILD_TESTING)
 
   set_property(TEST test_domain_band APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
   set_property(TEST test_domain_wrapper APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
+
+  # The harness over fake children that flood the pipe, ignore SIGTERM or leave a
+  # grandchild holding the pipe. Plain processes, no ROS.
+  ament_add_pytest_test(test_test_harness test/test_test_harness.py TIMEOUT 120)
+  set_tests_properties(test_test_harness PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_test_harness)
+
+  # Drives both runners over fake tests that hang, leave processes behind or hold
+  # the output pipe. The runners take domains, so it takes the band like above.
+  ament_add_pytest_test(test_test_watchdog test/test_test_watchdog.py TIMEOUT 300)
+  set_tests_properties(test_test_watchdog PROPERTIES LABELS "integration")
+  medkit_test_needs_no_domain(test_test_watchdog)
+  set_property(TEST test_test_watchdog APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
 
   # Real ROS nodes: the control that proves the probe can see cross-talk at all,
   # and the isolated pair that must then hear nothing.

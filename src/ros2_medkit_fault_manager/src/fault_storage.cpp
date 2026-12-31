@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 
 namespace ros2_medkit_fault_manager {
@@ -83,6 +85,17 @@ bool sanitize_debounce_config(DebounceConfig & config) {
   return valid;
 }
 
+namespace {
+
+/// Records the time of a transition into CONFIRMED. A fault that was CONFIRMED already keeps its time.
+void note_confirmation(FaultState & state, const std::string & status_before, int64_t timestamp_ns) {
+  if (state.status == fd::fault_status::kConfirmed && status_before != fd::fault_status::kConfirmed) {
+    state.confirmed_at_ns = timestamp_ns;
+  }
+}
+
+}  // namespace
+
 fd::FaultRecord FaultState::to_record() const {
   fd::FaultRecord record;
   record.fault_code = fault_code;
@@ -94,6 +107,8 @@ fd::FaultRecord FaultState::to_record() const {
   record.occurrence_count = occurrence_count;
   record.status = status;
   record.reporting_sources.assign(reporting_sources.begin(), reporting_sources.end());
+  record.confirmed_at_ns = confirmed_at_ns;
+  record.owner = owner;
   return record;
 }
 
@@ -113,22 +128,26 @@ void InMemoryFaultStorage::update_status(FaultState & state, const DebounceConfi
   state.status = compute_debounce_status(state.debounce_counter, state.status, config);
 }
 
-bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
+bool InMemoryFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity,
                                               const std::string & description, const std::string & source_id,
                                               int64_t timestamp_ns, const DebounceConfig & config) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   const bool is_failed = (kind == fd::ReportKind::kFailed);
+  const bool shared = id.owner == kSharedOwner;
 
-  auto it = faults_.find(fault_code);
+  auto it = faults_.find(id);
   if (it == faults_.end()) {
-    // New fault - only create entry for FAILED events
+    // New record - only create one for FAILED events. A PASSED event for a record that
+    // does not exist has nothing to heal.
     if (!is_failed) {
-      return false;  // PASSED event for non-existent fault is ignored
+      return false;  // PASSED event for non-existent record is ignored
     }
 
     FaultState state;
-    state.fault_code = fault_code;
+    state.fault_code = id.fault_code;
+    state.owner = id.owner;
+    state.reporting_sources.insert(source_id);
     state.severity = severity;
     state.description = description;
     state.first_occurred_ns = timestamp_ns;
@@ -136,7 +155,6 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
     state.last_failed_ns = timestamp_ns;
     state.occurrence_count = 1;
     state.debounce_counter = -1;  // First FAILED event
-    state.reporting_sources.insert(source_id);
 
     // CRITICAL severity bypasses debounce and confirms immediately
     if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
@@ -146,17 +164,36 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
       update_status(state, config);
     }
 
-    if (is_near_miss(true, state.status)) {
-      record_near_miss(state, config, severity, source_id, timestamp_ns);
+    note_confirmation(state, "", timestamp_ns);
+    const bool near_miss = is_near_miss(true, state.status);
+    const auto stored = faults_.emplace(id, std::move(state)).first;
+    if (near_miss) {
+      try {
+        record_near_miss(stored->second, config, severity, source_id, timestamp_ns);
+      } catch (...) {
+        faults_.erase(stored);
+        throw;
+      }
     }
-
-    faults_.emplace(fault_code, std::move(state));
     return true;
   }
 
-  // Existing fault - update
+  // Existing fault: a throw puts the state back, so the report changes all or nothing.
   auto & state = it->second;
+  FaultState before = state;
+  try {
+    return update_fault_state(state, before.status, is_failed, severity, description, source_id, timestamp_ns, config,
+                              shared);
+  } catch (...) {
+    state = std::move(before);
+    throw;
+  }
+}
 
+bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::string & status_before, bool is_failed,
+                                              uint8_t severity, const std::string & description,
+                                              const std::string & source_id, int64_t timestamp_ns,
+                                              const DebounceConfig & config, bool shared) {
   // CLEARED faults can be reactivated by FAILED events
   if (state.status == fd::fault_status::kCleared) {
     if (!is_failed) {
@@ -179,12 +216,13 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
     if (!description.empty()) {
       state.description = description;
     }
-    // Check for immediate CRITICAL confirmation
-    if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+    // A per-source record confirms on its stored severity, a shared record on the report's own.
+    if (config.critical_immediate_confirm && (shared ? severity : state.severity) == fd::severity::kCritical) {
       state.status = fd::fault_status::kConfirmed;
     } else {
       update_status(state, config);
     }
+    note_confirmation(state, status_before, timestamp_ns);
     if (is_near_miss(true, state.status)) {
       record_near_miss(state, config, severity, source_id, timestamp_ns);
     }
@@ -192,10 +230,11 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
   }
 
   // Bring a counter left outside this config's band back into range before applying the report.
-  // Per-entity threshold overrides mean two sources of the same fault code can be evaluated
-  // against different bands, so a stored value clamped to one source's ceiling can sit above
-  // another's. The SQLite backend clamps on read for the same reason, and the two backends have to
-  // agree on the counter they record and on the status it produces.
+  // The band a record resolves to can change under it (per-entity overrides when several sources
+  // share the counter, a reloaded threshold file, a global config that moved between runs), which
+  // leaves a stored value clamped to the old ceiling sitting above the new one. The SQLite
+  // backend clamps on read for the same reason, and the two backends have to agree on the counter
+  // they record and on the status it produces.
   state.debounce_counter = clamp_debounce_counter(state.debounce_counter, config);
 
   if (is_failed) {
@@ -227,10 +266,11 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
       state.description = description;
     }
 
-    // Check for immediate confirmation of CRITICAL
-    if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+    // Same rule as on reactivation; it also overrides the HEALED latch.
+    if (config.critical_immediate_confirm && (shared ? severity : state.severity) == fd::severity::kCritical) {
       state.debounce_counter = std::min(state.debounce_counter, -1);
       state.status = fd::fault_status::kConfirmed;
+      note_confirmation(state, status_before, timestamp_ns);
       return false;
     }
   } else {
@@ -244,6 +284,7 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
 
   // Update status based on debounce counter
   update_status(state, config);
+  note_confirmation(state, status_before, timestamp_ns);
 
   if (is_near_miss(is_failed, state.status)) {
     record_near_miss(state, config, severity, source_id, timestamp_ns);
@@ -252,8 +293,8 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
   return false;
 }
 
-std::vector<fd::FaultRecord> InMemoryFaultStorage::list_faults(bool filter_by_severity, uint8_t severity,
-                                                               const std::vector<std::string> & statuses) const {
+std::vector<FaultEntry> InMemoryFaultStorage::list_fault_entries(bool filter_by_severity, uint8_t severity,
+                                                                 const std::vector<std::string> & statuses) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   // Determine which statuses to include
@@ -275,10 +316,10 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::list_faults(bool filter_by_se
     }
   }
 
-  std::vector<fd::FaultRecord> result;
+  std::vector<FaultEntry> result;
   result.reserve(faults_.size());
 
-  for (const auto & [code, state] : faults_) {
+  for (const auto & [id, state] : faults_) {
     // Filter by status
     if (status_filter.find(state.status) == status_filter.end()) {
       continue;
@@ -289,16 +330,16 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::list_faults(bool filter_by_se
       continue;
     }
 
-    result.push_back(state.to_record());
+    result.push_back(FaultEntry{id, state.to_record()});
   }
 
   return result;
 }
 
-std::optional<fd::FaultRecord> InMemoryFaultStorage::get_fault(const std::string & fault_code) const {
+std::optional<fd::FaultRecord> InMemoryFaultStorage::get_fault(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  auto it = faults_.find(fault_code);
+  auto it = faults_.find(id);
   if (it == faults_.end()) {
     return std::nullopt;
   }
@@ -306,26 +347,44 @@ std::optional<fd::FaultRecord> InMemoryFaultStorage::get_fault(const std::string
   return it->second.to_record();
 }
 
-bool InMemoryFaultStorage::clear_fault(const std::string & fault_code) {
+std::vector<FaultId> InMemoryFaultStorage::get_ids_by_code(const std::string & fault_code) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  auto it = faults_.find(fault_code);
+  // FaultId orders by code first, so the records of one code are one contiguous range
+  // and this is a range scan. Owner order inside it is the map's, which is what makes
+  // an ambiguity message list the owners the same way every time.
+  std::vector<FaultId> result;
+  for (auto it = faults_.lower_bound(FaultId{fault_code, ""}); it != faults_.end(); ++it) {
+    if (it->first.fault_code != fault_code) {
+      break;
+    }
+    result.push_back(it->first);
+  }
+  return result;
+}
+
+bool InMemoryFaultStorage::clear_fault(const FaultId & id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  auto it = faults_.find(id);
   if (it == faults_.end()) {
     return false;
   }
 
+  // The status first: erasing the snapshots after it cannot throw, so the clear is all or nothing.
+  it->second.status = fd::fault_status::kCleared;
+
   // Acknowledging a fault drops its value snapshots, unless a history was asked
   // for: with recordings retained past a clear, deleting the readings that go with
-  // them leaves a fault holding bags whose matching values are gone.
+  // them leaves a record holding bags whose matching values are gone. Scoped to the
+  // record, so another owner's readings for the same code stay where they are.
   if (!retain_snapshots_on_clear_) {
     snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
-                                    [&fault_code](const SnapshotData & s) {
-                                      return s.fault_code == fault_code;
+                                    [&id](const SnapshotData & s) {
+                                      return s.fault_code == id.fault_code && s.owner == id.owner;
                                     }),
                      snapshots_.end());
   }
-
-  it->second.status = fd::fault_status::kCleared;
   return true;
 }
 
@@ -334,29 +393,31 @@ size_t InMemoryFaultStorage::size() const {
   return faults_.size();
 }
 
-bool InMemoryFaultStorage::contains(const std::string & fault_code) const {
+bool InMemoryFaultStorage::contains(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return faults_.find(fault_code) != faults_.end();
+  return faults_.find(id) != faults_.end();
 }
 
-std::vector<std::string> InMemoryFaultStorage::check_time_based_confirmation(int64_t now_ns) {
+std::vector<FaultId> InMemoryFaultStorage::check_time_based_confirmation(int64_t now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  std::vector<std::string> confirmed;
+  std::vector<FaultId> confirmed;
   if (config_.auto_confirm_after_sec <= 0.0) {
     return confirmed;  // Time-based confirmation disabled
   }
 
   const int64_t threshold_ns = std::llround(config_.auto_confirm_after_sec * 1e9);
 
-  for (auto & [code, state] : faults_) {
-    if (state.status == fd::fault_status::kPrefailed) {
-      const int64_t age_ns = now_ns - state.last_failed_ns;
-      if (age_ns >= threshold_ns) {
-        state.status = fd::fault_status::kConfirmed;
-        confirmed.push_back(code);
-      }
+  // The records are picked before anything changes, so the list returned is every record confirmed.
+  for (const auto & [id, state] : faults_) {
+    if (state.status == fd::fault_status::kPrefailed && now_ns - state.last_failed_ns >= threshold_ns) {
+      confirmed.push_back(id);
     }
+  }
+  for (const auto & id : confirmed) {
+    auto & state = faults_.at(id);
+    state.status = fd::fault_status::kConfirmed;
+    state.confirmed_at_ns = now_ns;
   }
 
   return confirmed;
@@ -387,24 +448,24 @@ void InMemoryFaultStorage::store_snapshots(const std::vector<SnapshotData> & sna
   }
   std::lock_guard<std::mutex> lock(mutex_);
 
-  const std::string fault_code = snapshots.front().fault_code;
+  const FaultId id{snapshots.front().fault_code, snapshots.front().owner};
 
-  // Built beside the live vector and swapped in, the shape store_rosbag_files
+  // Built beside the live vector and swapped in, the shape apply_rosbag_changes
   // uses: a capture is all-or-nothing, so a throw partway must not leave half of
   // it stored.
   auto updated = snapshots_;
   updated.insert(updated.end(), snapshots.begin(), snapshots.end());
 
   if (max_snapshots_per_fault_ > 0) {
-    // Evict whole capture sets, oldest first, until this fault fits.
+    // Evict whole capture sets, oldest first, until this record fits.
     //
     // The old rule counted rows and rejected the NEW row once full, so a capture
     // that straddled the cap was stored in part: some topics present, the rest
     // silently absent, indistinguishable from "that topic was not publishing".
     // Keep-newest also stops this cap from opposing the rosbag one.
-    const auto rows_for_fault = [&updated, &fault_code]() {
-      return static_cast<size_t>(std::count_if(updated.begin(), updated.end(), [&fault_code](const SnapshotData & s) {
-        return s.fault_code == fault_code;
+    const auto rows_for_fault = [&updated, &id]() {
+      return static_cast<size_t>(std::count_if(updated.begin(), updated.end(), [&id](const SnapshotData & s) {
+        return s.fault_code == id.fault_code && s.owner == id.owner;
       }));
     };
 
@@ -415,7 +476,7 @@ void InMemoryFaultStorage::store_snapshots(const std::vector<SnapshotData> & sna
     int64_t newest = 0;
     bool have_newest = false;
     for (const auto & s : updated) {
-      if (s.fault_code == fault_code && (!have_newest || s.capture_id > newest)) {
+      if (s.fault_code == id.fault_code && s.owner == id.owner && (!have_newest || s.capture_id > newest)) {
         newest = s.capture_id;
         have_newest = true;
       }
@@ -425,7 +486,8 @@ void InMemoryFaultStorage::store_snapshots(const std::vector<SnapshotData> & sna
       bool found = false;
       int64_t oldest = 0;
       for (const auto & s : updated) {
-        if (s.fault_code == fault_code && s.capture_id != newest && (!found || s.capture_id < oldest)) {
+        if (s.fault_code == id.fault_code && s.owner == id.owner && s.capture_id != newest &&
+            (!found || s.capture_id < oldest)) {
           oldest = s.capture_id;
           found = true;
         }
@@ -434,8 +496,9 @@ void InMemoryFaultStorage::store_snapshots(const std::vector<SnapshotData> & sna
         break;  // only the newest capture is left and it is over the cap on its own
       }
       updated.erase(std::remove_if(updated.begin(), updated.end(),
-                                   [&fault_code, oldest](const SnapshotData & s) {
-                                     return s.fault_code == fault_code && s.capture_id == oldest;
+                                   [&id, oldest](const SnapshotData & s) {
+                                     return s.fault_code == id.fault_code && s.owner == id.owner &&
+                                            s.capture_id == oldest;
                                    }),
                     updated.end());
     }
@@ -444,13 +507,13 @@ void InMemoryFaultStorage::store_snapshots(const std::vector<SnapshotData> & sna
   snapshots_.swap(updated);
 }
 
-std::vector<SnapshotData> InMemoryFaultStorage::get_snapshots(const std::string & fault_code,
+std::vector<SnapshotData> InMemoryFaultStorage::get_snapshots(const FaultId & id,
                                                               const std::string & topic_filter) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   std::vector<SnapshotData> result;
   for (const auto & snapshot : snapshots_) {
-    if (snapshot.fault_code == fault_code) {
+    if (snapshot.fault_code == id.fault_code && snapshot.owner == id.owner) {
       if (topic_filter.empty() || snapshot.topic == topic_filter) {
         result.push_back(snapshot);
       }
@@ -477,12 +540,14 @@ int64_t InMemoryFaultStorage::get_max_capture_id() const {
 
 void InMemoryFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  freeze_frames_[frame.fault_code] = frame;
+  // Copied first: moving the copy in cannot throw, so a stored frame is never half replaced.
+  FreezeFrameData copy = frame;
+  freeze_frames_[FaultId{copy.fault_code, copy.owner}] = std::move(copy);
 }
 
-std::optional<FreezeFrameData> InMemoryFaultStorage::get_freeze_frame(const std::string & fault_code) const {
+std::optional<FreezeFrameData> InMemoryFaultStorage::get_freeze_frame(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto it = freeze_frames_.find(fault_code);
+  auto it = freeze_frames_.find(id);
   if (it == freeze_frames_.end()) {
     return std::nullopt;
   }
@@ -491,10 +556,11 @@ std::optional<FreezeFrameData> InMemoryFaultStorage::get_freeze_frame(const std:
 
 void InMemoryFaultStorage::record_near_miss(const FaultState & state, const DebounceConfig & config, uint8_t severity,
                                             const std::string & source_id, int64_t timestamp_ns) {
-  auto & series = near_misses_[state.fault_code];
+  auto & series = near_misses_[FaultId{state.fault_code, state.owner}];
 
   NearMissRecord record;
   record.fault_code = state.fault_code;
+  record.owner = state.owner;
   record.occurred_at_ns = timestamp_ns;
   record.debounce_counter = state.debounce_counter;
   record.confirmation_threshold = config.confirmation_threshold;
@@ -523,8 +589,8 @@ size_t InMemoryFaultStorage::set_max_near_misses_per_fault(size_t max_count) {
   // stay over the new one until the next near miss for that code happens to arrive.
   using DiffType = std::vector<NearMissRecord>::difference_type;
   size_t evicted = 0;
-  for (auto & [code, series] : near_misses_) {
-    (void)code;
+  for (auto & [id, series] : near_misses_) {
+    (void)id;
     if (series.size() > max_count) {
       const size_t excess = series.size() - max_count;
       series.erase(series.begin(), series.begin() + static_cast<DiffType>(excess));
@@ -534,115 +600,102 @@ size_t InMemoryFaultStorage::set_max_near_misses_per_fault(size_t max_count) {
   return evicted;
 }
 
-std::vector<NearMissRecord> InMemoryFaultStorage::get_near_misses(const std::string & fault_code) const {
+std::vector<NearMissRecord> InMemoryFaultStorage::get_near_misses(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto it = near_misses_.find(fault_code);
+  auto it = near_misses_.find(id);
   if (it == near_misses_.end()) {
     return {};
   }
   return it->second;
 }
 
-void InMemoryFaultStorage::set_max_rosbags_per_fault(size_t max_count) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  max_rosbags_per_fault_ = max_count;
-}
-
-void InMemoryFaultStorage::store_rosbag_file(const RosbagFileInfo & info) {
-  // Through the batch path deliberately: with a per-fault cap a single store is
-  // insert + trim, and both must publish together.
-  store_rosbag_files({info});
-}
-
-void InMemoryFaultStorage::store_rosbag_files(const std::vector<RosbagFileInfo> & infos) {
-  if (infos.empty()) {
-    return;
+void check_rosbag_change_set(const RosbagChangeSet & changes) {
+  std::set<std::tuple<std::string, std::string, std::string>> inserted_links;
+  std::set<std::string> inserted_recordings;
+  for (const auto & in : changes.insert) {
+    inserted_links.emplace(in.fault_code, in.owner, in.file_path);
+    inserted_recordings.insert(in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id);
   }
+  for (const auto & link : changes.remove) {
+    if (inserted_links.count({link.fault_code, link.owner, link.file_path}) != 0) {
+      throw std::invalid_argument("rosbag change set inserts and removes the link (" + link.fault_code + ", " +
+                                  link.owner + ", " + link.file_path + ")");
+    }
+  }
+  for (const auto & recording_id : changes.remove_recordings) {
+    if (inserted_recordings.count(recording_id) != 0) {
+      throw std::invalid_argument("rosbag change set inserts into and removes the recording " + recording_id);
+    }
+  }
+}
+
+RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeSet & changes) {
+  check_rosbag_change_set(changes);
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // Built beside the live vector and swapped in, because swap cannot throw. The
-  // caller reads a throw here as "no row was written" and removes the recording, so
-  // a batch that stored half a burst and then threw would leave those rows naming a
-  // bag that is gone. Copying costs one allocation per stored recording, not per
-  // message. std::vector::swap is noexcept for the default allocator, exactly as
-  // std::map::swap was.
+  // Built beside the live vector and swapped in, so a throw leaves the rows as they were.
   auto updated = rosbag_files_;
   uint64_t next_seq = rosbag_seq_;
-  std::set<std::string> evicted;
+  std::set<std::string> candidates;
 
-  for (const auto & in : infos) {
+  std::set<std::tuple<std::string, std::string, std::string>> doomed_links;
+  for (const auto & link : changes.remove) {
+    doomed_links.emplace(link.fault_code, link.owner, link.file_path);
+  }
+  std::set<std::string> doomed_recordings;
+  for (const auto & id : changes.remove_recordings) {
+    if (!id.empty()) {
+      doomed_recordings.insert(id);
+    }
+  }
+  const auto is_doomed = [&](const RosbagRow & r) {
+    const bool by_link = doomed_links.count({r.info.fault_code, r.info.owner, r.info.file_path}) != 0;
+    const bool by_recording = doomed_recordings.count(r.info.recording_id) != 0;
+    if (by_link || by_recording) {
+      candidates.insert(r.info.file_path);
+      return true;
+    }
+    return false;
+  };
+  updated.erase(std::remove_if(updated.begin(), updated.end(), is_doomed), updated.end());
+
+  for (const auto & in : changes.insert) {
     RosbagFileInfo row = in;
     if (row.recording_id.empty()) {
       row.recording_id = rosbag_recording_id(row.file_path);
     }
-
-    // Upsert on the (fault, recording) LINK - the same grain as the SQLite unique
-    // index. Re-storing the same link refreshes it; a link to a different recording
-    // appends, which is the feature.
     auto it = std::find_if(updated.begin(), updated.end(), [&row](const RosbagRow & r) {
-      return r.info.fault_code == row.fault_code && r.info.file_path == row.file_path;
+      return r.info.fault_code == row.fault_code && r.info.owner == row.owner && r.info.file_path == row.file_path;
     });
     if (it != updated.end()) {
       it->info = row;
     } else {
       updated.push_back(RosbagRow{row, ++next_seq});
     }
+  }
 
-    if (max_rosbags_per_fault_ == 0) {
-      continue;
-    }
-
-    // Keep the newest N recordings of this fault, oldest evicted first - the same
-    // direction as evict_bags_over_quota, so the two eviction owners never need a
-    // tiebreak. At N = 1 this is the pre-#620 behaviour exactly.
-    std::vector<size_t> mine;
-    for (size_t i = 0; i < updated.size(); ++i) {
-      if (updated[i].info.fault_code == row.fault_code) {
-        mine.push_back(i);
-      }
-    }
-    if (mine.size() <= max_rosbags_per_fault_) {
-      continue;
-    }
-    std::sort(mine.begin(), mine.end(), [&updated](size_t a, size_t b) {
-      return std::tie(updated[a].info.created_at_ns, updated[a].seq) <
-             std::tie(updated[b].info.created_at_ns, updated[b].seq);
+  RosbagApplyResult result;
+  for (const auto & path : candidates) {
+    const bool referenced = std::any_of(updated.begin(), updated.end(), [&path](const RosbagRow & r) {
+      return r.info.file_path == path;
     });
-    std::vector<size_t> doomed(mine.begin(),
-                               mine.begin() + static_cast<std::ptrdiff_t>(mine.size() - max_rosbags_per_fault_));
-    std::sort(doomed.rbegin(), doomed.rend());  // descending, so erase stays valid
-    for (size_t idx : doomed) {
-      evicted.insert(updated[idx].info.file_path);
-      updated.erase(updated.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (!referenced) {
+      result.orphaned_paths.push_back(path);
     }
   }
 
   rosbag_files_.swap(updated);
   rosbag_seq_ = next_seq;
-
-  // Unlinked only once every row is in, the way the SQLite backend unlinks after its
-  // COMMIT: a throw above must leave the old rows pointing at bags that still exist.
-  // Referencing is decided on the finished batch, not on the state before it - two
-  // faults of one burst can share the bag being evicted, and checking row by row
-  // beforehand would find it still held by a sibling that a later iteration then
-  // evicts, leaking the directory.
-  for (const auto & path : evicted) {
-    if (path_referenced(path)) {
-      continue;
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    // Ignore errors - file may already be deleted
-  }
+  return result;
 }
 
-std::optional<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_file(const std::string & fault_code) const {
+std::optional<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_file(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   // Newest, matching the SQLite backend's ORDER BY created_at_ns DESC, id DESC.
   const RosbagRow * best = nullptr;
   for (const auto & row : rosbag_files_) {
-    if (row.info.fault_code != fault_code) {
+    if (row.info.fault_code != id.fault_code || row.info.owner != id.owner) {
       continue;
     }
     if (best == nullptr || std::tie(best->info.created_at_ns, best->seq) < std::tie(row.info.created_at_ns, row.seq)) {
@@ -655,12 +708,12 @@ std::optional<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_file(const std::s
   return best->info;
 }
 
-std::vector<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_files(const std::string & fault_code) const {
+std::vector<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_files(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   std::vector<const RosbagRow *> mine;
   for (const auto & row : rosbag_files_) {
-    if (row.info.fault_code == fault_code) {
+    if (row.info.fault_code == id.fault_code && row.info.owner == id.owner) {
       mine.push_back(&row);
     }
   }
@@ -687,81 +740,15 @@ InMemoryFaultStorage::get_rosbag_files_by_recording(const std::string & recordin
     }
   }
   std::sort(result.begin(), result.end(), [](const RosbagFileInfo & a, const RosbagFileInfo & b) {
-    return a.fault_code < b.fault_code;
+    return std::tie(a.fault_code, a.owner) < std::tie(b.fault_code, b.owner);
   });
   return result;
-}
-
-bool InMemoryFaultStorage::delete_rosbag_file(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  // ALL recordings of this fault. Used by auto_cleanup on clear, where dropping the
-  // fault's whole black-box history is the intent.
-  std::set<std::string> touched;
-  const size_t before = rosbag_files_.size();
-  for (auto it = rosbag_files_.begin(); it != rosbag_files_.end();) {
-    if (it->info.fault_code == fault_code) {
-      touched.insert(it->info.file_path);
-      it = rosbag_files_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  if (rosbag_files_.size() == before) {
-    return false;
-  }
-
-  for (const auto & path : touched) {
-    if (path_referenced(path)) {
-      continue;  // a sibling fault of the burst still holds it
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    // Ignore errors - file may already be deleted
-  }
-  return true;
-}
-
-size_t InMemoryFaultStorage::delete_rosbag_recording(const std::string & recording_id) {
-  // Mirrors SqliteFaultStorage: an empty id addresses a set, not a recording.
-  if (recording_id.empty()) {
-    return 0;
-  }
-
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  std::set<std::string> touched;
-  size_t removed = 0;
-  for (auto it = rosbag_files_.begin(); it != rosbag_files_.end();) {
-    if (it->info.recording_id == recording_id) {
-      touched.insert(it->info.file_path);
-      it = rosbag_files_.erase(it);
-      ++removed;
-    } else {
-      ++it;
-    }
-  }
-
-  for (const auto & path : touched) {
-    if (path_referenced(path)) {
-      continue;
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  return removed;
-}
-
-bool InMemoryFaultStorage::path_referenced(const std::string & file_path) const {
-  return std::any_of(rosbag_files_.begin(), rosbag_files_.end(), [&](const RosbagRow & row) {
-    return row.info.file_path == file_path;
-  });
 }
 
 size_t InMemoryFaultStorage::get_total_rosbag_storage_bytes() const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // Sum per bag, not per fault: one recording can back a burst of correlated
+  // Sum per bag, not per record: one recording can back a burst of correlated
   // faults, and double-counting it would evict bags that still fit the quota.
   // Rows sharing a path can disagree on size while a recording is being
   // finalised, so take the largest - matching the SQLite backend's MAX() and
@@ -805,15 +792,22 @@ std::vector<RosbagFileInfo> InMemoryFaultStorage::get_all_rosbag_files() const {
 std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
+  if (entity_fqn.empty()) {
+    return {};
+  }
   std::vector<const RosbagRow *> rows;
   for (const auto & row : rosbag_files_) {
-    // Check if any of the fault's reporting sources contain this entity
-    auto fault_it = faults_.find(row.info.fault_code);
+    auto fault_it = faults_.find(FaultId{row.info.fault_code, row.info.owner});
     if (fault_it == faults_.end()) {
       continue;
     }
-    const auto & fault_state = fault_it->second;
-    if (fault_state.reporting_sources.find(entity_fqn) != fault_state.reporting_sources.end()) {
+    // A source of the entity: equal to it or below it on path segments.
+    const auto & sources = fault_it->second.reporting_sources;
+    if (std::any_of(sources.begin(), sources.end(), [&entity_fqn](const std::string & source) {
+          return source == entity_fqn ||
+                 (source.size() > entity_fqn.size() && source.compare(0, entity_fqn.size(), entity_fqn) == 0 &&
+                  source[entity_fqn.size()] == '/');
+        })) {
       rows.push_back(&row);
     }
   }
@@ -836,31 +830,44 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::get_all_faults() const {
   std::vector<fd::FaultRecord> result;
   result.reserve(faults_.size());
 
-  for (const auto & [code, state] : faults_) {
+  for (const auto & [id, state] : faults_) {
     result.push_back(state.to_record());
   }
 
   return result;
 }
 
-std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
+std::optional<std::string> InMemoryFaultStorage::get_rosbag_store_id() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<std::string> reclassified;
-  for (auto & [code, state] : faults_) {
-    if (state.status == fd::fault_status::kHealed && !(keep_healed && keep_healed(code))) {
-      state.status = fd::fault_status::kCleared;
-      reclassified.push_back(code);
+  return rosbag_store_id_;
+}
+
+void InMemoryFaultStorage::set_rosbag_store_id(const std::string & store_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  rosbag_store_id_ = store_id;
+}
+
+std::vector<FaultId> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // The records are picked before anything changes, so a throwing keep_healed flips nothing.
+  std::vector<FaultId> reclassified;
+  for (const auto & [id, state] : faults_) {
+    if (state.status == fd::fault_status::kHealed && !(keep_healed && keep_healed(id.fault_code))) {
+      reclassified.push_back(id);
     }
+  }
+  const std::set<FaultId> affected(reclassified.begin(), reclassified.end());
+  for (const auto & id : reclassified) {
+    faults_.at(id).status = fd::fault_status::kCleared;
   }
 
   // Reclassified rows must match CLEARED semantics, snapshots included - the SQLite backend drops
   // them here, and a backend that kept them would answer a snapshot query differently for the
   // same sequence of calls. The near-miss series is retained, as it is on clear_fault.
   if (!retain_snapshots_on_clear_ && !reclassified.empty()) {
-    const std::set<std::string> affected(reclassified.begin(), reclassified.end());
     snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
                                     [&affected](const SnapshotData & s) {
-                                      return affected.count(s.fault_code) > 0;
+                                      return affected.count(FaultId{s.fault_code, s.owner}) > 0;
                                     }),
                      snapshots_.end());
   }

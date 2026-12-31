@@ -119,10 +119,11 @@ def generate_test_description():
     # The faults are told apart by when each fault manager first saw its own,
     # so the three lidars start half a second apart. Started together they
     # report within microseconds of each other, and two first_occurred stamps
-    # can come out equal.
+    # can come out equal. The first starts at once: nothing waits for a head
+    # start before it.
     delayed = [
         TimerAction(
-            period=2.0 + 0.5 * index,
+            period=0.5 * index,
             actions=(
                 create_demo_nodes(['lidar_sensor'], lidar_faulty=True, extra_env=env,
                                   namespace=namespace)

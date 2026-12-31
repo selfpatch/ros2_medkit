@@ -81,8 +81,8 @@ DefaultScriptProvider::~DefaultScriptProvider() {
     for (auto it = executions_.begin(); it != executions_.end();) {
       auto & state = *it->second;
       auto pid = state.pid.load();
-      if (pid > 0 && state.status == "running") {
-        kill(-pid, SIGKILL);  // Force kill process group
+      if (pid > 0) {
+        kill(-pid, SIGKILL);  // Force kill process group, also one that was asked to stop and has not
         state.status = "terminated";
       }
       to_join.push_back(std::move(it->second));
@@ -338,7 +338,9 @@ tl::expected<void, ScriptBackendErrorInfo> DefaultScriptProvider::delete_script(
   std::lock_guard<std::mutex> exec_lock(exec_mutex_);
 
   for (const auto & [exec_id, exec_state] : executions_) {
-    if (exec_state->entity_id == entity_id && exec_state->script_id == script_id && exec_state->status == "running") {
+    // A stopped script is "terminated" at once, and its process may still use the directory.
+    if (exec_state->entity_id == entity_id && exec_state->script_id == script_id &&
+        !exec_state->completed_at.has_value()) {
       return tl::make_unexpected(ScriptBackendErrorInfo{ScriptBackendError::AlreadyRunning,
                                                         "Cannot delete script with running execution: " + exec_id});
     }
@@ -823,14 +825,13 @@ DefaultScriptProvider::control_execution(const std::string & entity_id, const st
         ScriptBackendErrorInfo{ScriptBackendError::NotFound, "Execution not found: " + execution_id});
   }
 
-  if (state.status != "running") {
+  const auto local_pid = state.pid.load();
+  const bool force = action == "forced_termination";
+
+  // "stop" sets "terminated" at once, but a script that ignores SIGTERM still runs. It can still be forced.
+  if (local_pid <= 0 || (state.status != "running" && !force)) {
     return tl::make_unexpected(ScriptBackendErrorInfo{ScriptBackendError::NotRunning,
                                                       "Execution is not running (status: " + state.status + ")"});
-  }
-
-  auto local_pid = state.pid.load();
-  if (local_pid <= 0) {
-    return tl::make_unexpected(ScriptBackendErrorInfo{ScriptBackendError::NotRunning, "Process already exited"});
   }
 
   if (action == "stop") {
@@ -840,7 +841,7 @@ DefaultScriptProvider::control_execution(const std::string & entity_id, const st
     return state_to_info(state);
   }
 
-  if (action == "forced_termination") {
+  if (force) {
     kill(-local_pid, SIGKILL);  // Kill the process group
     state.status = "terminated";
     state.error = nlohmann::json{{"message", "Execution forcefully terminated"}};
@@ -870,9 +871,11 @@ tl::expected<void, ScriptBackendErrorInfo> DefaultScriptProvider::delete_executi
           ScriptBackendErrorInfo{ScriptBackendError::NotFound, "Execution not found: " + execution_id});
     }
 
-    if (state.status == "running") {
-      return tl::make_unexpected(ScriptBackendErrorInfo{ScriptBackendError::AlreadyRunning,
-                                                        "Cannot delete running execution. Stop it first."});
+    // completed_at is set once the process has exited. Before that, the join below would wait for the script.
+    if (!state.completed_at.has_value()) {
+      return tl::make_unexpected(ScriptBackendErrorInfo{
+          ScriptBackendError::AlreadyRunning,
+          "The process has not exited yet. Stop it first, or send forced_termination if it ignores the stop."});
     }
 
     owned = std::move(it->second);

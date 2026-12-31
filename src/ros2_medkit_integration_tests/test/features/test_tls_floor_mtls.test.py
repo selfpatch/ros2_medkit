@@ -28,19 +28,17 @@ import http.client
 import json
 import os
 import re
-import select
 import shutil
-import signal
 import ssl
 import subprocess
 import tempfile
-import time
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
@@ -134,62 +132,29 @@ def _auth_params():
             'auth.jwt_secret': JWT_SECRET, 'auth.clients': [f'{CLIENT_ID}:{CLIENT_SECRET}:admin']}
 
 
-class _Gateway:
+class _Gateway(ManagedProcess):
     """A gateway_node subprocess. `rc` is its exit code once it ended before the ready line."""
 
     def __init__(self, params, host='127.0.0.1', timeout=60, env=None, command=None, port=None):
         self.port = port or _port()
         self.node = f'tls_gw_{self.port}'
-        self.command = command or [
+        command = command or [
             'ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
             '-r', f'__node:={self.node}',
             '-p', f'server.port:={self.port}', '-p', f'server.host:="{host}"',
             '-p', 'refresh_interval_ms:=1000']
         for key, value in params.items():
-            self.command += ['-p', f'{key}:={json.dumps(value)}']
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self.env.update(env or {})
+            command += ['-p', f'{key}:={json.dumps(value)}']
+        child_env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        child_env.update(env or {})
+        super().__init__(command, env=child_env, name='gateway_node', stop_timeout=20)
         self.timeout = timeout
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
 
-    @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
-
-    def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                self._process.wait(timeout=15)
-                self.rc = self._process.returncode
-                break
-            self._chunks.append(chunk)
-            if READY_LINE.encode() in b''.join(self._chunks[-2:]):
-                self.ready = True
-                break
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._process.poll() is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
-        return False
+    def on_started(self):
+        seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
+        self.ready = seen is not None
 
 
 def _context(max_version=None, cert=None, ca=CA_CRT):

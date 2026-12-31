@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -91,14 +92,16 @@ class DataAccessManager {
    * @brief Attach a TopicDataProvider for sampling.
    *
    * The provider owns the pool-backed subscription path. Non-owning pointer;
-   * caller retains ownership. Safe to call once at wiring time.
+   * caller retains ownership. The gateway node attaches it on the main thread
+   * after the REST server is already serving, so HTTP workers read it through
+   * an atomic (release/acquire).
    */
   void set_topic_data_provider(TopicDataProvider * provider) {
-    topic_data_provider_ = provider;
+    topic_data_provider_.store(provider, std::memory_order_release);
   }
 
   TopicDataProvider * get_topic_data_provider() const {
-    return topic_data_provider_;
+    return topic_data_provider_.load(std::memory_order_acquire);
   }
 
   /**
@@ -110,7 +113,7 @@ class DataAccessManager {
 
  private:
   std::shared_ptr<TopicTransport> transport_;
-  TopicDataProvider * topic_data_provider_{nullptr};  ///< Non-owning; set at wiring time.
+  std::atomic<TopicDataProvider *> topic_data_provider_{nullptr};  ///< Non-owning; see set_topic_data_provider().
   double topic_sample_timeout_sec_;
 };
 

@@ -15,17 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -309,31 +306,6 @@ TEST_F(HealthHandlersTest, HandleRootTlsEnabledIncludesTlsMetadataBlock) {
 
 static constexpr const char * API_BASE_PATH = "/api/v1";
 
-static int reserve_free_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 // rclcpp is brought up once for the whole binary rather than per fixture: two
 // fixtures here need a live context, and cycling init/shutdown between them
 // would tear the default context down under the next suite.
@@ -357,14 +329,11 @@ const ::testing::Environment * kRclcppEnvironment = ::testing::AddGlobalTestEnvi
 class HealthHandlersLiveTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    int free_port = reserve_free_port();
-    ASSERT_NE(free_port, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
-    options.parameter_overrides({rclcpp::Parameter("server.port", free_port)});
+    options.parameter_overrides({rclcpp::Parameter("server.port", 0)});
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
 
-    server_port_ = free_port;
+    server_port_ = node_->bound_port();
 
     // Wait for the server to be ready
     const auto start = std::chrono::steady_clock::now();
@@ -619,17 +588,15 @@ class HealthLinkingTest : public ::testing::Test {
 
   void start_gateway(const std::string & manifest_yaml) {
     const auto path = write_manifest(manifest_yaml);
-    server_port_ = reserve_free_port();
-    ASSERT_NE(server_port_, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
     options.parameter_overrides({
-        rclcpp::Parameter("server.port", server_port_),
+        rclcpp::Parameter("server.port", 0),
         rclcpp::Parameter("discovery.mode", std::string("hybrid")),
         rclcpp::Parameter("discovery.manifest_path", path),
         rclcpp::Parameter("discovery.manifest_strict_validation", false),
     });
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    server_port_ = node_->bound_port();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     httplib::Client client("127.0.0.1", server_port_);
@@ -834,17 +801,15 @@ TEST_P(HealthLinkingPolicyTest, PolicyIsReportedAndOnlyErrorWarns) {
 class HealthPeerWarningTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    server_port_ = reserve_free_port();
-    ASSERT_NE(server_port_, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
     options.parameter_overrides({
-        rclcpp::Parameter("server.port", server_port_),
+        rclcpp::Parameter("server.port", 0),
         rclcpp::Parameter("aggregation.enabled", true),
         rclcpp::Parameter("aggregation.peer_urls", std::vector<std::string>{"http://127.0.0.1:1"}),
         rclcpp::Parameter("aggregation.peer_names", std::vector<std::string>{"rogue_peer"}),
     });
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    server_port_ = node_->bound_port();
 
     httplib::Client client("127.0.0.1", server_port_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -1099,4 +1064,124 @@ TEST_F(HealthLinkingTest, ErrorPolicyWithoutOrphansRaisesNoWarning) {
   EXPECT_EQ(find_warning(health, "unmanifested_nodes"), nullptr)
       << "no orphans means nothing to warn about: " << health["warnings"].dump();
   EXPECT_EQ(health.value("status", std::string{}), "healthy");
+}
+
+// ---------------------------------------------------------------------------
+// discovery.refresh: a client can wait until a graph change has been read.
+// ---------------------------------------------------------------------------
+
+TEST(HealthSchemaSurface, DiscoveryCarriesTheRefreshStatus) {
+  auto schemas = ros2_medkit_gateway::dto::collect_component_schemas();
+
+  ASSERT_TRUE(schemas.contains("HealthDiscoveryRefresh"));
+  const auto & props = schemas["HealthDiscoveryRefresh"]["properties"];
+  EXPECT_EQ(props["passes"]["type"], "integer");
+  EXPECT_EQ(props["pending"]["type"], "boolean");
+  ASSERT_TRUE(schemas["HealthDiscovery"]["properties"].contains("refresh"));
+}
+
+class HealthRefreshStatusTest : public ::testing::Test {
+ protected:
+  // Long enough that a sample inside the window is certain. refresh_interval_ms 60000 (the
+  // clamp maximum) keeps the backstop out of the way.
+  static constexpr int kDebounceMs = 2000;
+
+  void SetUp() override {
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({rclcpp::Parameter("server.port", 0), rclcpp::Parameter("refresh_interval_ms", 60000),
+                                 rclcpp::Parameter("discovery.refresh_debounce_ms", kDebounceMs)});
+    node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    port_ = node_->bound_port();
+    ASSERT_NE(port_, 0);
+    executor_.add_node(node_);
+    spinner_ = std::thread([this] {
+      executor_.spin();
+    });
+  }
+
+  void TearDown() override {
+    executor_.cancel();
+    if (spinner_.joinable()) {
+      spinner_.join();
+    }
+    executor_.remove_node(node_);
+    node_.reset();
+  }
+
+  json get(const std::string & path) {
+    httplib::Client client("127.0.0.1", port_);
+    auto res = client.Get(std::string(API_BASE_PATH) + path);
+    if (!res || res->status != 200) {
+      return json();
+    }
+    return json::parse(res->body);
+  }
+
+  json refresh() {
+    auto health = get("/health");
+    return health.is_null() ? json() : health["discovery"]["refresh"];
+  }
+
+  bool apps_list(const std::string & id) {
+    auto apps = get("/apps");
+    if (apps.is_null()) {
+      return false;
+    }
+    for (const auto & item : apps["items"]) {
+      if (item.value("id", std::string{}) == id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int port_{0};
+  std::shared_ptr<ros2_medkit_gateway::GatewayNode> node_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  std::thread spinner_;
+};
+
+TEST_F(HealthRefreshStatusTest, APendingChangeIsReportedUntilItsPassHasRun) {
+  // The gateway runs in this process: block on its refresh tracker instead of polling.
+  auto & tracker = node_->get_discovery_manager()->refresh_tracker();
+  using Status = ros2_medkit_gateway::DiscoveryRefreshStatus;
+  const auto within = [](std::chrono::milliseconds budget) {
+    return std::chrono::steady_clock::now() + budget;
+  };
+
+  // The start-up refreshes are done and nothing is pending.
+  ASSERT_TRUE(tracker.wait_until(within(30s), [](const Status & s) {
+    return s.passes >= 1 && !s.pending;
+  })) << "start-up refresh never settled";
+  const auto passes_before = tracker.status().passes;
+
+  // A first node: its graph event gets a pass. Every graph-event pass sets the start of
+  // a debounce window (gateway_node.cpp, last_graph_refresh_), so a node created right
+  // after it is inside a window.
+  auto first = std::make_shared<rclcpp::Node>("refresh_status_first");
+  ASSERT_TRUE(tracker.wait_until(within(10s), [&](const Status & s) {
+    return s.passes > passes_before;
+  })) << "the first node's change was never refreshed";
+  const auto passes_first = tracker.status().passes;
+
+  // A second node inside that window: its change waits for the window to end, and is
+  // pending meanwhile, with the cache not listing the node.
+  auto probe = std::make_shared<rclcpp::Node>("refresh_status_probe");
+  ASSERT_TRUE(tracker.wait_until(within(std::chrono::milliseconds(kDebounceMs)), [](const Status & s) {
+    return s.pending;
+  })) << "the second node was never reported as a pending change";
+  const auto pending = refresh();
+  ASSERT_FALSE(pending.is_null());
+  EXPECT_TRUE(pending["pending"].get<bool>()) << "GET /health does not report the pending change";
+  EXPECT_FALSE(apps_list("refresh_status_probe")) << "listed while its change was still pending";
+
+  // Once a later pass has run and nothing is pending, GET /apps lists the node.
+  ASSERT_TRUE(tracker.wait_until(within(30s), [&](const Status & s) {
+    return s.passes > passes_first && !s.pending;
+  })) << "no later pass cleared the pending change";
+  const auto after = refresh();
+  ASSERT_FALSE(after.is_null());
+  EXPECT_GT(after["passes"].get<int64_t>(), static_cast<int64_t>(passes_first)) << after.dump();
+  EXPECT_FALSE(after["pending"].get<bool>()) << after.dump();
+  EXPECT_TRUE(apps_list("refresh_status_probe"));
 }

@@ -36,10 +36,13 @@ import requests
 from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
     API_BASE_PATH,
+    GATEWAY_STARTUP_TIMEOUT,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PLUGIN_APP = 'test_route_plc_app'
 
@@ -84,6 +87,17 @@ class TestFaultTriggersApi(GatewayTestCase):
 
     MIN_EXPECTED_APPS = 1
     REQUIRED_APPS = {'temp_sensor'}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # /health answers from inside the GatewayNode constructor, but main.cpp
+        # starts the fault-trigger engine afterwards. Until then the routes
+        # answer 503 "starting"; wait that out so every test sees the engine.
+        url = f'{cls.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers'
+        wait_until(lambda: requests.get(url, timeout=2).status_code != 503,
+                   timeout=GATEWAY_STARTUP_TIMEOUT, interval=0.2, scale=False,
+                   message='fault-trigger engine still answering 503 "starting"')
 
     def _url(self, suffix=''):
         return f'{self.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers{suffix}'
@@ -136,15 +150,18 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 201, resp.text)
         rule = resp.json()
         self.assertTrue(rule['id'])
-        # This route is a raw registration, so the Location the document
-        # declares for its 201 is set by hand - the typed registry's automatic
-        # declaration cannot reach it. Assert the two agree.
+        # The typed create response must still send the canonical Location.
         self.assertEqual(
             resp.headers.get('Location'),
             f'/api/v1/apps/{PLUGIN_APP}/fault-triggers/{rule["id"]}')
 
         listed = requests.get(self._url(), timeout=10).json()['items']
-        self.assertIn(rule['id'], [r['id'] for r in listed])
+        self.assertEqual(rule, {
+            'id': rule['id'], 'data_name': 'level', 'operator': '>=',
+            'threshold': 80.0, 'fault_code': 'TEST_LEVEL_HIGH',
+            'severity': 'ERROR', 'active': True,
+        })
+        self.assertIn(rule, listed)
 
         # Duplicate fault_code (even from another real app) is a conflict: the
         # code is the fault store's primary key. temp_sensor is a genuinely
@@ -165,6 +182,7 @@ class TestFaultTriggersApi(GatewayTestCase):
         # Delete: 204, gone from the list, and the asserted fault is cleared.
         resp = requests.delete(self._url(f"/{rule['id']}"), timeout=10)
         self.assertEqual(resp.status_code, 204)
+        self.assertEqual(resp.content, b'')
         self.assertNotIn(rule['id'],
                          [r['id'] for r in requests.get(self._url(), timeout=10).json()['items']])
         self.assertTrue(self.poll_until_fault_cleared('TEST_LEVEL_HIGH', timeout=15.0),
@@ -201,12 +219,29 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 201, resp.text)
         rule = resp.json()
 
-        # 42.0 >= 10 would fire within a few 200 ms polls if the stale value
-        # were fetched; give it ample polls and require silence.
-        time.sleep(3.0)
-        self.assertIsNone(
-            self.poll_for_fault('TEST_DOWN_LEVEL_HIGH', timeout=1.0),
+        # A sentinel rule on the connected app, created after the rule above, fires on
+        # its first poll. One poll evaluates every active rule and reports in rule
+        # order, so once the sentinel fault exists, a poll has also evaluated the
+        # down app's rule, and would have reported it first if it fired.
+        sentinel = self._create({'data_name': 'level', 'operator': '>=',
+                                 'threshold': 80.0, 'fault_code': 'TEST_DOWN_SENTINEL',
+                                 'severity': 'ERROR'})
+        self.assertEqual(sentinel.status_code, 201, sentinel.text)
+        self.addCleanup(requests.delete, self._url(f"/{sentinel.json()['id']}"), timeout=10)
+        self.assertIsNotNone(self.poll_for_fault('TEST_DOWN_SENTINEL',
+                                                 timeout=15.0 * get_time_scale()),
+                             'the sentinel rule on the connected app never fired')
+        resp = requests.get(f'{self.BASE_URL}/faults', timeout=10)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertNotIn(
+            'TEST_DOWN_LEVEL_HIGH',
+            [item.get('fault_code') for item in resp.json().get('items', [])],
             'rule fired on a disconnected app serving last-known values')
+        resp = requests.delete(self._url(f"/{sentinel.json()['id']}"), timeout=10)
+        self.assertEqual(resp.status_code, 204)
+        self.assertTrue(self.poll_until_fault_cleared('TEST_DOWN_SENTINEL',
+                                                      timeout=15.0 * get_time_scale()),
+                        'TEST_DOWN_SENTINEL still active after its rule was deleted')
 
         resp = requests.delete(
             f'{self.BASE_URL}/apps/test_route_plc_down_app/fault-triggers'

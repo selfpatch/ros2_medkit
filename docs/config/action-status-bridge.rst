@@ -60,14 +60,16 @@ Parameters
        same action clears on its own.
    * - ``rescan_period_sec``
      - ``2.0``
-     - How often the graph is rescanned for action status topics. A
-       non-positive value is refused with a warning and ``2.0`` is used.
+     - How often the graph is rescanned for action status topics. A value that
+       is not finite, not positive or above ``9e9`` is refused with a warning
+       and ``2.0`` is used.
    * - ``retry_period_sec``
      - ``0.05``
      - Retry cadence for a report deferred because the FaultManager service was
        not discovered. The timer is armed only while a delivery is pending. Kept
-       short so the freeze-frame lands near the event. A non-positive value is
-       refused with a warning and ``0.05`` is used.
+       short so the freeze-frame lands near the event. A value that is not
+       finite, not positive or above ``9e9`` is refused with a warning and
+       ``0.05`` is used.
    * - ``code_prefix``
      - ``ACTION``
      - Prefix of every generated fault code. Normalized to upper snake case so

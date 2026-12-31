@@ -36,7 +36,8 @@ generically, by observing the goal-status topic.
   name is not discovered yet, the first report waits up to 5 s and then falls
   back to the action name. When a second publisher is on the status topic, the
   first report uses the action name at once, and keeps it if one of them
-  leaves.
+  leaves. A watch thread records that second publisher when the graph changes,
+  so a message the executor takes after the sender left still counts.
 
 ## Per-action state, not per-goal
 
@@ -152,6 +153,9 @@ longer fragment (or the full name) for exact targeting.
 normalized at load (out-of-range severity clamps to ERROR, a non-snake-case
 `code_prefix` is upper-snake-cased, a non-positive `dedup_capacity` falls back to
 the default), with a warning.
+
+`rescan_period_sec` and `retry_period_sec` must be finite, positive and at most
+`9e9`. Any other value, NaN included, falls back to the default, with a warning.
 
 ## Limitations
 

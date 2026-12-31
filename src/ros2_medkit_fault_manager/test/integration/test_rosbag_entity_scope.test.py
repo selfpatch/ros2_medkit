@@ -21,6 +21,8 @@
 # that node's topics and NOT the other node's topic.
 
 import os
+import pathlib
+import sys
 import tempfile
 import time
 import unittest
@@ -34,8 +36,14 @@ from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import GetRosbag, ReportFault
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from rosbag_fm_harness import poll, SCALE  # noqa: E402
+
 ROSBAG_STORAGE_PATH = tempfile.mkdtemp(prefix='rosbag_entity_test_')
 PUBLISHER_SCRIPT_PATH = None
+# The probe waits on discovery, which slows down most under sanitizers.
+PROBE_TIMEOUT_SEC = 20.0 * SCALE
 
 # Two publisher nodes with distinct names so the gateway can resolve each entity's
 # topics via the ROS graph. "robot_planner" owns /plan + /cmd_vel; "robot_camera"
@@ -141,15 +149,12 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
-    delayed_fault_manager = launch.actions.TimerAction(
-        period=8.0,
-        actions=[fault_manager_node],
-    )
-
     return (
         LaunchDescription([
             publishers,
-            delayed_fault_manager,
+            # Starts with the publishers: in 'entity' mode the fault manager
+            # looks for new topics every 500 ms for as long as it runs.
+            fault_manager_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'fault_manager_node': fault_manager_node, 'publishers': publishers},
@@ -171,14 +176,74 @@ class TestRosbagEntityScope(unittest.TestCase):
         assert cls.report_fault_client.wait_for_service(timeout_sec=20.0), \
             'report_fault unavailable'
         assert cls.get_rosbag_client.wait_for_service(timeout_sec=20.0), 'get_rosbag unavailable'
-        # Let dynamic discovery subscribe to the publisher topics and the ring buffer
-        # fill (needs > duration_sec of buffered messages before the fault is reported).
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        # Wait for dynamic discovery to subscribe the fault manager to every
+        # publisher topic. The post-fault window (duration_after_sec) records
+        # the topics too, so a bag holds them even with a short pre-fault buffer.
+        topics = ('/plan', '/cmd_vel', '/telemetry')
+        deadline = time.monotonic() + 20.0
+        unsubscribed = list(topics)
+        while unsubscribed and time.monotonic() < deadline:
             rclpy.spin_once(cls.node, timeout_sec=0.2)
-            if cls.node.get_publishers_info_by_topic('/plan'):
-                break
-        time.sleep(5.0)
+            unsubscribed = [
+                topic for topic in topics
+                if not any(info.node_name == 'fault_manager'
+                           for info in cls.node.get_subscriptions_info_by_topic(topic))]
+        assert not unsubscribed, f'fault_manager never subscribed to {unsubscribed}'
+        cls._wait_for_endpoint_owners()
+
+    @classmethod
+    def _wait_for_endpoint_owners(cls):
+        """
+        Wait until the fault manager knows which node publishes each topic.
+
+        Discovery reports a topic before it reports the node that owns the
+        topic's publisher (two separate DDS messages). In between, a fault
+        cannot be scoped to its source node and the whole buffer is written
+        on purpose. A subscription to the topic does not prove the owner is
+        known yet. Only a bag that comes out scoped does, so probe faults
+        from /robot_camera until one gives /telemetry without /plan. Both
+        test nodes share one participant, so this also covers
+        /robot_planner.
+        """
+        deadline = time.monotonic() + PROBE_TIMEOUT_SEC
+        attempt = 0
+        topics = set()
+        while time.monotonic() < deadline:
+            attempt += 1
+            code = f'ENTITY_SCOPE_PROBE_{attempt}'
+            report = ReportFault.Request()
+            report.fault_code = code
+            report.event_type = ReportFault.Request.EVENT_FAILED
+            report.severity = Fault.SEVERITY_ERROR
+            report.description = 'discovery probe'
+            report.source_id = '/robot_camera'
+            assert cls._call_cls(cls.report_fault_client, report).accepted
+            bag = GetRosbag.Request()
+            bag.fault_code = code
+            # The bag is written after the report and nothing signals it, so ask again.
+            response = None
+
+            def bag_ready():
+                nonlocal response
+                response = cls._call_cls(cls.get_rosbag_client, bag)
+                return response.success
+
+            poll(bag_ready, timeout=12.0 * SCALE, interval=0.2)
+            assert response.success, f'probe {code} bag: {response.error_message}'
+            topics = cls._bag_topics(response.file_path)
+            if '/telemetry' in topics and '/plan' not in topics:
+                print(f'Endpoint owners known after {attempt} probe(s)')
+                return
+        raise AssertionError(
+            f'no scoped probe bag in {PROBE_TIMEOUT_SEC:.0f} s, '
+            f'last topics {sorted(topics)}')
+
+    @classmethod
+    def _call_cls(cls, client, request, timeout_sec=10.0):
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(cls.node, future, timeout_sec=timeout_sec)
+        assert future.result() is not None, 'service call timed out'
+        return future.result()
 
     @classmethod
     def tearDownClass(cls):
@@ -191,7 +256,8 @@ class TestRosbagEntityScope(unittest.TestCase):
         self.assertIsNotNone(future.result(), 'Service call timed out')
         return future.result()
 
-    def _bag_topics(self, bag_path):
+    @staticmethod
+    def _bag_topics(bag_path):
         import rosbag2_py
         reader = rosbag2_py.SequentialReader()
         reader.open(

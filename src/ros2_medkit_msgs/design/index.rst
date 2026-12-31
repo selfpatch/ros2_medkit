@@ -32,7 +32,7 @@ Message Definitions
    * - ``ExtendedDataRecords.msg``
      - SOVD-aligned extended data records for fault snapshots
    * - ``MutedFaultInfo.msg``
-     - Muted fault tracking (code, entity, mute reason, expiry)
+     - A muted record (code, source, root cause record, rule, delay)
    * - ``MedkitDiscoveryHint.msg``
      - Beacon discovery hint published by nodes for the topic beacon plugin
    * - ``EntityInfo.msg``
@@ -63,6 +63,8 @@ Service Definitions
      - Retrieve rosbag file path for download
    * - ``ListRosbags.srv``
      - List all available rosbag snapshots
+   * - ``DeleteRosbag.srv``
+     - Delete one rosbag recording once every linked fault is cleared or healed
    * - ``ListEntities.srv``
      - List entities with optional type filtering (for SOVD service interface)
    * - ``GetEntityData.srv``

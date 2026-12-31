@@ -78,6 +78,9 @@ EXCLUDED_PACKAGES=(
   # Its code runs only in its Docker integration test (husarion-ugv-plugin.yml), which the
   # coverage build does not run.
   "ros2_medkit_husarion_ugv"
+  # Its only C++ is medkit_test/wait_until.hpp, a header for test code that no
+  # production target includes.
+  "ros2_medkit_cmake"
 )
 
 COVERAGE_FILE=""

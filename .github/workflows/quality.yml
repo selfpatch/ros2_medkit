@@ -35,6 +35,94 @@ jobs:
         id: classify
         run: ./scripts/ci_code_changed.sh >> "$GITHUB_OUTPUT"
 
+  # Test code must wait on events, not on time. Only the lines this change adds
+  # are checked (--baseline-commit). Semgrep matches findings to the base by
+  # their text, so a moved or copied wait counts as new. The rules and how to
+  # exempt a line are in .semgrep/.
+  test-wait-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: python -m pip install --retries 5 semgrep==1.188.0
+
+      # Each `ruleid:` fixture line must match and each `ok:` line must not. Run
+      # from a plain directory: semgrep --test fails on a path under a dot
+      # directory (1.188.0). --test applies nosem, so the exemption fixtures are
+      # checked by a scan with --disable-nosem on a copy under test/ (the rule's
+      # include path).
+      - name: The rules match their fixtures
+        run: |
+          mkdir "$RUNNER_TEMP/rules" "$RUNNER_TEMP/test"
+          cp .semgrep/test-waits.* .semgrep/exemptions.yml "$RUNNER_TEMP/rules/"
+          cp .semgrep/exemptions.py "$RUNNER_TEMP/test/"
+          cd "$RUNNER_TEMP"
+          semgrep --metrics=off --test rules
+          semgrep scan --metrics=off --quiet --disable-nosem --json \
+            --config rules/exemptions.yml test/exemptions.py > exemptions.json
+          python - <<'EOF'
+          import json
+          found = sorted(r['start']['line'] for r in json.load(open('exemptions.json'))['results'])
+          lines = open('test/exemptions.py').read().splitlines()
+          want = [i + 2 for i, line in enumerate(lines) if 'ruleid: medkit-test-exemption' in line]
+          assert found == want, f'exemption rule matched lines {found}, fixtures expect {want}'
+          print(f'exemption rule: {len(want)} expected lines matched')
+          EOF
+
+      - name: Check the lines this change adds
+        env:
+          EVENT: ${{ github.event_name }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            # HEAD is the test merge commit, so its first parent is the base it
+            # was merged onto. pull_request.base.sha is not that: it stays at the
+            # base the event recorded, and once main moves on the diff would take
+            # in every commit main gained since.
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            merge_group) base="$QUEUE_BASE" ;;
+            *) base="$PUSH_BEFORE" ;;
+          esac
+          # A new branch has no before commit; a force push can drop it.
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::warning::No base commit ($base) to compare with; the wait gate checked nothing."
+            exit 0
+          fi
+          rc=0
+          semgrep scan --metrics=off --error --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
+          # nosem hides every rule on its line, so the reason check runs without it.
+          semgrep scan --metrics=off --error --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          # A file Semgrep parses only in part gives no findings for the rest
+          # of it, and the scans above still exit 0. --strict catches that,
+          # but with --baseline-commit it also fails on the base side, so the
+          # parse check runs on its own over the changed files at HEAD. No
+          # --error: findings here are the scans' job, this one only parses.
+          mapfile -d '' all_changed < <(git diff -z --name-only --diff-filter=d "$base" HEAD)
+          # Semgrep refuses a symlink as a scanning root (`Invalid scanning
+          # root: ... is a symbolic link`, exit 2), and a link under docs/design
+          # or to .clang-format holds no code to parse.
+          changed=()
+          for f in "${all_changed[@]}"; do
+            [ -L "$f" ] || changed+=("$f")
+          done
+          if [ "${#changed[@]}" -gt 0 ]; then
+            semgrep scan --metrics=off --strict --json --output "$RUNNER_TEMP/parse.json" \
+              --config .semgrep/test-waits.yml --config .semgrep/exemptions.yml -- "${changed[@]}" \
+              || { rc=1; jq -r '.errors[] | "::error file=\(.path // "?"),line=\(.spans[0].start.line // 1)::\(.message | split("\n")[0])"' "$RUNNER_TEMP/parse.json"; }
+          fi
+          exit $rc
+
   # Runs on docs-only changes too: some linter-labelled tests read docs/api and
   # the gateway design docs.
   format-lint:
@@ -60,7 +148,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -112,6 +200,9 @@ jobs:
 
       - name: Stale result sweep removes everything colcon would count
         run: ./scripts/test_drop_stale_results.sh
+
+      - name: rosdep update goes on after a failure only with the image's lists
+        run: ./scripts/test_rosdep_update.sh
 
       - name: Test ledger reads ctest's JUnit and finds flakes by tree
         run: python3 scripts/test_ci_test_ledger.py
@@ -179,7 +270,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -291,7 +382,10 @@ jobs:
       image: ros:jazzy-ros-base
       # See ci.yml's build-and-test for the size. Fast DDS runs here, so its
       # shared memory segments and port files land in this /dev/shm.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
       # Bind-mount the runner's large temp disk. The ASan+UBSan build tree
       # measured ~27 GB before the sanitizer module started passing -g1; the
       # post -g1 size has not been measured on a real run yet, so treat that
@@ -315,9 +409,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
@@ -331,7 +431,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -394,8 +494,12 @@ jobs:
           # a budget is raised for good reasons, and the failure it produces is
           # the worst kind: ctest kills the process and the test's own output
           # dies with it, so the run reports a timeout and no test name.
+          # The test watchdog's MEDKIT_TEST_DEADLINE gets the same factor: it is
+          # the declared TIMEOUT, and left unscaled it would stop the test at its
+          # native budget, long before ctest's scaled one.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           # Print what the tests will actually run with, so a sanitizer job that
           # is killed on time can be read against its real budgets. `cat` first
           # so grep sees one stream: its exit status then means "the rewrite had
@@ -465,9 +569,6 @@ jobs:
           for pkg_dir in build/ros2_medkit_cmake/ build/ros2_medkit_*/; do
             pkg=$(basename "$pkg_dir")
             if [[ " ${pkgs[*]} " == *" $pkg "* ]]; then continue; fi
-            # graph_watchdog is tested in sanitizer-graph-watchdog, in a job
-            # of its own.
-            if [ "$pkg" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             while [ "$(jobs -rp | wc -l)" -ge "$max_pkgs" ]; do wait -n || true; done
             (cd "$pkg_dir" && run_shard) \
               > "$log_dir/$pkg.log" 2>&1 &
@@ -492,7 +593,6 @@ jobs:
         if: always()
         run: |
           for pkg_dir in build/ros2_medkit_*/; do
-            if [ "$(basename "$pkg_dir")" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
@@ -551,9 +651,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
@@ -567,7 +673,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -609,7 +715,8 @@ jobs:
           # Same generic x3 rewrite as the ASan job - see the comment there for
           # why it is not a list of literal values.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           find build/ -name "CTestTestfile.cmake" -exec cat {} + \
             | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
 
@@ -672,9 +779,6 @@ jobs:
           for pkg_dir in build/ros2_medkit_cmake/ build/ros2_medkit_*/; do
             pkg=$(basename "$pkg_dir")
             if [[ " ${pkgs[*]} " == *" $pkg "* ]]; then continue; fi
-            # graph_watchdog is tested in sanitizer-graph-watchdog, in a job
-            # of its own.
-            if [ "$pkg" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             while [ "$(jobs -rp | wc -l)" -ge "$max_pkgs" ]; do wait -n || true; done
             (cd "$pkg_dir" && run_shard) \
               > "$log_dir/$pkg.log" 2>&1 &
@@ -699,7 +803,6 @@ jobs:
         if: always()
         run: |
           for pkg_dir in build/ros2_medkit_*/; do
-            if [ "$(basename "$pkg_dir")" = "ros2_medkit_graph_watchdog" ]; then continue; fi
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
@@ -723,196 +826,13 @@ jobs:
           path: /root/.cache/ccache
           key: ccache-jazzy-tsan-${{ github.sha }}
 
-  # ros2_medkit_graph_watchdog's end-to-end suite is long under
-  # instrumentation. It is tested in its own job, so it has its own budget and a
-  # suite that grows with every new detector cannot decide whether the other
-  # packages run.
-  # It is not path-filtered: the plugin drives the gateway, the fault manager and
-  # discovery, so the changes most likely to break it are not in its own tree.
-  sanitizer-graph-watchdog:
-    name: Sanitizer ${{ matrix.name }} (graph_watchdog) (${{ matrix.shard }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        sanitizer: [asan, tsan]
-        shard: ["1/2", "2/2"]
-        include:
-          - sanitizer: asan
-            name: ASan + UBSan
-            cmake_sanitizer: asan,ubsan
-            # Both sizes are the ones the matching workspace job argued for.
-            # This job restores that job's cache and must not evict what it
-            # restored, so it cannot be smaller here.
-            ccache_size: 2G
-          - sanitizer: tsan
-            name: TSan
-            cmake_sanitizer: tsan
-            ccache_size: 1.5G
-    container:
-      image: ros:jazzy-ros-base
-      # See sanitizer-asan: the instrumented build tree does not fit the
-      # container overlay on small GitHub runners, so build on /mnt.
-      volumes:
-        - "/mnt:/mnt"
-      options: ${{ matrix.sanitizer == 'tsan' && '--privileged --shm-size=1g' || '--shm-size=1g' }}
-    # A cold cache builds the chain from scratch, which is the ~20 min the TSan
-    # workspace job measures, before the 45-minute test budget starts.
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      # TSan needs at most 28 bits of mmap ASLR entropy. Newer runner kernels use more.
-      - name: Lower mmap ASLR entropy
-        if: matrix.sanitizer == 'tsan'
-        run: |
-          sysctl -w vm.mmap_rnd_bits=28
-          cat /proc/sys/vm/mmap_rnd_bits
-          test "$(cat /proc/sys/vm/mmap_rnd_bits)" = 28
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install ccache
-        run: |
-          .github/scripts/apt-retry.sh install -y ccache
-
-      - name: Restore ccache
-        # Restore, never save. This job compiles a subset of the sources
-        # sanitizer-${{ matrix.sanitizer }} compiles, with the same flags, so
-        # that job's cache is a superset of what this one needs and serves its
-        # misses. A second copy would buy nothing and would spend the
-        # repository's 10 GB Actions cache quota twice for one set of objects.
-        uses: actions/cache/restore@v4
-        with:
-          path: /root/.cache/ccache
-          key: ccache-jazzy-${{ matrix.sanitizer }}-${{ github.sha }}
-          restore-keys: |
-            ccache-jazzy-${{ matrix.sanitizer }}-
-
-      - name: Install dependencies
-        run: |
-          source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          # One retry unit: each attempt refreshes the package index once, then upgrades and installs
-          # from it, so every package comes from the same apt sync.
-          install_deps() {
-            apt-get install -y ros-jazzy-test-msgs
-            rosdep install --from-paths src --ignore-src -y
-          }
-          export -f install_deps
-          .github/scripts/apt-retry.sh -- bash -ec install_deps
-
-      - name: Redirect heavy build output to /mnt
-        run: |
-          # Same reasoning as the workspace sanitizer jobs, and the same need:
-          # the chain built here still includes the gateway.
-          # The path must match the sanitizer job whose ccache this job restores, so ccache can hit.
-          mkdir -p /mnt/${{ matrix.sanitizer }}/build /mnt/${{ matrix.sanitizer }}/tmp
-          ln -sfn /mnt/${{ matrix.sanitizer }}/build build
-          df -h / /mnt
-
-      - name: Build with ${{ matrix.name }}
-        env:
-          CCACHE_DIR: /root/.cache/ccache
-          CCACHE_MAXSIZE: ${{ matrix.ccache_size }}
-          CCACHE_SLOPPINESS: pch_defines,time_macros
-          TMPDIR: /mnt/${{ matrix.sanitizer }}/tmp
-        run: |
-          source /opt/ros/jazzy/setup.bash
-          ccache -z
-          # --packages-up-to rather than the workspace: the chain reaches the
-          # gateway, the fault manager and ros2_medkit_integration_tests, which
-          # is a test dependency and is where the launch helpers and the demo
-          # nodes the end-to-end scenarios start actually live.
-          colcon build --symlink-install \
-            --packages-up-to ros2_medkit_graph_watchdog \
-            --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-              -DSANITIZER=${{ matrix.cmake_sanitizer }} \
-            --event-handlers console_direct+
-          ccache -s
-          ./scripts/ccache_report.sh jazzy-${{ matrix.sanitizer }}-graph-watchdog
-          df -h / /mnt
-
-      - name: Extend test timeouts for sanitizer overhead
-        run: |
-          # The same generic x3 rewrite the workspace sanitizer jobs apply - see
-          # the comment in sanitizer-asan for why it is not a list of literals.
-          find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
-          find build/ -name "CTestTestfile.cmake" -exec cat {} + \
-            | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
-
-      - name: Run graph_watchdog tests with ${{ matrix.name }}
-        timeout-minutes: 45
-        env:
-          SHARD: ${{ matrix.shard }}
-          # Same factor as the ctest TIMEOUT rewrite above, for the wall-clock
-          # budgets tests assert internally - ctest's clock cannot reach those.
-          MEDKIT_TEST_TIME_SCALE: 3
-          # Lets tests size instrumented-only-expensive resources down.
-          MEDKIT_TEST_SANITIZED: 1
-          # Tests the package's ctest runs at once. Sanitizer builds use more
-          # CPU and memory per test than Release ones.
-          CTEST_PARALLEL_LEVEL: 2
-        run: |
-          if [ "${{ matrix.sanitizer }}" = "tsan" ]; then
-            TSAN_OPTIONS="halt_on_error=0:history_size=4:suppressions=$(pwd)/tsan_suppressions.txt"
-            export TSAN_OPTIONS
-          else
-            # detect_leaks=0: FastDDS allocator leaks on shutdown (not our code)
-            # new_delete_type_mismatch=0: ROS 2 DDS scalar/array new/delete mismatch
-            export ASAN_OPTIONS=halt_on_error=1:detect_leaks=0:new_delete_type_mismatch=0
-            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
-          fi
-          source /opt/ros/jazzy/setup.bash
-          source install/setup.bash
-          # This shard's tests are positions shard_index, shard_index + shard_count, ... of the
-          # non-linter list. Positions are listed out because ctest -I n,,k runs every test when
-          # n is past the last one.
-          shard_index=${SHARD%/*}
-          shard_count=${SHARD#*/}
-          run_shard() {
-            local total list="" i
-            total=$(ctest -N -LE "linter" | sed -n 's/^Total Tests: //p')
-            [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
-            for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
-            if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
-              --output-junit test_results/ctest.junit
-          }
-          cd build/ros2_medkit_graph_watchdog
-          run_shard
-
-      - name: Show test results
-        if: always()
-        run: |
-          colcon test-result --test-result-base build/ros2_medkit_graph_watchdog \
-            --verbose 2>/dev/null || true
-
-      # The test ledger reads these: each test's result and duration. The
-      # shard ("1/2") cannot go into an artifact name, so the job index does.
-      - name: Upload ctest results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ctest-junit-sanitizer-graph-watchdog-${{ matrix.sanitizer }}-${{ strategy.job-index }}-a${{ github.run_attempt }}
-          # Read by this run's test-ledger-rows job; kept a few days to look into.
-          # A re-run attempt uploads its own, hence the attempt in the name.
-          retention-days: 7
-          path: build/*/test_results/ctest.junit
-
   # The one check branch rules require from this workflow. A matrix job skipped by
   # its `if` does not report its per-entry checks, so the rules cannot require them.
   # always(), not !cancelled(): a skipped gate would count as passed. clang-tidy
   # stays out: it is advisory.
   quality-ok:
     if: always()
-    needs: [changes, format-lint, sanitizer-asan, sanitizer-tsan, sanitizer-graph-watchdog]
+    needs: [changes, test-wait-gate, format-lint, sanitizer-asan, sanitizer-tsan]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -941,11 +861,11 @@ jobs:
     # Every other job, so all their minutes are final.
     needs:
       - changes
+      - test-wait-gate
       - format-lint
       - clang-tidy
       - sanitizer-asan
       - sanitizer-tsan
-      - sanitizer-graph-watchdog
       - quality-ok
     runs-on: ubuntu-latest
     timeout-minutes: 5

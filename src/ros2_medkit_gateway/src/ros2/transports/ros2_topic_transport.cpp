@@ -48,7 +48,7 @@ Ros2TopicTransport::Ros2TopicTransport(rclcpp::Node * node, double default_sampl
 }
 
 void Ros2TopicTransport::set_data_provider(TopicDataProvider * provider) {
-  data_provider_ = provider;
+  data_provider_.store(provider, std::memory_order_release);
 }
 
 rclcpp::GenericPublisher::SharedPtr Ros2TopicTransport::get_or_create_publisher(const std::string & topic_path,
@@ -123,7 +123,8 @@ TopicSample Ros2TopicTransport::sample(const std::string & topic_name, std::chro
   TopicSample out;
   out.topic = topic_name;
 
-  if (!data_provider_) {
+  auto * provider = data_provider_.load(std::memory_order_acquire);
+  if (provider == nullptr) {
     RCLCPP_ERROR(node_->get_logger(), "TopicDataProvider not configured - sampling '%s' is unavailable",
                  topic_name.c_str());
     throw TopicNotAvailableException(topic_name);
@@ -132,7 +133,7 @@ TopicSample Ros2TopicTransport::sample(const std::string & topic_name, std::chro
   const double timeout_sec = (timeout.count() > 0.0) ? timeout.count() : default_sample_timeout_sec_;
   const auto timeout_ms = std::chrono::milliseconds{static_cast<std::int64_t>(std::max(timeout_sec, 0.0) * 1000.0)};
 
-  auto r = data_provider_->sample(topic_name, timeout_ms);
+  auto r = provider->sample(topic_name, timeout_ms);
   if (!r) {
     const auto & err = r.error();
     RCLCPP_WARN(node_->get_logger(), "TopicDataProvider::sample('%s') failed: %s [%d]", topic_name.c_str(),

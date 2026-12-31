@@ -25,6 +25,7 @@ fault-code override settles it.
 """
 
 import os
+import sys
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
@@ -36,6 +37,9 @@ import rclpy
 from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import GetFault, ReportFault
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from service_round_trip import answer_once_each  # noqa: E402
 
 # The node's own wording, so a reworded warning fails here rather than going quiet.
 CONFLICT_WARNING = 'is debounced two ways'
@@ -117,6 +121,8 @@ class TestPerFaultCodeThresholds(unittest.TestCase):
             'report_fault service not available'
         assert cls.get_client.wait_for_service(timeout_sec=10.0), \
             'get_fault service not available'
+        # A found service can still drop its first reply: get one on each client first.
+        answer_once_each(cls.node, (cls.report_client, cls.get_client), 10.0)
 
     @classmethod
     def tearDownClass(cls):

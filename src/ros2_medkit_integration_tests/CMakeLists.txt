@@ -117,7 +117,11 @@ add_executable(demo_unresponsive_param_node demo_nodes/unresponsive_param_node.c
 target_include_directories(demo_unresponsive_param_node PRIVATE ${_demo_include_dir})
 medkit_target_dependencies(demo_unresponsive_param_node rclcpp rcl_interfaces)
 
-install(TARGETS
+add_executable(demo_dynamic_param_node demo_nodes/dynamic_param_node.cpp)
+target_include_directories(demo_dynamic_param_node PRIVATE ${_demo_include_dir})
+medkit_target_dependencies(demo_dynamic_param_node rclcpp)
+
+set(_demo_targets
   demo_engine_temp_sensor
   demo_engine_temp_monitor
   demo_rpm_sensor
@@ -136,8 +140,13 @@ install(TARGETS
   managed_lifecycle
   unreadable_lifecycle
   demo_unresponsive_param_node
-  DESTINATION lib/${PROJECT_NAME}
+  demo_dynamic_param_node
 )
+# demo_node_main.hpp uses std::filesystem, which needs libstdc++fs before GCC 9.1.
+foreach(_target ${_demo_targets})
+  medkit_link_std_filesystem(${_target})
+endforeach()
+install(TARGETS ${_demo_targets} DESTINATION lib/${PROJECT_NAME})
 
 # === Python test utilities ===
 
@@ -173,6 +182,7 @@ if(BUILD_TESTING)
   add_executable(ghost_node_injector demo_nodes/ghost_node_injector.cpp)
   target_include_directories(ghost_node_injector PRIVATE ${_demo_include_dir})
   medkit_target_dependencies(ghost_node_injector rclcpp rcl rmw rmw_dds_common rosidl_typesupport_cpp std_msgs)
+  medkit_link_std_filesystem(ghost_node_injector)
   add_executable(endpointless_node demo_nodes/endpointless_node.cpp)
   target_include_directories(endpointless_node PRIVATE ${_demo_include_dir})
   medkit_target_dependencies(endpointless_node rclcpp rcl)
@@ -301,6 +311,7 @@ if(BUILD_TESTING)
     test_peer_recovery
     test_silent_peer_retained_groupings
     test_triggers_restore_before_discovery
+    test_triggers_logs_restore_before_discovery
     test_aggregator_fault_stream
     test_aggregated_colliding_node_names
     test_forward_auth_across_gateways
@@ -320,7 +331,8 @@ if(BUILD_TESTING)
   set(_MDNS_PORT_TESTS
     test_discovered_peer_expiry
     test_discovered_peer_read_failure_expiry
-    test_discovered_peer_slots)
+    test_discovered_peer_slots
+    test_server_port_zero)
 
   # One gateway, plus a node of the same name in a second domain of the test's own.
   set(_SECOND_DOMAIN_TESTS
@@ -337,15 +349,12 @@ if(BUILD_TESTING)
   #
   # test_graph_provider_greenwave drives a real greenwave_monitor node, which
   # only publishes /diagnostics at ~1 Hz with the first useful reading a few
-  # seconds in, plus an 8s launch-ordering delay so greenwave starts strictly
-  # after the demo nodes it monitors are already publishing (see the test's
-  # module docstring). The default 120s feature timeout does not leave enough
-  # headroom for that startup delay plus the 30-90s polling budgets its cases
-  # need, so it is widened to match the scenario-test timeout.
+  # seconds in. The default 120s feature timeout does not leave enough
+  # headroom for that warmup plus the 30-90s polling budgets its cases need,
+  # so it is widened to match the scenario-test timeout.
   #
   # test_graph_provider_stale and test_graph_provider_sse also drive a real
-  # greenwave_monitor node through the same 10s launch-ordering delay plus
-  # warmup as test_graph_provider_greenwave above, and their staleness/SSE
+  # greenwave_monitor node with the same warmup, and their staleness/SSE
   # polling budgets are similarly generous - both widened to match.
   # test_rosbag_history_download drives two full occurrences of one real fault -
   # break the range, wait for the confirmation, wait for the post-roll to finalise
@@ -353,11 +362,12 @@ if(BUILD_TESTING)
   # Two of those cycles do not fit the feature glob's 120s.
   #
   # test_triggers_restore_before_discovery keeps its entity provably absent for
-  # longer than the 60s budget a trigger subscription attempt gets, because a
-  # shorter window is one a gateway that abandons the attempt would also pass.
-  # That window plus two gateway startups and the SSE wait after it exceed the
-  # 120s the feature glob assigns, so it gets its own budget rather than have
-  # the file killed with no test name in the output.
+  # three times the resolve budget it sets (triggers.topic_resolve_timeout_sec 5,
+  # so 15 s), because a shorter window is one a gateway that abandons the attempt
+  # would also pass. It takes about 37 s when it passes. Its give-up bounds (two
+  # gateway startups of up to 60 s each, the 15 s window, the 45 s SSE wait) add
+  # up past the 120s the feature glob assigns, so it keeps its own budget: a
+  # failing run then names the test that failed instead of being killed.
   #
   # test_aggregation_time_budgets holds a peer-owned operation open for four
   # seconds twice on purpose - a budget cannot be measured against a service
@@ -390,11 +400,19 @@ if(BUILD_TESTING)
   # does - and it costs three startups plus several hundred requests, two of
   # which wait out a fault-service timeout. It does not fit the 120s the
   # feature glob assigns.
+  #
+  # test_fault_recording_ownership waits for six real recordings, each with a
+  # 2 s post-fault window and its finalize, one after another, so that no
+  # confirmation joins another scenario's recording.
   set(_MEDKIT_TEST_TIMEOUT_OVERRIDES
+    test_fault_recording_ownership 240
     test_aggregation_time_budgets 300
     test_peer_failure_reasons 300
     test_relay_peer_credential 300
     test_aggregator_fault_stream 420
+    # Two gateway starts (60 s each), two report-until-streamed loops (30 s
+    # each), a kill wait, a reconnect wait and the service wait: ~290 s worst case.
+    test_sse_fault_stream_restart 300
     test_auth_policy_contract 300
     # One gateway process per case, each waiting for its startup line or its exit.
     test_env_auth_contract 600
@@ -412,6 +430,9 @@ if(BUILD_TESTING)
     test_triggers_restore_before_discovery 300
     # Seven cases share one gateway, and their scaled give-up bounds add up past 120s.
     test_graph_leftover_nodes 300
+    # Thirteen cases, most logging for at least five seconds and then settling,
+    # after starting two gateways and a fault manager.
+    test_triggers_logs_markers 300
     # Three discovery budgets in setUpClass before the first case runs, and a
     # broken merge spends all of them. The glob default cuts that short and
     # reports a timeout with no test name, which is the one answer that says
@@ -430,7 +451,9 @@ if(BUILD_TESTING)
     test_token_semantics 300
     test_renamed_peer_entity_forwarding 300
     test_peer_stand_in_forwarding 300
-    test_grouping_forwarded_goal_routing 300)
+    test_grouping_forwarded_goal_routing 300
+    # Four fault managers start one after another, and the free-space case records 24 MiB.
+    test_retention_runtime 300)
   # Names actually matched against a discovered test_name in the two loops
   # below. Checked against _MEDKIT_TEST_TIMEOUT_OVERRIDES itself after both
   # loops finish - see the FATAL_ERROR check at the end of this block - so a

@@ -130,8 +130,11 @@ nlohmann::json ReliabilityGate::status_json() const {
   }
   const bool global_armed = graph_seen_ && (last_tick_ - graph_first_tick_) >= static_cast<uint64_t>(warmup_cycles_);
   return {{"x-medkit-watchdog",
-           {{"schema_version", "1.0.0"},
+           {{"schema_version", "1.1.0"},
             {"warmup_cycles", warmup_cycles_},
+            // The tick of the last successful update: 0 at each start, then only grows, so a
+            // client can wait for N detector cycles instead of guessing a wall-clock time.
+            {"tick", last_tick_},
             {"global_state", global_armed ? "armed" : "warming_up"},
             {"entities", std::move(entities)}}}};
 }

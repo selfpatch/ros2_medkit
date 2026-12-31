@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Make the domain-allocation scripts importable from the tests next to them."""
+"""Make the domain-allocation scripts and the test harness importable from the tests here."""
 
 import os
 import sys
@@ -21,5 +21,10 @@ SCRIPTS_DIR = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts')
 )
 
-if SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, SCRIPTS_DIR)
+PYTHON_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'python')
+)
+
+for _path in (SCRIPTS_DIR, PYTHON_DIR):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)

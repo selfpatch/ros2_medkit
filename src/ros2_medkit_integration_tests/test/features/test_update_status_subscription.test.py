@@ -27,7 +27,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -36,6 +35,7 @@ from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
     API_BASE_PATH,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
@@ -76,10 +76,7 @@ def generate_test_description():
 
     return LaunchDescription([
         gateway,
-        TimerAction(
-            period=2.0,
-            actions=demo_nodes,
-        ),
+        *demo_nodes,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -268,6 +265,7 @@ class TestUpdateStatusSubscription(GatewayTestCase):
         events = []
         stop_event = threading.Event()
         connected_event = threading.Event()
+        status_frame_event = threading.Event()
 
         def collect_sse():
             try:
@@ -285,6 +283,11 @@ class TestUpdateStatusSubscription(GatewayTestCase):
                             try:
                                 payload = json.loads(line[6:])
                                 events.append(payload)
+                                # The subscription samples the status every
+                                # interval; one update status frame is enough.
+                                if payload.get('payload', {}).get('status') in {
+                                        'pending', 'inProgress', 'completed'}:
+                                    status_frame_event.set()
                             except json.JSONDecodeError:
                                 pass
             except Exception:
@@ -313,8 +316,8 @@ class TestUpdateStatusSubscription(GatewayTestCase):
                 break
             time.sleep(0.5)
 
-        # Give a bit more time for final SSE events
-        time.sleep(2.0)
+        self.assertTrue(status_frame_event.wait(timeout=30.0 * get_time_scale()),
+                        'no update status frame arrived on the SSE stream')
         stop_event.set()
         sse_thread.join(timeout=5)
 

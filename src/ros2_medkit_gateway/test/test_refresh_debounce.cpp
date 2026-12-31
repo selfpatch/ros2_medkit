@@ -16,6 +16,11 @@
 
 #include "ros2_medkit_gateway/core/discovery/refresh_debounce.hpp"
 
+#include <chrono>
+#include <cstdint>
+#include <stdexcept>
+#include <thread>
+
 using ros2_medkit_gateway::decide_graph_refresh;
 
 // No graph event and nothing pending -> idle, no refresh, latch stays clear.
@@ -66,4 +71,91 @@ TEST(RefreshDebounce, NoEventPastWindowStaysIdle) {
   auto d = decide_graph_refresh(/*event_fired=*/false, /*currently_dirty=*/false, /*elapsed_ms=*/5000, 1000);
   EXPECT_FALSE(d.refresh);
   EXPECT_FALSE(d.dirty);
+}
+
+using ros2_medkit_gateway::RefreshTracker;
+
+// A client that sees the count grow must read the new cache: the count moves after the pass.
+TEST(RefreshTracker, CountsAPassOnlyAfterItRan) {
+  RefreshTracker tracker;
+  std::uint64_t seen_during = 99;
+  tracker.run_pass([&] {
+    seen_during = tracker.status().passes;
+  });
+  EXPECT_EQ(seen_during, 0u);
+  EXPECT_EQ(tracker.status().passes, 1u);
+}
+
+TEST(RefreshTracker, CountsAPassThatThrew) {
+  RefreshTracker tracker;
+  EXPECT_THROW(tracker.run_pass([] {
+    throw std::runtime_error("pass failed");
+  }),
+               std::runtime_error);
+  EXPECT_EQ(tracker.status().passes, 1u);
+}
+
+TEST(RefreshTracker, GraphChangeStaysPendingWhileItsPassRuns) {
+  RefreshTracker tracker;
+  bool pending_during = false;
+  tracker.run_graph_pass(
+      [&] {
+        tracker.run_pass([&] {
+          pending_during = tracker.status().pending;
+        });
+      },
+      [] {
+        return false;
+      });
+  EXPECT_TRUE(pending_during);
+  EXPECT_FALSE(tracker.status().pending);
+  EXPECT_EQ(tracker.status().passes, 1u);
+}
+
+// An event that came in during the pass waits for the next one: still pending.
+TEST(RefreshTracker, ChangeSeenDuringThePassStaysPending) {
+  RefreshTracker tracker;
+  tracker.run_graph_pass([] {},
+                         [] {
+                           return true;
+                         });
+  EXPECT_TRUE(tracker.status().pending);
+}
+
+TEST(RefreshTracker, PendingIsSetAndClearedByTheDebounceTick) {
+  RefreshTracker tracker;
+  tracker.set_pending(true);
+  EXPECT_TRUE(tracker.status().pending);
+  EXPECT_EQ(tracker.status().passes, 0u);
+  tracker.set_pending(false);
+  EXPECT_FALSE(tracker.status().pending);
+}
+
+// Each pass gets its own number: the gateway logs it, and tests wait for that line.
+TEST(RefreshTracker, RunPassReturnsTheCountItSet) {
+  RefreshTracker tracker;
+  EXPECT_EQ(tracker.run_pass([] {}), 1u);
+  EXPECT_EQ(tracker.run_pass([] {}), 2u);
+}
+
+// A waiter in another thread wakes when a pass ends, without polling.
+TEST(RefreshTracker, WaitUntilWakesWhenAPassEnds) {
+  RefreshTracker tracker;
+  std::thread pass([&] {
+    tracker.run_pass([] {});
+  });
+  const bool done = tracker.wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(30),
+                                       [](const ros2_medkit_gateway::DiscoveryRefreshStatus & s) {
+                                         return s.passes >= 1;
+                                       });
+  pass.join();
+  EXPECT_TRUE(done);
+}
+
+TEST(RefreshTracker, WaitUntilReturnsFalseAtTheDeadline) {
+  RefreshTracker tracker;
+  EXPECT_FALSE(
+      tracker.wait_until(std::chrono::steady_clock::now(), [](const ros2_medkit_gateway::DiscoveryRefreshStatus & s) {
+        return s.passes >= 1;
+      }));
 }

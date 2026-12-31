@@ -14,9 +14,12 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
 
@@ -26,27 +29,62 @@ namespace ros2_medkit_fault_manager::ros2 {
 /// the function given at construction; the node reads its capture members when it runs.
 class RosCaptureHooks : public core::CaptureHooks {
  public:
-  using CaptureFn = std::function<core::CaptureResult(const std::string &)>;
-  using CodeFn = std::function<void(const std::string &)>;
+  using CaptureFn = std::function<core::CaptureResult(const FaultId &, uint8_t)>;
+  using SeverityFn = std::function<void(const FaultId &, uint8_t)>;
+  using RecordFn = std::function<void(const FaultId &)>;
+  using ConfirmedFn = std::function<void(const FaultId &, std::chrono::steady_clock::time_point)>;
+  using ClearedLateFn =
+      std::function<void(const FaultId &, const std::vector<FaultId> &, std::chrono::steady_clock::time_point)>;
+  using HealFn = std::function<bool(const FaultId &)>;
 
-  RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared)
-    : capture_now_(std::move(capture_now)), on_prefailed_(std::move(on_prefailed)), on_cleared_(std::move(on_cleared)) {
+  RosCaptureHooks(CaptureFn capture_now, RecordFn on_prefailed, RecordFn on_cleared, ConfirmedFn on_confirmed,
+                  RecordFn on_confirm_candidate, ClearedLateFn on_cleared_late, HealFn on_healed,
+                  SeverityFn on_severity_changed)
+    : capture_now_(std::move(capture_now))
+    , on_prefailed_(std::move(on_prefailed))
+    , on_cleared_(std::move(on_cleared))
+    , on_confirmed_(std::move(on_confirmed))
+    , on_confirm_candidate_(std::move(on_confirm_candidate))
+    , on_cleared_late_(std::move(on_cleared_late))
+    , on_healed_(std::move(on_healed))
+    , on_severity_changed_(std::move(on_severity_changed)) {
   }
 
-  core::CaptureResult capture_now(const std::string & code) override {
-    return capture_now_(code);
+  core::CaptureResult capture_now(const FaultId & id, uint8_t severity) override {
+    return capture_now_(id, severity);
   }
-  void on_prefailed(const std::string & code) override {
-    on_prefailed_(code);
+  void on_severity_changed(const FaultId & id, uint8_t severity) override {
+    on_severity_changed_(id, severity);
   }
-  void on_cleared(const std::string & code) override {
-    on_cleared_(code);
+  void on_prefailed(const FaultId & id) override {
+    on_prefailed_(id);
+  }
+  void on_cleared(const FaultId & id) override {
+    on_cleared_(id);
+  }
+  void on_confirmed(const FaultId & id, std::chrono::steady_clock::time_point committed_at) override {
+    on_confirmed_(id, committed_at);
+  }
+  void on_confirm_candidate(const FaultId & id) override {
+    on_confirm_candidate_(id);
+  }
+  void on_cleared_late(const FaultId & id, const std::vector<FaultId> & auto_cleared,
+                       std::chrono::steady_clock::time_point cleared_at) override {
+    on_cleared_late_(id, auto_cleared, cleared_at);
+  }
+  bool on_healed(const FaultId & id) override {
+    return on_healed_(id);
   }
 
  private:
   CaptureFn capture_now_;
-  CodeFn on_prefailed_;
-  CodeFn on_cleared_;
+  RecordFn on_prefailed_;
+  RecordFn on_cleared_;
+  ConfirmedFn on_confirmed_;
+  RecordFn on_confirm_candidate_;
+  ClearedLateFn on_cleared_late_;
+  HealFn on_healed_;
+  SeverityFn on_severity_changed_;
 };
 
 }  // namespace ros2_medkit_fault_manager::ros2

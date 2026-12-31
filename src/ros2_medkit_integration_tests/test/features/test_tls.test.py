@@ -32,12 +32,12 @@ import tempfile
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, get_test_port
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_test_port
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.gateway_test_case import wait_for_gateway
 import urllib3
 
 # Port for HTTPS testing
@@ -182,15 +182,9 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
-    # Allow gateway time to start
-    delayed_tests = TimerAction(
-        period=3.0,
-        actions=[launch_testing.actions.ReadyToTest()]
-    )
-
     return LaunchDescription([
         gateway_node,
-        delayed_tests,
+        launch_testing.actions.ReadyToTest(),
     ])
 
 
@@ -208,6 +202,7 @@ class TestHttpsEndpoints(unittest.TestCase):
         cls.ca_file = _cert_paths['ca_file']
         # Suppress InsecureRequestWarning for self-signed cert tests
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        wait_for_gateway(f'{HTTPS_BASE_URL}{API_BASE_PATH}', verify=False)
 
     def test_https_health_endpoint_no_verify(self):
         """
@@ -302,6 +297,7 @@ class TestHttpsErrorHandling(unittest.TestCase):
         """Set up test fixtures."""
         cls.base_url = HTTPS_BASE_URL
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        wait_for_gateway(f'{HTTPS_BASE_URL}{API_BASE_PATH}', verify=False)
 
     def test_https_invalid_path_returns_404(self):
         """Test that invalid paths return 404 over HTTPS."""

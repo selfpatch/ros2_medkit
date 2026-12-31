@@ -108,7 +108,6 @@ import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import TransitionEvent
@@ -130,11 +129,13 @@ from harness import (  # noqa: E402, I100
     assert_fault_never_names,
     assert_process_exited,
     create_watchdog_test_launch,
+    poll_every_visible_node_tracked,
     poll_fault_describing,
     poll_faults,
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
     watchdog_detector_status,
+    watchdog_tick,
 )
 
 from ros2_medkit_test_utils.constants import (  # noqa: E402
@@ -402,7 +403,7 @@ def generate_test_description():
         target = _unreadable_node_action(transition_label=LATE_LABEL, advertise_services=False)
     else:
         target = _unreadable_node_action()
-    launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+    launch_description.add_action(target)
     context['target_node'] = target
     return launch_description, context
 
@@ -564,7 +565,7 @@ def _poll_tracked_count_below(port, detector_id, threshold, timeout=30.0, interv
 
     It is a graph-WIDE total, so `threshold` must count every App that will ever be admitted.
     An admission after the baseline refills the total and hides the release. Take the baseline
-    with `_poll_every_visible_node_tracked`.
+    with `poll_every_visible_node_tracked`.
 
     Returns ``True`` once the count drops, ``False`` on timeout (after printing the last value,
     which is gone once the launch tears down).
@@ -582,43 +583,6 @@ def _poll_tracked_count_below(port, detector_id, threshold, timeout=30.0, interv
     print(f'_poll_tracked_count_below({detector_id!r}, {threshold}) timed out after {timeout}s; '
           f'last status: {last_seen}')
     return False
-
-
-def _poll_every_visible_node_tracked(port, client_node, detector_id, timeout=30.0, interval=0.25):
-    """Return `detector_id`'s `tracked_count` once it tracks every visible node on the graph.
-
-    The expected set is the graph as `client_node` sees it, so a node that GET /apps does not
-    list yet still counts. Each node must be listed on GET /apps, and the count must equal the
-    number of nodes.
-
-    Returns the count, or ``None`` on timeout.
-    """
-    base = f'http://127.0.0.1:{port}{API_BASE_PATH}'
-    deadline = time.monotonic() + timeout
-    last_seen = 'nothing read yet'
-    while time.monotonic() < deadline:
-        # Hidden nodes, the gateway's helper nodes among them, are never Apps.
-        graph = {f"{namespace.rstrip('/')}/{name}"
-                 for name, namespace in client_node.get_node_names_and_namespaces()
-                 if not name.startswith('_')}
-        listed = set()
-        try:
-            response = requests.get(f'{base}/apps', timeout=5)
-            if response.status_code == 200:
-                listed = {item.get('x-medkit', {}).get('ros2', {}).get('node')
-                          for item in response.json().get('items', [])}
-        except requests.exceptions.RequestException:
-            pass
-        block = watchdog_detector_status(port, detector_id, timeout=5.0)
-        count = block.get('tracked_count') if block else None
-        last_seen = (f'graph {sorted(graph)}, unlisted {sorted(graph - listed)}, '
-                     f'tracked_count {count}')
-        if graph and graph <= listed and count == len(graph):
-            return count
-        time.sleep(interval)
-    print(f'_poll_every_visible_node_tracked({detector_id!r}) timed out after {timeout}s; '
-          f'last seen: {last_seen}')
-    return None
 
 
 def _set_bool_parameter(client_node, service_name, param_name, value, timeout=30.0):
@@ -1013,9 +977,22 @@ class TestRestartInsideWarmup(unittest.TestCase):
         # The other half of the same defect: with nothing tracked, an empty dead set reads as
         # health and the detector reports PASSED for a node that is lying dead in front of it.
         passed_at_confirmation = after.get('last_passed')
-        deadline = time.monotonic() + SILENCE_WINDOW_SEC
+        # The window ends when the detectors have run the ticks SILENCE_WINDOW_SEC stands for
+        # (50 at 200 ms), not after wall time alone: a slow runner fits fewer ticks into 10 s.
+        # 10 s stays the floor. The tick moves at the start of a tick, so +1 makes the last
+        # pass finish; the tick is read before the store, so the last check sees that pass.
+        silence_ticks = int(SILENCE_WINDOW_SEC * 1000 / TICK_INTERVAL_MS)
+        start_tick = watchdog_tick(PORT)
+        self.assertIsNotNone(start_tick, 'GET /x-medkit-watchdog carries no tick count')
+        target_tick = start_tick + silence_ticks + 1
+        tick = start_tick
+        floor = time.monotonic() + SILENCE_WINDOW_SEC
+        give_up = floor + (silence_ticks + 1) * TICK_INTERVAL_MS / 1000.0 * 3 * TIME_SCALE + 10.0
         polls = 0
-        while time.monotonic() < deadline:
+        while True:
+            read = watchdog_tick(PORT)
+            if read is not None:
+                tick = read
             record = _fault_record(PORT, FAULT_CODE_DISAPPEARED, timeout=5.0)
             self.assertIsNotNone(
                 record, f'{FAULT_CODE_DISAPPEARED} left the store {polls} poll(s) into the '
@@ -1026,8 +1003,14 @@ class TestRestartInsideWarmup(unittest.TestCase):
                 f'confirmed dead again (last_passed moved to {record.get("last_passed")!r}) - '
                 f'{PLAIN_NODE} is still gone, so that is a heal for a node nobody is watching')
             polls += 1
+            now = time.monotonic()
+            if now >= floor and tick >= target_tick:
+                break
+            self.assertLess(
+                now, give_up,
+                f'the watchdog ran only {tick - start_tick} of {silence_ticks + 1} ticks in the '
+                'no-PASSED window')
             time.sleep(0.5)
-        self.assertGreater(polls, 0, 'the no-PASSED window never actually polled the store')
 
 
 class TestProvisionalOwnershipYieldsToARealLabel(unittest.TestCase):
@@ -1081,7 +1064,7 @@ class TestProvisionalOwnershipYieldsToARealLabel(unittest.TestCase):
 
         # The baseline must count every App node_death will ever admit, so it waits until
         # every visible node on the graph is tracked.
-        tracked_before = _poll_every_visible_node_tracked(
+        tracked_before = poll_every_visible_node_tracked(
             PORT, type(self)._client_node, DETECTOR_ID_NODE_DEATH, timeout=LABEL_TIMEOUT_SEC)
         self.assertIsNotNone(
             tracked_before,

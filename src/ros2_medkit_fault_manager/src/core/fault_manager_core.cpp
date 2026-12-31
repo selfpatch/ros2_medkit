@@ -21,8 +21,12 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
-#include <unordered_set>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace ros2_medkit_fault_manager::core {
 
@@ -58,6 +62,22 @@ int64_t next_due_ns(int64_t due, int64_t now, int64_t period_ns) {
     return INT64_MAX;
   }
   return due + k * period_ns;
+}
+
+/// Name of a Fault.msg SEVERITY_* value, as the constants spell it.
+const char * severity_name(uint8_t severity) {
+  switch (severity) {
+    case fd::severity::kInfo:
+      return "INFO";
+    case fd::severity::kWarn:
+      return "WARN";
+    case fd::severity::kError:
+      return "ERROR";
+    case fd::severity::kCritical:
+      return "CRITICAL";
+    default:
+      return "UNKNOWN";
+  }
 }
 
 std::string extract_topic_name(const std::string & topic_path) {
@@ -122,12 +142,15 @@ FaultManagerCore::FaultManagerCore(FaultManagerConfig config, CoreParts parts, E
 
 ReportOutcome FaultManagerCore::report(const fd::FaultReport & report) {
   std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
   return report_locked(report);
 }
 
-ClearOutcome FaultManagerCore::clear(const std::string & code, bool skip_correlation_auto_clear) {
+ClearOutcome FaultManagerCore::clear(const std::string & code, const std::string & source_id,
+                                     bool skip_correlation_auto_clear) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return clear_locked(code, skip_correlation_auto_clear);
+  announce_queued_writes_locked();
+  return clear_locked(code, source_id, skip_correlation_auto_clear);
 }
 
 ListOutcome FaultManagerCore::list(const ListQuery & query) {
@@ -135,12 +158,12 @@ ListOutcome FaultManagerCore::list(const ListQuery & query) {
   return list_locked(query);
 }
 
-FaultDetail FaultManagerCore::get(const std::string & code) {
+FaultDetail FaultManagerCore::get(const std::string & code, const std::string & source_id) {
   std::vector<std::pair<size_t, std::string>> rosbag_paths;
   FaultDetail detail;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    detail = get_locked(code, rosbag_paths);
+    detail = get_locked(code, source_id, rosbag_paths);
   }
   // Reads metadata.yaml per recording; outside the lock so fault reports do not wait on disk.
   for (const auto & [index, path] : rosbag_paths) {
@@ -148,6 +171,107 @@ FaultDetail FaultManagerCore::get(const std::string & code) {
     entry.size_bytes = rosbag_served_bytes(path, entry.size_bytes);
   }
   return detail;
+}
+
+std::optional<FaultId> FaultManagerCore::resolve_target(const std::string & fault_code, const std::string & source_id,
+                                                        std::string & error) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return resolve_target_locked(fault_code, source_id, error);
+}
+
+std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string & fault_code,
+                                                               const std::string & source_id, std::string & error,
+                                                               bool * not_found) {
+  error.clear();
+
+  try {
+    if (!source_id.empty()) {
+      // The record the id owns, which is how a shared record (owner `*`) is addressed. Otherwise the
+      // record this source reports into, so a client that only knows a reporting source reaches the
+      // shared record of a default code.
+      // An owned record that is CLEARED is history once the code sends this source to another record
+      // (per_source was removed): the call then means the record the source reports into, if it exists.
+      FaultId id{fault_code, source_id};
+      const FaultId routed = record_id_for(fault_code, source_id);
+      if (storage_->contains(id)) {
+        if (routed == id || !storage_->contains(routed)) {
+          return id;
+        }
+        const auto owned = storage_->get_fault(id);
+        if (owned && owned->status != fd::fault_status::kCleared) {
+          return id;
+        }
+      }
+      id = routed;
+      if (!storage_->contains(id)) {
+        error = "Fault not found: " + fault_code + " (source " + source_id + ")";
+        if (not_found) {
+          *not_found = true;
+        }
+        return std::nullopt;
+      }
+      return id;
+    }
+
+    // Unscoped. One record: the call means that record. Several: refuse rather than
+    // pick, because acting on an arbitrary record is the failure the per-source choice
+    // exists to avoid, and the caller cannot tell which one it got.
+    const auto candidates = storage_->get_ids_by_code(fault_code);
+    if (candidates.empty()) {
+      error = "Fault not found: " + fault_code;
+      if (not_found) {
+        *not_found = true;
+      }
+      return std::nullopt;
+    }
+    if (candidates.size() > 1) {
+      // A cleared record is history, not a second target: with one active record the call means that one,
+      // even when it is left from an earlier configuration of the code (the startup check names those).
+      std::vector<FaultId> active;
+      for (const auto & candidate : candidates) {
+        const auto record = storage_->get_fault(candidate);
+        if (record && record->status != fd::fault_status::kCleared) {
+          active.push_back(candidate);
+        }
+      }
+      if (active.size() == 1) {
+        return active.front();
+      }
+      // Several active records, or none: a code configured shared means its shared record, if it has one.
+      const bool configured_shared = !(fault_code_resolver_ && fault_code_resolver_->per_source(fault_code));
+      if (configured_shared) {
+        const auto & pool = active.empty() ? candidates : active;
+        for (const auto & candidate : pool) {
+          if (candidate.owner == kSharedOwner) {
+            return candidate;
+          }
+        }
+      }
+      const auto & listed = active.empty() ? candidates : active;
+      std::string owners;
+      for (const auto & candidate : listed) {
+        if (!owners.empty()) {
+          owners += ", ";
+        }
+        owners += candidate.owner;
+      }
+      error = "ambiguous: " + fault_code + " has " + std::to_string(listed.size()) + " records, owned by (" + owners +
+              "). Set source_id to pick one.";
+      return std::nullopt;
+    }
+    return candidates.front();
+  } catch (const FaultStorage::IgnorableConnectionException & e) {
+    logf(log_, LogLevel::kWarn, config_.logger_name, "Failed to connect with the fault storage server: %s", e.what());
+    error = storage_unavailable(e);
+    return std::nullopt;
+  }
+}
+
+FaultId FaultManagerCore::record_id_for(const std::string & fault_code, const std::string & source_id) const {
+  if (fault_code_resolver_ && fault_code_resolver_->per_source(fault_code)) {
+    return FaultId{fault_code, source_id};
+  }
+  return FaultId{fault_code, kSharedOwner};
 }
 
 std::vector<fd::FaultRecord> FaultManagerCore::list_for_entity(const std::string & entity_id) {
@@ -161,14 +285,61 @@ std::vector<fd::FaultRecord> FaultManagerCore::list_for_entity(const std::string
   return result;
 }
 
-void FaultManagerCore::record_transition(const char * transition, const fd::FaultRecord & fault,
+void FaultManagerCore::record_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
                                          const std::string & source_id, int64_t occurred_at_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
-  audit_transition(transition, fault, source_id, occurred_at_ns);
+  audit_transition(transition, fault, id, source_id, occurred_at_ns);
+}
+
+void FaultManagerCore::record_rosbag_deleted(const std::string & recording_id, const std::vector<FaultId> & records,
+                                             int64_t occurred_at_ns) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!audit_ || !audit_records(kTransitionRosbagDeleted)) {
+    return;
+  }
+  std::vector<AuditEvent> events;
+  events.reserve(records.size());
+  for (const auto & id : records) {
+    const auto fault = storage_->get_fault(id);
+    if (!fault) {
+      throw std::runtime_error("fault '" + id.fault_code + "' (owner " + id.owner + ") is not stored");
+    }
+    AuditEvent event;
+    event.fault_code = id.fault_code;
+    event.owner = id.owner == kSharedOwner ? std::string() : id.owner;
+    event.transition = kTransitionRosbagDeleted;
+    event.severity = fault->severity;
+    event.status = fault->status;
+    event.source_id = "delete_rosbag";
+    event.description = "rosbag " + recording_id + " deleted";
+    event.occurred_at_ns = occurred_at_ns;
+    events.push_back(std::move(event));
+  }
+
+  try {
+    audit_->append_all(events);
+  } catch (const std::exception & e) {
+    audit_dropped_writes_.fetch_add(events.size(), std::memory_order_relaxed);
+    audit_healthy_.store(false, std::memory_order_relaxed);
+    logf(log_, LogLevel::kError, config_.logger_name,
+         "Failed to append the rosbag_deleted audit records of recording '%s': %s [audit dropped_writes=%" PRIu64 "]",
+         recording_id.c_str(), e.what(), audit_dropped_writes_.load(std::memory_order_relaxed));
+    if (audit_fail_closed_) {
+      throw;
+    }
+  }
+}
+
+void FaultManagerCore::run_status_action(const FaultId & id, const std::function<bool()> & action) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (action()) {
+    last_capture_times_.erase(id);
+  }
 }
 
 void FaultManagerCore::tick(int64_t wall_now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
   const int64_t auto_confirm_period_ns = seconds_to_ns(kAutoConfirmPeriodSec);
   const int64_t cleanup_period_ns = seconds_to_ns(config_.correlation_cleanup_interval_sec);
 
@@ -188,8 +359,27 @@ void FaultManagerCore::tick(int64_t wall_now_ns) {
   if (correlation_ && job_is_due(wall_now_ns, cleanup_due_ns_, cleanup_period_ns)) {
     cleanup_due_ns_ = next_due_ns(cleanup_due_ns_, wall_now_ns, cleanup_period_ns);
     cleanup_runs_.fetch_add(1, std::memory_order_relaxed);
-    correlation_->cleanup_expired();
+    // A queued write keeps the windows that were open at its commit.
+    auto keep_from = std::chrono::steady_clock::now();
+    if (!queued_writes_.empty()) {
+      const auto & front = queued_writes_.front();
+      keep_from = std::min(keep_from, std::holds_alternative<CommittedReport>(front)
+                                          ? std::get<CommittedReport>(front).committed_at_steady
+                                          : std::get<InDoubtClear>(front).cleared_at_steady);
+    }
+    correlation_->cleanup_expired(keep_from);
   }
+}
+
+bool FaultManagerCore::announce_queued_writes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
+  return !queued_writes_.empty();
+}
+
+bool FaultManagerCore::has_queued_writes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !queued_writes_.empty();
 }
 
 void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
@@ -198,40 +388,59 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  std::vector<std::string> confirmed;
+  std::vector<FaultId> confirmed;
   try {
     confirmed = storage_->check_time_based_confirmation(wall_now_ns);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     return;
   }
-  if (confirmed.empty()) {
-    return;
+  // Committed: each one is announced in this run, or in a later one when its read fails.
+  const auto committed_at = std::chrono::steady_clock::now();
+  for (auto & id : confirmed) {
+    hooks_.on_confirmed(id, committed_at);
+    unannounced_confirmations_.emplace_back(std::move(id), wall_now_ns);
   }
-  // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
-  for (const auto & fault_code : confirmed) {
+  size_t announced = 0;
+  while (!unannounced_confirmations_.empty()) {
     std::optional<fd::FaultRecord> fault;
     try {
-      fault = storage_->get_fault(fault_code);
+      fault = storage_->get_fault(unannounced_confirmations_.front().first);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       connection_lost(e);
-      return;
+      break;
     }
+    const auto [id, confirmed_at_ns] = std::move(unannounced_confirmations_.front());
+    unannounced_confirmations_.pop_front();
     if (!fault) {
       continue;
     }
-    audit_transition(kTransitionConfirmed, *fault, "auto_confirm_timer", wall_now_ns);
+    // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
+    // The record is of the confirmation, also when the fault changed before this read.
+    fd::FaultRecord confirmation = *fault;
+    confirmation.status = fd::fault_status::kConfirmed;
+    audit_transition(kTransitionConfirmed, confirmation, id, kAuditSourceAutoConfirm, confirmed_at_ns);
+    // A clear, a heal or a newer confirmation since the commit changes the status or confirmed_at_ns.
+    if (fault->status != fd::fault_status::kConfirmed || fault->confirmed_at_ns != confirmed_at_ns) {
+      logf(log_, LogLevel::kInfo, logger,
+           "Time-based confirmation of '%s' (owner %s) audited, not announced: the record changed after it was stored",
+           id.fault_code.c_str(), id.owner.c_str());
+      continue;
+    }
     // Same rules as the report path: a symptom muted by a root cause is not announced, and the
     // capture is not gated by muting.
-    if (!correlation_ || !correlation_->is_muted(fault_code)) {
-      publish_event(fd::fault_event_type::kConfirmed, *fault);
+    if (!correlation_ || !correlation_->is_muted(id)) {
+      publish_event(fd::fault_event_type::kConfirmed, *fault, clock_.now_ns());
     }
-    capture_on_confirm(fault_code);
+    capture_on_confirm(id, fault->severity);
+    ++announced;
   }
-  logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", confirmed.size());
+  if (announced > 0) {
+    logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", announced);
+  }
 }
 
-void FaultManagerCore::capture_on_confirm(const std::string & code) {
+void FaultManagerCore::capture_on_confirm(const FaultId & id, uint8_t severity) {
   const double cooldown_sec = config_.snapshots_recapture_cooldown_sec;
   const bool cooldown_enabled = cooldown_sec > 0.0;
   const auto cooldown = std::chrono::duration<double>(cooldown_sec);
@@ -246,23 +455,28 @@ void FaultManagerCore::capture_on_confirm(const std::string & code) {
         ++it;
       }
     }
-    if (last_capture_times_.find(code) != last_capture_times_.end()) {
-      logf(log_, LogLevel::kDebug, config_.logger_name, "Skipping capture for '%s' - cooldown active", code.c_str());
+    if (last_capture_times_.find(id) != last_capture_times_.end()) {
+      logf(log_, LogLevel::kDebug, config_.logger_name, "Skipping capture for '%s' (source %s) - cooldown active",
+           id.fault_code.c_str(), id.owner.c_str());
       return;
     }
   }
 
-  const CaptureResult outcome = hooks_.capture_now(code);
+  const CaptureResult outcome = hooks_.capture_now(id, severity);
   if (!cooldown_enabled) {
     return;
   }
   switch (outcome.result) {
     case CaptureEnqueue::kAccepted:
-      last_capture_times_[code] = now;
+      last_capture_times_[id] = now;
       break;
     case CaptureEnqueue::kEvictedOldest:
-      last_capture_times_[code] = now;
-      last_capture_times_.erase(outcome.evicted_code);  // keeps the evicted fault retriable
+      last_capture_times_[id] = now;
+      // Keeps the evicted record retriable, and every record that joined its capture.
+      last_capture_times_.erase(outcome.evicted_id);
+      for (const auto & joined : outcome.evicted_joined) {
+        last_capture_times_.erase(joined);
+      }
       break;
     case CaptureEnqueue::kDroppedNewest:  // not recorded: a later re-confirmation may still capture
     case CaptureEnqueue::kShuttingDown:
@@ -318,19 +532,26 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     return reject("source_id cannot be empty");
   }
 
+  if (report.source_id == kSharedOwner) {
+    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: source_id '%s' is reserved", kSharedOwner);
+    return reject(std::string("source_id '") + kSharedOwner + "' is reserved");
+  }
+
   const auto connection_lost = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  // Get status before update (if fault exists)
+  // The record this report goes into: the source's own for a per_source code, else the code's shared one.
+  const FaultId id = record_id_for(report.fault_code, report.source_id);
+
+  // Get status before update (if the record exists)
   std::optional<fd::FaultRecord> fault_before;
   try {
-    fault_before = storage_->get_fault(report.fault_code);
+    fault_before = storage_->get_fault(id);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     return outcome;
   }
-  std::string status_before = fault_before ? fault_before->status : "";
 
   // Resolve the debounce config: global, then the entity override matching
   // source_id, then the fault code's own override.
@@ -339,34 +560,93 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
   const int64_t event_time_ns = clock_.now_ns();
   bool is_new = false;
   try {
-    is_new = storage_->report_fault_event(report.fault_code, report.kind, report.severity, report.description,
-                                          report.source_id, event_time_ns, resolved_config);
+    is_new = storage_->report_fault_event(id, report.kind, report.severity, report.description, report.source_id,
+                                          event_time_ns, resolved_config);
+  } catch (const FaultStorage::CommitInDoubtException & e) {
+    // Answered as not accepted. A later read shows whether it was stored, and then announces it.
+    logf(log_, LogLevel::kWarn, logger,
+         "ReportFault of '%s' may be stored, the commit outcome is unknown; a later read decides: %s",
+         report.fault_code.c_str(), e.what());
+    if (failed && !(fault_before && fault_before->status == fd::fault_status::kConfirmed)) {
+      hooks_.on_confirm_candidate(id);
+    }
+    // A stored FAILED is a new occurrence exactly when no fault, or a CLEARED one, was there before.
+    const bool new_if_stored = failed && (!fault_before || fault_before->status == fd::fault_status::kCleared);
+    queued_writes_.emplace_back(CommittedReport{report, resolved_config, std::move(fault_before), new_if_stored,
+                                                event_time_ns, std::chrono::steady_clock::now(), false, id});
+    return outcome;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     return outcome;
   }
+  const auto committed_at_steady = std::chrono::steady_clock::now();
 
   outcome.accepted = true;
-
-  // Get updated fault state to publish event
-  std::optional<fd::FaultRecord> fault_after;
-  try {
-    fault_after = storage_->get_fault(report.fault_code);
-  } catch (const FaultStorage::IgnorableConnectionException & e) {
-    connection_lost(e);
-    return outcome;
+  if (failed) {
+    if (is_new) {
+      logf(log_, LogLevel::kInfo, logger, "New fault reported: %s (severity=%d, source=%s)", report.fault_code.c_str(),
+           report.severity, report.source_id.c_str());
+    } else {
+      logf(log_, LogLevel::kDebug, logger, "Fault updated: %s (source=%s)", report.fault_code.c_str(),
+           report.source_id.c_str());
+    }
+  } else {
+    logf(log_, LogLevel::kDebug, logger, "PASSED event for fault: %s (source=%s)", report.fault_code.c_str(),
+         report.source_id.c_str());
   }
 
-  if (fault_after) {
-    // Only for codes the store holds: a PASSED for an unknown code writes nothing, so it must
-    // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
-    warn_on_conflicting_debounce_policy(report.fault_code, report.source_id, resolved_config);
+  // Only a per-source record confirms on its stored severity, so only there a report of another severity needs
+  // explaining.
+  if (fault_before && failed && id.owner != kSharedOwner && report.severity != fault_before->severity) {
+    warn_severity_mismatch(report, fault_before->severity);
+  }
 
-    // Process through correlation engine (if enabled). Only FAILED events correlate.
+  const bool confirm_candidate = failed && !(fault_before && fault_before->status == fd::fault_status::kConfirmed);
+  // Committed: announced from the read below, or from a later read when this one fails.
+  CommittedReport committed{
+      report, resolved_config, std::move(fault_before), is_new, event_time_ns, committed_at_steady, true, id};
+  std::optional<fd::FaultRecord> fault_after;
+  try {
+    fault_after = storage_->get_fault(id);
+  } catch (const std::exception & e) {
+    logf(log_, LogLevel::kWarn, logger, "ReportFault of '%s' is stored, its read failed; a later read announces it: %s",
+         report.fault_code.c_str(), e.what());
+    if (confirm_candidate) {
+      hooks_.on_confirm_candidate(id);
+    }
+    queued_writes_.emplace_back(std::move(committed));
+    return outcome;
+  }
+  if (fault_after) {
+    announce_report(committed, &*fault_after);
+  }
+  return outcome;
+}
+
+void FaultManagerCore::announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after) {
+  const std::string & logger = config_.logger_name;
+  const fd::FaultReport & report = committed.report;
+  const bool failed = report.kind == fd::ReportKind::kFailed;
+  const bool is_new = committed.is_new;
+  const FaultId & id = committed.id;
+  const std::string status_before = committed.before ? committed.before->status : "";
+  const DebounceConfig & resolved_config = committed.config;
+  const int64_t event_time_ns = committed.committed_at_ns;
+  const auto publish = [&](const char * event_type) {
+    publish_event(event_type, *fault_after, event_time_ns);
+  };
+
+  if (fault_after) {
+    // Only for records the store holds: a PASSED for an unknown record writes nothing, so it must
+    // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
+    warn_on_conflicting_debounce_policy(id, report.source_id, resolved_config);
+
+    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit. A FAILED
+    // that leaves the record HEALED (hysteresis) is not an active fault yet, so it neither mutes nor roots.
     bool should_mute = false;
-    if (correlation_ && failed) {
-      auto correlation_result =
-          correlation_->process_fault(report.fault_code, correlation::severity_to_string(report.severity));
+    if (correlation_ && failed && fault_after->status != fd::fault_status::kHealed) {
+      auto correlation_result = correlation_->process_fault(id, correlation::severity_to_string(report.severity),
+                                                            committed.committed_at_steady);
 
       should_mute = correlation_result.should_mute;
 
@@ -381,11 +661,16 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
         logf(log_, LogLevel::kDebug, logger, "Fault %s added to cluster %s", report.fault_code.c_str(),
              correlation_result.cluster_id.c_str());
         // Log retroactively muted faults when cluster becomes active
-        if (!correlation_result.retroactive_mute_codes.empty()) {
+        if (!correlation_result.retroactive_mute_ids.empty()) {
           logf(log_, LogLevel::kDebug, logger, "Cluster %s activated: retroactively muting %zu faults",
-               correlation_result.cluster_id.c_str(), correlation_result.retroactive_mute_codes.size());
+               correlation_result.cluster_id.c_str(), correlation_result.retroactive_mute_ids.size());
         }
       }
+    }
+    // The listing hides every record the engine holds muted, so the events follow the same
+    // state: a muted symptom reported again after its root's window publishes nothing either.
+    if (correlation_ && failed && !should_mute) {
+      should_mute = correlation_->is_muted(id);
     }
 
     // Determine event type based on status transition
@@ -393,21 +678,21 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     if (is_new && fault_after->status == fd::fault_status::kConfirmed) {
       // New fault immediately confirmed (e.g., CRITICAL severity or threshold=-1)
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kConfirmed, *fault_after);
+        publish(fd::fault_event_type::kConfirmed);
       }
       just_confirmed = true;
     } else if (!is_new && status_before != fd::fault_status::kConfirmed &&
                fault_after->status == fd::fault_status::kConfirmed) {
       // Existing fault transitioned to CONFIRMED
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kConfirmed, *fault_after);
+        publish(fd::fault_event_type::kConfirmed);
       }
       just_confirmed = true;
     } else if (!is_new && fault_after->status == fd::fault_status::kConfirmed) {
-      // Fault was already CONFIRMED, data updated (last_occurred, severity, sources).
-      // Not occurrence_count: a re-report inside one occurrence does not touch it.
+      // Record was already CONFIRMED, data updated (last_occurred, severity, reporting_sources). Not
+      // occurrence_count: a re-report inside one occurrence does not touch it.
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kUpdated, *fault_after);
+        publish(fd::fault_event_type::kUpdated);
       }
     }
     // Note: PREFAILED/PREPASSED status changes don't emit events (debounce in progress)
@@ -422,25 +707,47 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     // showing a fault that is over. The cleared event type is reused so existing
     // consumers act on it; the payload's status = HEALED distinguishes auto-heal from
     // an acknowledged clear.
+    //
+    // A healed record ends its relations as a cleared one does: the symptoms of a rule with
+    // auto_clear_with_root are cleared with it (one level, as a ClearFault cascades) and the end event
+    // lists them; the other symptoms are unmuted and keep their status.
     if (just_healed) {
-      publish_event(fd::fault_event_type::kCleared, *fault_after);
+      std::vector<std::string> healed_symptoms;
+      if (correlation_) {
+        const std::vector<FaultId> symptoms = correlation_->process_clear(id).auto_cleared_symptoms;
+        const std::string symptom_error =
+            clear_symptoms(id, symptoms, kAuditSourceCorrelationAutoClear, healed_symptoms, nullptr);
+        if (!symptom_error.empty()) {
+          logf(log_, LogLevel::kWarn, logger, "Heal of '%s' cleared %zu of %zu symptoms: %s", id.fault_code.c_str(),
+               healed_symptoms.size(), symptoms.size(), symptom_error.c_str());
+        }
+      }
+      publish_event(fd::fault_event_type::kCleared, *fault_after, event_time_ns, healed_symptoms);
     }
 
     // Append tamper-evident audit records for the transitions that just happened.
     // Recorded regardless of correlation muting: muting affects display, not the
     // fact that the state transition occurred.
     if (is_new) {
-      audit_transition(kTransitionOccurred, *fault_after, report.source_id, event_time_ns);
+      audit_transition(kTransitionOccurred, *fault_after, id, report.source_id, event_time_ns);
     }
     if (just_confirmed) {
-      audit_transition(kTransitionConfirmed, *fault_after, report.source_id, event_time_ns);
+      audit_transition(kTransitionConfirmed, *fault_after, id, report.source_id, event_time_ns);
     }
     if (just_healed) {
-      audit_transition(kTransitionHealed, *fault_after, "auto_heal", event_time_ns);
+      audit_transition(kTransitionHealed, *fault_after, id, kAuditSourceAutoHeal, event_time_ns);
     }
 
+    if (committed.before && committed.before->severity != fault_after->severity) {
+      hooks_.on_severity_changed(id, fault_after->severity);
+    }
     if (just_confirmed) {
-      capture_on_confirm(report.fault_code);
+      hooks_.on_confirmed(id, committed.committed_at_steady);
+      capture_on_confirm(id, fault_after->severity);
+    }
+    // A heal that deletes the recordings lifts the cooldown as a clear does, or the next episode records nothing.
+    if (just_healed && hooks_.on_healed(id)) {
+      last_capture_times_.erase(id);
     }
 
     // PREFAILED starts the lazy_start rosbag capture
@@ -448,26 +755,137 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
                           (!is_new && status_before != fd::fault_status::kPrefailed &&
                            fault_after->status == fd::fault_status::kPrefailed);
     if (just_prefailed) {
-      hooks_.on_prefailed(report.fault_code);
+      hooks_.on_prefailed(id);
     }
   }
-
-  if (failed) {
-    if (is_new) {
-      logf(log_, LogLevel::kInfo, logger, "New fault reported: %s (severity=%d, source=%s)", report.fault_code.c_str(),
-           report.severity, report.source_id.c_str());
-    } else {
-      logf(log_, LogLevel::kDebug, logger, "Fault updated: %s (source=%s)", report.fault_code.c_str(),
-           report.source_id.c_str());
-    }
-  } else {
-    logf(log_, LogLevel::kDebug, logger, "PASSED event for fault: %s (source=%s)", report.fault_code.c_str(),
-         report.source_id.c_str());
-  }
-  return outcome;
 }
 
-ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_correlation_auto_clear) {
+void FaultManagerCore::announce_queued_writes_locked() {
+  const std::string & logger = config_.logger_name;
+  const auto read_failed = [&](const std::exception & e) {
+    const LogLevel level = queue_waiting_ ? LogLevel::kDebug : LogLevel::kWarn;
+    logf(log_, level, logger, "%zu queued write(s) not announced yet, the read failed: %s", queued_writes_.size(),
+         e.what());
+    queue_waiting_ = true;
+  };
+  while (!queued_writes_.empty()) {
+    if (auto * queued = std::get_if<CommittedReport>(&queued_writes_.front())) {
+      std::optional<fd::FaultRecord> fault;
+      try {
+        fault = storage_->get_fault(queued->id);
+      } catch (const std::exception & e) {
+        read_failed(e);
+        return;
+      }
+      const CommittedReport committed = std::move(*queued);
+      queued_writes_.pop_front();
+      decide_report(committed, fault);
+      continue;
+    }
+    auto & queued = std::get<InDoubtClear>(queued_writes_.front());
+    auto status = FaultStorage::CommitStatus::kUnknown;
+    std::string unknown_reason = "the storage cannot tell whether it was committed";
+    if (queued.transaction_id) {
+      try {
+        status = storage_->commit_status(*queued.transaction_id);
+      } catch (const FaultStorage::IgnorableConnectionException & e) {
+        read_failed(e);
+        return;
+      } catch (const std::exception & e) {
+        unknown_reason = std::string("asking whether it was committed failed: ") + e.what();
+      }
+    }
+    const InDoubtClear clear = std::move(queued);
+    queued_writes_.pop_front();
+    if (status == FaultStorage::CommitStatus::kNotCommitted) {
+      logf(log_, LogLevel::kInfo, logger, "ClearFault of '%s' (owner %s) is not announced: it was not committed",
+           clear.id.fault_code.c_str(), clear.id.owner.c_str());
+      continue;
+    }
+    if (status == FaultStorage::CommitStatus::kUnknown) {
+      logf(log_, LogLevel::kWarn, logger, "ClearFault of '%s' (owner %s) is not announced: %s",
+           clear.id.fault_code.c_str(), clear.id.owner.c_str(), unknown_reason.c_str());
+      continue;
+    }
+    // A cleared record ends its relations whatever the flag says; the flag only skips the cascade.
+    std::vector<FaultId> symptoms;
+    if (correlation_) {
+      auto clear_result = correlation_->process_clear(clear.id);
+      if (!clear.skip_correlation_auto_clear) {
+        symptoms = std::move(clear_result.auto_cleared_symptoms);
+      }
+    }
+    ClearOutcome outcome;
+    outcome.success = true;
+    std::vector<FaultId> auto_cleared;
+    announce_clear(clear.id, clear.before, symptoms, clear.cleared_at_ns, true, outcome, &auto_cleared,
+                   clear.symptom ? kAuditSourceCorrelationAutoClear : kAuditSourceClearService);
+    if (outcome.success) {
+      hooks_.on_cleared_late(clear.id, auto_cleared, clear.cleared_at_steady);
+    }
+  }
+  if (queue_waiting_) {
+    logf(log_, LogLevel::kInfo, logger, "The write queue is empty again");
+    queue_waiting_ = false;
+  }
+}
+
+void FaultManagerCore::decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault) {
+  if (!committed.known_stored && !(fault && shows_commit(committed, *fault))) {
+    logf(log_, LogLevel::kInfo, config_.logger_name,
+         "ReportFault of '%s' is not announced: the read does not show its commit",
+         committed.report.fault_code.c_str());
+    return;
+  }
+  if (!fault) {
+    return;
+  }
+  if (still_as_committed(committed, *fault)) {
+    announce_report(committed, &*fault);
+    return;
+  }
+  // A later write changed the fault: audit what the read still proves, announce nothing.
+  fd::FaultRecord record = *fault;
+  const bool confirmed =
+      committed.report.kind == fd::ReportKind::kFailed && fault->confirmed_at_ns == committed.committed_at_ns;
+  if (committed.is_new) {
+    record.status = confirmed ? fd::fault_status::kConfirmed : fd::fault_status::kPrefailed;
+    audit_transition(kTransitionOccurred, record, committed.id, committed.report.source_id, committed.committed_at_ns);
+  }
+  if (confirmed) {
+    record.status = fd::fault_status::kConfirmed;
+    audit_transition(kTransitionConfirmed, record, committed.id, committed.report.source_id, committed.committed_at_ns);
+  }
+  logf(log_, LogLevel::kInfo, config_.logger_name,
+       "ReportFault of '%s' audited, not announced: the fault changed after it was stored",
+       committed.report.fault_code.c_str());
+}
+
+bool FaultManagerCore::still_as_committed(const CommittedReport & committed, const fd::FaultRecord & fault) {
+  if (fault.status == fd::fault_status::kCleared) {
+    return false;  // no report leaves a fault CLEARED: a clear came after
+  }
+  const fd::FaultRecord none;
+  const fd::FaultRecord & before = committed.before ? *committed.before : none;
+  const int64_t at = committed.committed_at_ns;
+  if (committed.report.kind == fd::ReportKind::kFailed) {
+    // A FAILED sets last_occurred_ns, and confirmed_at_ns when it confirms. It leaves last_passed_ns.
+    return fault.last_occurred_ns == at && fault.last_passed_ns == before.last_passed_ns &&
+           (fault.confirmed_at_ns == before.confirmed_at_ns || fault.confirmed_at_ns == at);
+  }
+  // A PASSED sets last_passed_ns only. The time-based confirmation sets confirmed_at_ns.
+  return fault.last_passed_ns == at && fault.last_occurred_ns == before.last_occurred_ns &&
+         fault.confirmed_at_ns == before.confirmed_at_ns;
+}
+
+bool FaultManagerCore::shows_commit(const CommittedReport & committed, const fd::FaultRecord & fault) {
+  // The report's own time, which no other write stores: a FAILED sets last_occurred_ns, a PASSED last_passed_ns.
+  return committed.report.kind == fd::ReportKind::kFailed ? fault.last_occurred_ns == committed.committed_at_ns
+                                                          : fault.last_passed_ns == committed.committed_at_ns;
+}
+
+ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std::string & source_id,
+                                            bool skip_correlation_auto_clear) {
   const std::string & logger = config_.logger_name;
   ClearOutcome outcome;
 
@@ -477,70 +895,150 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
     return outcome;
   }
 
+  // Which record. Resolved before anything changes, so an ambiguous unscoped call
+  // clears nothing at all rather than one arbitrary owner's record.
+  std::string resolve_error;
+  const auto target = resolve_target_locked(code, source_id, resolve_error, &outcome.not_found);
+  if (!target) {
+    outcome.message = resolve_error;
+    if (outcome.not_found) {
+      logf(log_, LogLevel::kWarn, logger, "Attempted to clear non-existent fault: %s", code.c_str());
+    } else {
+      logf(log_, LogLevel::kWarn, logger, "ClearFault rejected: %s", resolve_error.c_str());
+    }
+    return outcome;
+  }
+  const FaultId & id = *target;
+
   const auto connection_lost = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  // Storage first: a clear that the storage refuses must not change the correlation state.
+  // Storage first: a clear that the storage refuses must not change the correlation state. The fault is read
+  // before the commit: a committed clear never depends on a later read for its event and audit record.
+  std::optional<fd::FaultRecord> fault;
   bool cleared = false;
   try {
-    cleared = storage_->clear_fault(code);
+    fault = storage_->get_fault(id);
+    cleared = storage_->clear_fault(id);
+  } catch (const FaultStorage::CommitInDoubtException & e) {
+    // Answered as failed. FaultStorage::commit_status() decides later whether it is announced.
+    logf(log_, LogLevel::kWarn, logger,
+         "ClearFault of '%s' may be stored, the commit outcome is unknown; the storage decides later: %s", code.c_str(),
+         e.what());
+    outcome.message = storage_unavailable(e);
+    if (fault) {
+      queued_writes_.emplace_back(InDoubtClear{id, skip_correlation_auto_clear, e.transaction_id(), std::move(fault),
+                                               clock_.now_ns(), std::chrono::steady_clock::now()});
+    }
+    return outcome;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     outcome.message = storage_unavailable(e);
     return outcome;
   }
 
-  // Then the correlation engine (to get the auto-clear list).
+  // Then the correlation engine. A cleared record ends its relations whatever the flag says: its muted
+  // symptoms are unmuted and it stops muting later reports. Symptoms come back as the exact records the
+  // root cause muted.
   // `skip_correlation_auto_clear` lets the caller opt out of cascade-clearing
-  // correlated symptom fault codes. Per-entity DELETE routes set it to true
+  // correlated symptom faults. Per-entity DELETE routes set it to true
   // so they cannot reach across entity boundaries via the correlation graph.
-  std::vector<std::string> auto_cleared_codes;
-  if (correlation_ && !skip_correlation_auto_clear) {
-    auto clear_result = correlation_->process_clear(code);
-    auto_cleared_codes = clear_result.auto_cleared_codes;
+  std::vector<FaultId> symptoms;
+  if (correlation_) {
+    auto clear_result = correlation_->process_clear(id);
+    if (!skip_correlation_auto_clear) {
+      symptoms = std::move(clear_result.auto_cleared_symptoms);
+    }
   }
 
   outcome.success = cleared;
   if (!cleared) {
+    outcome.not_found = true;
     outcome.message = "Fault not found: " + code;
     logf(log_, LogLevel::kWarn, logger, "Attempted to clear non-existent fault: %s", code.c_str());
     return outcome;
   }
 
-  // Evict cooldown tracking for the cleared fault and the auto-cleared symptoms
-  last_capture_times_.erase(code);
-  for (const auto & symptom_code : auto_cleared_codes) {
-    last_capture_times_.erase(symptom_code);
-  }
+  announce_clear(id, fault, symptoms, 0, false, outcome, nullptr, kAuditSourceClearService);
+  return outcome;
+}
 
-  // Auto-clear correlated symptoms
-  for (const auto & symptom_code : auto_cleared_codes) {
+std::string FaultManagerCore::clear_symptoms(const FaultId & root, const std::vector<FaultId> & symptoms,
+                                             const char * audit_source, std::vector<std::string> & cleared_codes,
+                                             std::vector<FaultId> * cleared_ids) {
+  const std::string & logger = config_.logger_name;
+  std::string symptom_error;
+  for (const auto & symptom_id : symptoms) {
+    const std::string & symptom_code = symptom_id.fault_code;
+    last_capture_times_.erase(symptom_id);
+    std::optional<fd::FaultRecord> symptom;
     try {
-      storage_->clear_fault(symptom_code);
-    } catch (const FaultStorage::IgnorableConnectionException & e) {
-      connection_lost(e);
-      outcome.message = storage_unavailable(e);
-      return outcome;
-    }
-    if (audit_) {
-      std::optional<fd::FaultRecord> symptom;
-      try {
-        symptom = storage_->get_fault(symptom_code);
-      } catch (const FaultStorage::IgnorableConnectionException & e) {
-        connection_lost(e);
-        outcome.message = storage_unavailable(e);
-        return outcome;
+      symptom = storage_->get_fault(symptom_id);
+      if (!symptom) {
+        continue;  // No such record: nothing cleared, so nothing to list.
       }
+      storage_->clear_fault(symptom_id);
+    } catch (const FaultStorage::CommitInDoubtException & e) {
+      logf(log_, LogLevel::kWarn, logger,
+           "Auto-clear of symptom '%s' may be stored, the commit outcome is unknown; the storage decides later: %s",
+           symptom_code.c_str(), e.what());
+      symptom_error = storage_unavailable(e);
       if (symptom) {
-        audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
+        queued_writes_.emplace_back(InDoubtClear{symptom_id, true, e.transaction_id(), std::move(symptom),
+                                                 clock_.now_ns(), std::chrono::steady_clock::now(), true});
       }
+      break;
+    } catch (const FaultStorage::IgnorableConnectionException & e) {
+      logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
+      symptom_error = storage_unavailable(e);
+      break;
+    } catch (const std::exception & e) {
+      logf(log_, LogLevel::kError, logger, "Auto-clear of symptom '%s' of '%s' failed: %s", symptom_code.c_str(),
+           root.fault_code.c_str(), e.what());
+      symptom_error = storage_unavailable(e);
+      break;
+    }
+    // The cascade goes one level: a cleared symptom that was itself a root releases its own symptoms.
+    if (correlation_) {
+      correlation_->process_clear(symptom_id);
+    }
+    if (symptom) {
+      symptom->status = fd::fault_status::kCleared;
+      audit_transition(kTransitionCleared, *symptom, symptom_id, audit_source, clock_.now_ns());
     }
     logf(log_, LogLevel::kDebug, logger, "Auto-cleared symptom: %s (root cause: %s)", symptom_code.c_str(),
-         code.c_str());
-    // Also cleanup rosbag for auto-cleared faults
-    hooks_.on_cleared(symptom_code);
+         root.fault_code.c_str());
+    // Also cleanup rosbag for auto-cleared records
+    hooks_.on_cleared(symptom_id);
+    cleared_codes.push_back(symptom_code);
+    if (cleared_ids) {
+      cleared_ids->push_back(symptom_id);
+    }
   }
+
+  return symptom_error;
+}
+
+void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
+                                      const std::vector<FaultId> & symptoms, int64_t cleared_at_ns, bool late,
+                                      ClearOutcome & outcome, std::vector<FaultId> * auto_cleared,
+                                      const char * audit_source) {
+  const std::string & logger = config_.logger_name;
+  const std::string & code = id.fault_code;
+
+  // Evict cooldown tracking for the cleared record
+  last_capture_times_.erase(id);
+  // A cleared record starts over, and dropping its lines keeps the set to the records that exist.
+  severity_mismatch_logged_.erase(
+      severity_mismatch_logged_.lower_bound({id.fault_code, id.owner, 0}),
+      severity_mismatch_logged_.upper_bound({id.fault_code, id.owner, std::numeric_limits<uint8_t>::max()}));
+
+  // Auto-clear correlated symptoms. A storage error stops the loop; the clears committed so far are announced and
+  // listed. A symptom clear of unknown outcome is queued like a ClearFault and is not listed in this clear's event.
+  std::vector<std::string> auto_cleared_codes;
+  const std::string symptom_error =
+      clear_symptoms(id, symptoms, kAuditSourceCorrelationAutoClear, auto_cleared_codes, auto_cleared);
 
   outcome.auto_cleared_codes = auto_cleared_codes;
   if (auto_cleared_codes.empty()) {
@@ -549,33 +1047,31 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
     outcome.message =
         "Fault cleared: " + code + " (auto-cleared " + std::to_string(auto_cleared_codes.size()) + " symptoms)";
   }
-  logf(log_, LogLevel::kInfo, logger, "Fault cleared: %s (auto-cleared %zu symptoms)", code.c_str(),
-       auto_cleared_codes.size());
+  logf(log_, LogLevel::kInfo, logger, "Fault cleared: %s (owner=%s, auto-cleared %zu symptoms)", code.c_str(),
+       id.owner.c_str(), auto_cleared_codes.size());
 
-  // Cleanup rosbag for the main fault (auto_cleanup handled inside RosbagCapture)
-  hooks_.on_cleared(code);
+  // Cleanup rosbag for the cleared record (auto_cleanup handled inside RosbagCapture)
+  hooks_.on_cleared(id);
 
-  // Publish the cleared event - get the cleared fault to include in the event
-  std::optional<fd::FaultRecord> fault;
-  try {
-    fault = storage_->get_fault(code);
-  } catch (const FaultStorage::IgnorableConnectionException & e) {
-    connection_lost(e);
-    outcome.message = storage_unavailable(e);
-    return outcome;
-  }
+  // The clear changes only the status of the record.
   if (fault) {
-    publish_event(fd::fault_event_type::kCleared, *fault, auto_cleared_codes);
-    audit_transition(kTransitionCleared, *fault, "clear_service", clock_.now_ns());
+    fd::FaultRecord record = *fault;
+    record.status = fd::fault_status::kCleared;
+    publish_event(fd::fault_event_type::kCleared, record, late ? cleared_at_ns : clock_.now_ns(), auto_cleared_codes);
+    audit_transition(kTransitionCleared, record, id, audit_source, late ? cleared_at_ns : clock_.now_ns());
   }
-  return outcome;
+  if (!symptom_error.empty()) {
+    outcome.success = false;
+    outcome.message = symptom_error;
+  }
 }
 
 ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
   const std::string & logger = config_.logger_name;
   ListOutcome outcome;
+  std::vector<FaultEntry> entries;
   try {
-    outcome.faults = storage_->list_faults(query.filter_by_severity, query.severity, query.statuses);
+    entries = storage_->list_fault_entries(query.filter_by_severity, query.severity, query.statuses);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
     return outcome;
@@ -587,32 +1083,27 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
     outcome.muted_count = correlation_->get_muted_count();
     outcome.cluster_count = correlation_->get_cluster_count();
 
-    auto muted_faults = correlation_->get_muted_faults();
-
     if (query.include_muted) {
+      const auto muted_faults = correlation_->get_muted_faults();
       outcome.muted_faults.reserve(muted_faults.size());
       for (const auto & muted : muted_faults) {
         MutedFault info;
         info.fault_code = muted.fault_code;
+        info.source_id = muted.owner;
         info.root_cause_code = muted.root_cause_code;
+        info.root_cause_source_id = muted.root_cause_owner;
         info.rule_id = muted.rule_id;
         info.delay_ms = muted.delay_ms;
         outcome.muted_faults.push_back(info);
       }
     } else {
-      // Build a set of muted codes for O(1) lookup.
-      std::unordered_set<std::string> muted_codes;
-      for (const auto & muted : muted_faults) {
-        muted_codes.insert(muted.fault_code);
-      }
-
-      // Remove all faults whose code is muted, in one pass.
-      auto & faults = outcome.faults;
-      faults.erase(std::remove_if(faults.begin(), faults.end(),
-                                  [&muted_codes](const fd::FaultRecord & fault) {
-                                    return muted_codes.count(fault.fault_code) > 0;
-                                  }),
-                   faults.end());
+      // Hide the muted RECORDS, never every record of a muted code: a record the engine never muted
+      // stays in the default view.
+      entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                   [this](const FaultEntry & entry) {
+                                     return correlation_->is_muted(entry.id);
+                                   }),
+                    entries.end());
     }
 
     if (query.include_clusters) {
@@ -625,8 +1116,10 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
         info.rule_name = cluster.rule_name;
         info.label = cluster.label;
         info.representative_code = cluster.representative_code;
+        info.representative_owner = cluster.representative_owner;
         info.representative_severity = cluster.representative_severity;
         info.fault_codes = cluster.fault_codes;
+        info.fault_owners = cluster.fault_owners;
         info.count = static_cast<uint32_t>(cluster.fault_codes.size());
         info.first_at_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(cluster.first_at.time_since_epoch()).count();
@@ -637,12 +1130,17 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
     }
   }
 
+  outcome.faults.reserve(entries.size());
+  for (auto & entry : entries) {
+    outcome.faults.push_back(std::move(entry.record));
+  }
+
   logf(log_, LogLevel::kDebug, logger, "ListFaults returned %zu faults (muted=%u, clusters=%u)", outcome.faults.size(),
        outcome.muted_count, outcome.cluster_count);
   return outcome;
 }
 
-FaultDetail FaultManagerCore::get_locked(const std::string & code,
+FaultDetail FaultManagerCore::get_locked(const std::string & code, const std::string & source_id,
                                          std::vector<std::pair<size_t, std::string>> & rosbag_paths) {
   const std::string & logger = config_.logger_name;
   FaultDetail detail;
@@ -662,13 +1160,23 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
     return detail;
   };
 
+  // Which record
+  std::string resolve_error;
+  const auto target = resolve_target_locked(code, source_id, resolve_error, &detail.not_found);
+  if (!target) {
+    detail.error_message = resolve_error;
+    return detail;
+  }
+  const FaultId & id = *target;
+
   std::optional<fd::FaultRecord> fault;
   try {
-    fault = storage_->get_fault(code);
+    fault = storage_->get_fault(id);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     return unavailable(e);
   }
   if (!fault) {
+    detail.not_found = true;
     detail.error_message = "Fault not found: " + code;
     return detail;
   }
@@ -681,7 +1189,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   // Get freeze frame snapshots from storage
   std::vector<SnapshotData> stored_snapshots = {};
   try {
-    stored_snapshots = storage_->get_snapshots(code);
+    stored_snapshots = storage_->get_snapshots(id);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     return unavailable(e);
   }
@@ -706,7 +1214,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   if (stored_snapshots.empty() || storage_->retains_snapshots_on_clear()) {
     std::optional<FreezeFrameData> frame;
     try {
-      frame = storage_->get_freeze_frame(code);
+      frame = storage_->get_freeze_frame(id);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       return unavailable(e);
     }
@@ -726,7 +1234,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   // this list is the only place the fault itself advertises them.
   std::vector<std::pair<size_t, std::string>> paths;
   try {
-    for (const auto & rosbag_info : storage_->get_rosbag_files(code)) {
+    for (const auto & rosbag_info : storage_->get_rosbag_files(id)) {
       SnapshotEntry rosbag_snapshot;
       rosbag_snapshot.type = kSnapshotRosbag;
       rosbag_snapshot.name = "rosbag_" + rosbag_info.recording_id;
@@ -767,11 +1275,25 @@ DebounceConfig FaultManagerCore::resolve_config(const std::string & source_id, c
   return config;
 }
 
-void FaultManagerCore::warn_on_conflicting_debounce_policy(const std::string & fault_code,
-                                                           const std::string & source_id,
+void FaultManagerCore::warn_severity_mismatch(const fd::FaultReport & report, uint8_t stored_severity) {
+  if (!severity_mismatch_logged_.emplace(report.fault_code, report.source_id, report.severity).second) {
+    return;
+  }
+  logf(log_, LogLevel::kWarn, config_.logger_name,
+       "Fault '%s' reported with severity %s by '%s', but its record is stored as %s. A record has one "
+       "severity and keeps the highest ever reported. Check the reporter's configuration. Logged "
+       "once per code, source and severity until the record is cleared or the node restarts.",
+       report.fault_code.c_str(), severity_name(report.severity), report.source_id.c_str(),
+       severity_name(stored_severity));
+}
+
+void FaultManagerCore::warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,
                                                            const DebounceConfig & resolved) {
+  if (id.owner != kSharedOwner) {
+    return;
+  }
   auto [it, inserted] =
-      debounce_policy_witness_.try_emplace(fault_code, DebouncePolicyWitness{resolved, source_id, false});
+      debounce_policy_witness_.try_emplace(id.fault_code, DebouncePolicyWitness{resolved, source_id, false});
   if (inserted || it->second.warned || debounce_policy_equal(it->second.config, resolved)) {
     return;
   }
@@ -781,21 +1303,18 @@ void FaultManagerCore::warn_on_conflicting_debounce_policy(const std::string & f
   it->second.warned = true;
   logf(log_, LogLevel::kWarn, config_.logger_name,
        "Fault code '%s' is debounced two ways: '%s' resolves confirmation=%d healing_enabled=%s healing=%d, "
-       "'%s' resolves confirmation=%d healing_enabled=%s healing=%d. The debounce counter belongs to the fault "
-       "code, so whichever source reports decides the transition and the other policy is bypassed. Pin "
-       "confirmation_threshold, healing_enabled and healing_threshold for this code in "
-       "fault_thresholds.config_file.",
-       fault_code.c_str(), it->second.source_id.c_str(), it->second.config.confirmation_threshold,
+       "'%s' resolves confirmation=%d healing_enabled=%s healing=%d. The debounce counter belongs to the shared "
+       "record of the fault code, so whichever source reports decides the transition and the other policy is "
+       "bypassed. Pin confirmation_threshold, healing_enabled and healing_threshold for this code in "
+       "fault_thresholds.config_file, or set per_source: true there to give each source its own record.",
+       id.fault_code.c_str(), it->second.source_id.c_str(), it->second.config.confirmation_threshold,
        it->second.config.healing_enabled ? "true" : "false", it->second.config.healing_threshold, source_id.c_str(),
        resolved.confirmation_threshold, resolved.healing_enabled ? "true" : "false", resolved.healing_threshold);
 }
 
-void FaultManagerCore::audit_transition(const char * transition, const fd::FaultRecord & fault,
+void FaultManagerCore::audit_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
                                         const std::string & source_id, int64_t occurred_at_ns) {
-  if (!audit_) {
-    return;
-  }
-  if (audit_confirmed_only_ && std::string(transition) != kTransitionConfirmed) {
+  if (!audit_ || !audit_records(transition)) {
     return;
   }
 
@@ -805,6 +1324,7 @@ void FaultManagerCore::audit_transition(const char * transition, const fd::Fault
   event.severity = fault.severity;
   event.status = fault.status;
   event.source_id = source_id;
+  event.owner = id.owner == kSharedOwner ? std::string() : id.owner;
   event.description = fault.description;
   event.occurred_at_ns = occurred_at_ns;
 
@@ -824,27 +1344,28 @@ void FaultManagerCore::audit_transition(const char * transition, const fd::Fault
          "Failed to append audit record for '%s' (%s): %s [audit dropped_writes=%" PRIu64 "]", fault.fault_code.c_str(),
          transition, e.what(), dropped);
     if (audit_fail_closed_) {
-      // Explicit fail-FAST: surface the broken audit to the caller so a
-      // compliance-strict deployment learns the chain is now incomplete and an
-      // operator must act. Rethrowing propagates that signal ONLY - the fault-
-      // state change already committed (see above) and is NOT rolled back; this
-      // is not atomicity.
+      // Fail-fast: the node's entry points let this type through, so the process ends. The
+      // fault-state change already committed and is not rolled back.
       logf(log_, LogLevel::kFatal, config_.logger_name,
            "audit_log.fail_closed is set: audit append failed for '%s' (%s); the audit chain is now "
            "incomplete and requires operator action. The already-committed fault-state change is NOT "
            "rolled back (the fault store is a separate database).",
            fault.fault_code.c_str(), transition);
-      throw;
+      throw AuditFailClosedError(e.what());
     }
   }
 }
 
-void FaultManagerCore::publish_event(const char * event_type, const fd::FaultRecord & fault,
+bool FaultManagerCore::audit_records(const std::string & transition) const {
+  return !audit_confirmed_only_ || transition == kTransitionConfirmed || transition == kTransitionRosbagDeleted;
+}
+
+void FaultManagerCore::publish_event(const char * event_type, const fd::FaultRecord & fault, int64_t timestamp_ns,
                                      const std::vector<std::string> & auto_cleared_codes) {
   fd::FaultEventRecord event;
   event.event_type = event_type;
   event.fault = fault;
-  event.timestamp_ns = clock_.now_ns();
+  event.timestamp_ns = timestamp_ns;
   event.auto_cleared_codes = auto_cleared_codes;
 
   events_.publish(event);

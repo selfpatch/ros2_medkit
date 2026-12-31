@@ -36,8 +36,10 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import medkit_domain
+import medkit_test_watchdog
 
 _FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -98,6 +100,8 @@ def run_child(command):
 
 
 def main(argv=None):
+    # ctest's clock starts with this process, so the deadline does too.
+    started = time.monotonic()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     count = args.domains
     if count is None:
@@ -121,7 +125,9 @@ def main(argv=None):
             # A participant killed by the test leaves its shared memory behind.
             with medkit_domain.reclaim_shared_memory_after():
                 with medkit_domain.hold_mdns_port():
-                    return run_child(args.command)
+                    deadline = medkit_test_watchdog.deadline_from_environ()
+                    with medkit_test_watchdog.Watchdog(deadline, started=started):
+                        return run_child(args.command)
     except medkit_domain.DomainAllocationError as error:
         print(f'[medkit-domain] {error}', file=sys.stderr, flush=True)
         return 1

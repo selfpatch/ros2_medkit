@@ -347,15 +347,41 @@ Possible causes:
    ``DiagnosticStatus`` messages for the topic at all.
 2. **The producer's monitored-topic list omits this topic** - many producers
    (including the reference ``greenwave_monitor``) resolve their monitored
-   topics once at startup and never re-resolve; a topic added or renamed
-   afterward is silently skipped forever.
+   topics once at startup and never re-resolve on their own; a topic added
+   or renamed afterward is skipped until it is added again (see cause 4).
 3. **Name mismatch** - ``DiagnosticStatus.name`` must equal the ROS topic name
    exactly (leading ``/``, no aliasing, no shortened form). Any other string
    never matches, however close.
 4. **Producer started before its publishers existed** - a producer that
-   resolves its monitored topics once at startup (see cause 2) must be
-   started strictly after the topics it monitors already have live
-   publishers in the ROS graph.
+   resolves its monitored topics once at startup (see cause 2) skips a topic
+   that had no live publisher yet. Start it after the publishers, or add the
+   topic at runtime if the producer allows it. ``greenwave_monitor`` does,
+   through its ``manage_topic`` service:
+
+   .. code-block:: bash
+
+      ros2 service call /greenwave_monitor/manage_topic \
+        greenwave_monitor_interfaces/srv/ManageTopic \
+        "{topic_name: /my/topic, add_topic: true}"
+
+   The gateway serves the same service as an operation of the
+   ``greenwave_monitor`` app:
+
+   .. code-block:: bash
+
+      curl -X POST http://localhost:8080/api/v1/apps/greenwave_monitor/operations/manage_topic/executions \
+        -H "Content-Type: application/json" \
+        -d '{"parameters": {"topic_name": "/my/topic", "add_topic": true}}'
+
+   It answers ``{"parameters": {"message": "Successfully added topic",
+   "success": true}}``; while the topic has no publisher it answers
+   ``success: false`` with ``Failed to find type for topic``, so call it again
+   once the publisher is up. This is runtime discovery. In ``hybrid`` mode an
+   undeclared node is still served like this unless ``unmanifested_nodes:
+   ignore`` hides it (see :doc:`/config/manifest-schema`); then declare the
+   node as an app in the manifest and use that app's id in the URL. In
+   ``manifest_only`` mode the gateway does not serve live services, so use
+   ``ros2 service call``.
 
 Check what is actually being published:
 

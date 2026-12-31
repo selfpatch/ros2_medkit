@@ -22,6 +22,9 @@ Node names, namespaces, and parameters match ``demo_nodes.launch.py`` exactly.
 """
 
 import os
+import signal
+import subprocess
+import tempfile
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
@@ -31,6 +34,8 @@ import launch_testing.actions
 
 from ros2_medkit_test_utils.constants import DEFAULT_PORT
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.ros_graph import probe_service, spinning_node
+import yaml
 
 # ---------------------------------------------------------------------------
 # Demo node registry
@@ -76,6 +81,8 @@ DEMO_NODE_REGISTRY = {
     # Regression fixture (#531): parameter services are discoverable
     # (wait_for_service succeeds) but list_parameters never replies.
     'unresponsive_param': ('demo_unresponsive_param_node', 'unresponsive_param', ''),
+    # Array parameters declared with dynamic_typing.
+    'dynamic_params': ('demo_dynamic_param_node', 'dynamic_params', ''),
 }
 
 # Convenience groupings for callers that want subsets of demo nodes.
@@ -100,10 +107,16 @@ LIDAR_FAULTY_PARAMS = {
 # Factory: gateway node
 # ---------------------------------------------------------------------------
 
+def refresh_logger_name(name='ros2_medkit_gateway', namespace=None):
+    """Return the name of the gateway's refresh-pass logger: ``<ns>.<node>.refresh``."""
+    parts = [p for p in (namespace or '').split('/') if p]
+    return '.'.join([*parts, name, 'refresh'])
+
+
 def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
                         extra_params=None, parameter_files=(), coverage=True, extra_env=None,
                         respawn=False, respawn_delay=1.0, namespace=None,
-                        remappings=None, ros_arguments=None):
+                        remappings=None, ros_arguments=None, refresh_log=False):
     """Create a ``gateway_node`` launch action with standard config.
 
     Parameters
@@ -145,6 +158,10 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
     ros_arguments : list of str or None
         Extra ``--ros-args`` arguments, for rules ``remappings`` cannot spell
         (a node-specific ``<node>:__ns:=<ns>``).
+    refresh_log : bool
+        Enable the gateway's ``<node>.refresh`` DEBUG logger, which prints
+        ``refresh pass <n> done`` after each refresh pass.
+        entity_cache.wait_refresh_passes waits for these lines.
 
     Returns
     -------
@@ -165,7 +182,10 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
         optional['namespace'] = namespace
     if remappings is not None:
         optional['remappings'] = remappings
-    if ros_arguments is not None:
+    ros_arguments = list(ros_arguments or [])
+    if refresh_log:
+        ros_arguments += ['--log-level', f'{refresh_logger_name(name, namespace)}:=debug']
+    if ros_arguments:
         optional['arguments'] = ['--ros-args', *ros_arguments]
 
     return launch_ros.actions.Node(
@@ -193,6 +213,64 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
 # ---------------------------------------------------------------------------
 # Factory: fault manager node
 # ---------------------------------------------------------------------------
+
+def fault_manager_params(*, storage_type='memory', rosbag_enabled=True, rosbag_topics=None,
+                         snapshot_topics=None, extra_params=None):
+    """Return the parameters of create_fault_manager_node(), for any way of starting one."""
+    if rosbag_topics is None:
+        rosbag_topics = ['/perception/lidar/scan']
+    if snapshot_topics is None:
+        snapshot_topics = ['/perception/lidar/scan']
+
+    params = {
+        'storage_type': storage_type,
+        'snapshots.default_topics': snapshot_topics,
+        'snapshots.rosbag.enabled': rosbag_enabled,
+        'snapshots.rosbag.duration_sec': 0.1,
+        'snapshots.rosbag.duration_after_sec': 0.1,
+        'snapshots.rosbag.topics': 'explicit',
+        'snapshots.rosbag.include_topics': rosbag_topics,
+    }
+    if extra_params:
+        params.update(extra_params)
+    return params
+
+
+def start_fault_manager_process(params, *, name='fault_manager', coverage=True):
+    """Start a fault manager from a test, outside the launch description.
+
+    For a test that must create something first, for example the publisher of a topic the fault
+    manager resolves only at startup: the order is then the test's own, not a launch delay.
+    Stop it with stop_fault_manager_process().
+    """
+    exe = os.path.join(get_package_prefix('ros2_medkit_fault_manager'), 'lib',
+                       'ros2_medkit_fault_manager', 'fault_manager_node')
+    fd, params_file = tempfile.mkstemp(prefix='medkit_fault_manager_', suffix='.yaml')
+    with os.fdopen(fd, 'w') as handle:
+        yaml.safe_dump({name: {'ros__parameters': params}}, handle)
+    env = dict(os.environ)
+    if coverage:
+        env.update(get_coverage_env('ros2_medkit_fault_manager'))
+    proc = subprocess.Popen(
+        [exe, '--ros-args', '-r', f'__node:={name}', '--params-file', params_file], env=env)
+    proc.medkit_params_file = params_file
+    return proc
+
+
+def stop_fault_manager_process(proc, timeout=30.0):
+    """Stop a fault manager of start_fault_manager_process() and return its exit code."""
+    try:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        return proc.returncode
+    finally:
+        os.unlink(proc.medkit_params_file)
+
 
 def create_fault_manager_node(
     *,
@@ -242,22 +320,9 @@ def create_fault_manager_node(
         Ready-to-use fault manager node launch action.
 
     """
-    if rosbag_topics is None:
-        rosbag_topics = ['/perception/lidar/scan']
-    if snapshot_topics is None:
-        snapshot_topics = ['/perception/lidar/scan']
-
-    params = {
-        'storage_type': storage_type,
-        'snapshots.default_topics': snapshot_topics,
-        'snapshots.rosbag.enabled': rosbag_enabled,
-        'snapshots.rosbag.duration_sec': 0.1,
-        'snapshots.rosbag.duration_after_sec': 0.1,
-        'snapshots.rosbag.topics': 'explicit',
-        'snapshots.rosbag.include_topics': rosbag_topics,
-    }
-    if extra_params:
-        params.update(extra_params)
+    params = fault_manager_params(storage_type=storage_type, rosbag_enabled=rosbag_enabled,
+                                  rosbag_topics=rosbag_topics, snapshot_topics=snapshot_topics,
+                                  extra_params=extra_params)
 
     # Route this process's .gcda to the fault_manager build dir, not the
     # gateway default, so its coverage is not written to the wrong package.
@@ -299,14 +364,13 @@ def create_greenwave_node(
 ):
     """Create an NVIDIA ``greenwave_monitor`` node for real ``/diagnostics`` metrics.
 
-    ``greenwave_monitor`` resolves its monitored topics ONCE at node
-    startup and never re-resolves them: if a topic has no live publisher
-    yet when this node starts, greenwave logs "No topics to monitor" (or
-    simply never reports on that topic) and nothing is ever emitted for
-    it afterwards. Callers MUST schedule this node's launch action on a
-    LATER ``TimerAction`` than the publishers of every topic it should
-    monitor - see ``create_demo_nodes``'s ``TimerAction`` usage for the
-    earlier stage and give this node its own, later-firing timer.
+    ``greenwave_monitor`` resolves the topics of ``monitored_topics`` and
+    ``frequency_monitored_topics`` ONCE, at startup: a topic with no
+    publisher yet is skipped (it can be added later through greenwave's
+    ``manage_topic`` service). So pass no topics, start the node with
+    the rest of the launch, and add the topics from the test with
+    ``add_greenwave_topics``. It returns only once greenwave has found each
+    topic, so there is no start delay to guess.
 
     ``greenwave_monitor`` also publishes ``/diagnostics`` at only ~1 Hz,
     with the first useful (non-transient) reading typically a few seconds
@@ -362,6 +426,27 @@ def create_greenwave_node(
         output='screen',
         parameters=[params],
     )
+
+
+def add_greenwave_topics(topics, *, node_name='greenwave_monitor', timeout=60.0):
+    """Make the running greenwave node monitor ``topics``; return once it does.
+
+    Calls greenwave's ``~/manage_topic`` service per topic until it answers
+    success. greenwave answers "Failed to find type for topic" while the
+    topic has no publisher it can see, so the call itself is the wait for
+    the publisher. "already being monitored" counts as success.
+    """
+    from greenwave_monitor_interfaces.srv import ManageTopic
+
+    def added(response):
+        return response.success or 'already being monitored' in response.message
+
+    service = f'/{node_name.lstrip("/")}/manage_topic'
+    with spinning_node('medkit_test_greenwave_topics') as node:
+        client = node.create_client(ManageTopic, service)
+        for topic in topics:
+            request = ManageTopic.Request(topic_name=topic, add_topic=True)
+            probe_service(client, request, timeout=timeout, accept=added)
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +628,7 @@ def create_test_launch(
     fault_manager=True,
     fault_manager_params=None,
     lidar_faulty=True,
-    demo_delay=2.0,
+    demo_delay=None,
 ):
     """Build a complete ``LaunchDescription`` for an integration test.
 
@@ -565,8 +650,11 @@ def create_test_launch(
         ``{'confirmation_threshold': -2}`` for debounce tuning).
     lidar_faulty : bool
         If True (default), launch lidar_sensor with fault-triggering params.
-    demo_delay : float
-        Seconds to delay demo nodes after gateway start (default: 2.0).
+    demo_delay : float or None
+        Seconds to hold back the demo nodes and the fault manager. ``None``
+        (default) starts them with the gateway: the test waits for what it
+        needs (``GatewayTestCase`` waits for health and discovery). Pass a
+        delay only when a late start is what the test checks.
 
     Returns
     -------
@@ -593,14 +681,13 @@ def create_test_launch(
         delayed_actions.append(fault_manager_node)
         context['fault_manager_node'] = fault_manager_node
 
-    delayed = TimerAction(
-        period=demo_delay,
-        actions=delayed_actions,
-    )
+    if demo_delay is not None:
+        # nosemgrep: medkit-test-timer-action-start-delay -- opt-in late start only
+        delayed_actions = [TimerAction(period=demo_delay, actions=delayed_actions)]
 
     launch_description = LaunchDescription([
         gateway_node,
-        delayed,
+        *delayed_actions,
         launch_testing.actions.ReadyToTest(),
     ])
 

@@ -15,22 +15,19 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 
-#include <arpa/inet.h>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <netinet/in.h>
 #include <rclcpp/rclcpp.hpp>
+#include <regex>
 #include <set>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
@@ -39,10 +36,14 @@
 #include "ros2_medkit_gateway/core/discovery/models/area.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/function.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
+#include "ros2_medkit_gateway/http/detail/forward_response_scope.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 #include "ros2_medkit_gateway/test_support/refused_port.hpp"
@@ -342,34 +343,6 @@ TEST(CorsConfigBuilderTest, DefaultMaxAge) {
 
 namespace {
 
-// Reserve an ephemeral port for test isolation. There is an inherent TOCTOU
-// between closing this socket and the server binding: another process could
-// grab the port in between. In practice this is astronomically unlikely with
-// ephemeral ports (kernel assigns from a large range) and retrying would add
-// complexity for negligible benefit.
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 /// Build a request with regex matches populated (simulates cpp-httplib routing)
 httplib::Request make_request_with_path(const std::string & path) {
   httplib::Request req;
@@ -403,14 +376,10 @@ class RclcppEnvironment : public ::testing::Environment {
 class HandlerContextForwardingTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
 
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0) << "Failed to reserve a port for test";
-
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", suite_server_port_);
+    options.append_parameter_override("server.port", 0);
     options.append_parameter_override("refresh_interval_ms", 60000);
     suite_node_ = std::make_shared<GatewayNode>(options);
     ASSERT_NE(suite_node_, nullptr);
@@ -939,14 +908,15 @@ struct RecordingPeer {
   std::string path;
   int port{0};
 
-  RecordingPeer() {
-    server.Delete(".*", [this](const httplib::Request & req, httplib::Response & res) {
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        path = req.path;
-      }
-      res.set_content("{}", "application/json");
-    });
+  explicit RecordingPeer(std::string response_body = "{}") {
+    server.Delete(
+        ".*", [this, response_body = std::move(response_body)](const httplib::Request & req, httplib::Response & res) {
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            path = req.path;
+          }
+          res.set_content(response_body, "application/json");
+        });
     port = server.bind_to_any_port("127.0.0.1");
     thread = std::thread([this]() {
       server.listen_after_bind();
@@ -961,6 +931,11 @@ struct RecordingPeer {
     }
   }
 
+  RecordingPeer(const RecordingPeer &) = delete;
+  RecordingPeer & operator=(const RecordingPeer &) = delete;
+  RecordingPeer(RecordingPeer &&) = delete;
+  RecordingPeer & operator=(RecordingPeer &&) = delete;
+
   std::string seen_path() {
     std::lock_guard<std::mutex> lock(mutex);
     return path;
@@ -968,6 +943,72 @@ struct RecordingPeer {
 };
 
 }  // namespace
+
+TEST_F(HandlerContextForwardingTest, ForwardedFaultClearBudgetsOnlyThePeerCascade) {
+  auto fitting = json::parse(R"({"auto_cleared_codes":["RELATED_A",42,"",["IGNORED"],"RELATED_B"]})");
+  auto oversized = fitting;
+  oversized["auto_cleared_codes"].push_back(std::string(1024, 'x'));
+  fitting["vendor_acknowledgement"] = std::string(9 * 1024 * 1024, 'x');
+  for (int i = 0; i < 32; ++i) {
+    fitting["vendor_" + std::to_string(i)] = i;
+  }
+  const auto oversized_acknowledgement = oversized.dump();
+  const struct {
+    const char * name;
+    std::string acknowledgement;
+    bool complete;
+    std::vector<std::string> expected_codes;
+  } cases[] = {
+      {"fitting", fitting.dump(), true, {"RELATED_A", "RELATED_B"}},
+      {"oversized", oversized_acknowledgement, false, {}},
+      {"null", "null", true, {}},
+      {"wrong field shape", R"({"auto_cleared_codes":"RELATED_A"})", true, {}},
+      {"duplicate field", R"({"auto_cleared_codes":["RELATED_A"],"auto_cleared_codes":[]})", true, {}},
+      {"malformed after oversized field",
+       oversized_acknowledgement.substr(0, oversized_acknowledgement.size() - 1),
+       true,
+       {}},
+  };
+  constexpr std::size_t kRemainingBudget = 512;
+  for (const auto & [name, acknowledgement, complete, expected_codes] : cases) {
+    SCOPED_TRACE(name);
+    RecordingPeer peer(acknowledgement);
+    AggregationConfig config;
+    config.enabled = true;
+    config.timeout_ms = 2000;
+    config.peers.push_back({"http://127.0.0.1:" + std::to_string(peer.port), "peer_subsystem"});
+    AggregationManager manager(config);
+    HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+    ctx.set_aggregation_manager(&manager);
+    FaultHandlers faults(ctx);
+
+    httplib::Request request;
+    request.method = "DELETE";
+    request.path = "/api/v1/components/remote_sensor/faults/ROOT";
+    ASSERT_TRUE(
+        std::regex_match(request.path, request.matches, std::regex("/api/v1/components/([^/]+)/faults/([^/]+)")));
+    httplib::Response response;
+    http::detail::ForwardResponseScope scope(&response);
+    auto & context = http::detail::request_context;
+    context = {};
+    context.request = &request;
+    context.audit_eligible = true;
+    context.audit_cascade_bytes_left = kRemainingBudget;
+    const auto result = faults.clear_fault(http::TypedRequest(request));
+    const auto audit = std::exchange(context, {});
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, HandlerContext::forwarded_sentinel_error().code);
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body, acknowledgement);
+    EXPECT_EQ(audit.audit_entry_complete, complete);
+    EXPECT_TRUE(audit.cleared_fault_codes.empty());
+    EXPECT_EQ(audit.auto_cleared_codes, expected_codes);
+    if (complete && expected_codes.empty()) {
+      EXPECT_EQ(audit.audit_cascade_bytes_left, kRemainingBudget);
+    }
+  }
+}
 
 // The peer is asked for an entity under the ID it knows it by: the original ID of a renamed one, the served ID of
 // one it declares under a name that merely starts with the peer prefix.
@@ -1577,14 +1618,9 @@ TEST(KeepServedFunctionHostsTest, KeepsAFunctionAnythingElseContributedToWithout
 class AreaAggregationTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0) << "Failed to reserve a port for test";
-
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", suite_server_port_);
+    options.append_parameter_override("server.port", 0);
     options.append_parameter_override("server.host", std::string("127.0.0.1"));
     options.append_parameter_override("refresh_interval_ms", 60000);
     suite_node_ = std::make_shared<GatewayNode>(options);
@@ -1627,7 +1663,7 @@ class AreaAggregationTest : public ::testing::Test {
     auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
     cache.update_all({area}, {comp}, {app1, app2}, {});
 
-    client_ = std::make_unique<httplib::Client>("127.0.0.1", suite_server_port_);
+    client_ = std::make_unique<httplib::Client>("127.0.0.1", suite_node_->bound_port());
     client_->set_connection_timeout(5);
     client_->set_read_timeout(5);
 
@@ -2355,6 +2391,89 @@ TEST(ResolveEntitySourceFqnsTest, ExternalAppWithStrayRosBindingOwnsFaultsByBare
   EXPECT_EQ(fqns, std::set<std::string>{"process"});
 }
 
+// =============================================================================
+// build_source_entity_map - whose lock the global fault clear consults
+//
+// `DELETE /api/v1/faults` skips a record whose owning entity is locked by
+// another client. It finds that entity by looking the record's reporting source
+// up in this map, so a source the map cannot attribute is a lock the route
+// silently walks through.
+// =============================================================================
+TEST(BuildSourceEntityMapTest, BoundAppIsFoundByItsFqn) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_app_with_binding("temp_sensor", "temp_sensor", "/powertrain/engine")});
+
+  const auto map = handlers::FaultHandlers::build_source_entity_map(cache);
+
+  ASSERT_EQ(map.count("/powertrain/engine/temp_sensor"), 1u);
+  EXPECT_EQ(map.at("/powertrain/engine/temp_sensor"), std::set<std::string>{"temp_sensor"});
+}
+
+// Two apps can bind one node path (a namespace spelled with and without a
+// trailing slash). Keeping one of them let a lock on the other go unhonoured.
+TEST(BuildSourceEntityMapTest, EveryAppBoundToOneNodePathIsFound) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps(
+      {make_app_with_binding("twin-a", "twin", "/scope/t"), make_app_with_binding("twin-b", "twin", "/scope/t/")});
+
+  const auto map = handlers::FaultHandlers::build_source_entity_map(cache);
+
+  ASSERT_EQ(map.count("/scope/t/twin"), 1u);
+  EXPECT_EQ(map.at("/scope/t/twin"), (std::set<std::string>{"twin-a", "twin-b"}));
+}
+
+// An external app has no ROS binding, so its effective_fqn() is empty and the
+// old map held nothing for it. It reports under its bare id, which is the value
+// that arrives on the wire, so the lock of every plugin-owned app went
+// unhonoured on this route.
+TEST(BuildSourceEntityMapTest, ExternalAppIsFoundByItsBareId) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_external_app("plc_line1", "plc_hw")});
+
+  const auto map = handlers::FaultHandlers::build_source_entity_map(cache);
+
+  ASSERT_EQ(map.count("plc_line1"), 1u) << "an external app's bare id must resolve to its entity";
+  EXPECT_EQ(map.at("plc_line1"), std::set<std::string>{"plc_line1"});
+}
+
+// A protocol bridge raises its link faults under the component's own id, and
+// the map was built from apps only, so it never held a component at all.
+TEST(BuildSourceEntityMapTest, ExternalComponentIsFoundByItsBareId) {
+  ThreadSafeEntityCache cache;
+  Component device;
+  device.id = "line_controller";
+  device.external = true;
+  cache.update_components({device});
+
+  const auto map = handlers::FaultHandlers::build_source_entity_map(cache);
+
+  ASSERT_EQ(map.count("line_controller"), 1u) << "an external component's bare id must resolve to its entity";
+  EXPECT_EQ(map.at("line_controller"), std::set<std::string>{"line_controller"});
+}
+
+// The #516 guardrail, restated for the lock map: a runtime host component never
+// claims its bare id, so attributing a record to it would let an unrelated
+// lock block a clear.
+TEST(BuildSourceEntityMapTest, InternalComponentClaimsNoBareId) {
+  ThreadSafeEntityCache cache;
+  Component host;
+  host.id = "runtime_host";
+  cache.update_components({host});
+
+  EXPECT_EQ(handlers::FaultHandlers::build_source_entity_map(cache).count("runtime_host"), 0u);
+}
+
+// An unbound non-external app owns no reporting source at all: granting it its
+// bare id would let it claim records it never reported.
+TEST(BuildSourceEntityMapTest, UnboundInternalAppContributesNothing) {
+  ThreadSafeEntityCache cache;
+  App unbound;
+  unbound.id = "manifest_only";
+  cache.update_apps({unbound});
+
+  EXPECT_TRUE(handlers::FaultHandlers::build_source_entity_map(cache).empty());
+}
+
 TEST(ResolveEntitySourceFqnsTest, ExternalComponentWithNoAppsOwnsFaultsUnderItsOwnId) {
   // The #516 case: a PLC modeled as an external Component with no child App.
   // It reports faults under its own component id; the scope must be exactly
@@ -2431,6 +2550,95 @@ TEST(ResolveEntitySourceFqnsTest, AreaHostingExternalComponentOwnsItsFaults) {
 
   auto fqns = HandlerContext::resolve_entity_source_fqns(cache, make_entity_info(EntityType::AREA, "cell_a"));
   EXPECT_EQ(fqns, std::set<std::string>{"s7_1500"});
+}
+
+// =============================================================================
+// AppSourceIndex: the app whose GET /apps/{id}/faults lists a record. It names
+// the owner in the fault stream's x-medkit and the entity of a fault trigger
+// notification, so it must follow the scope rule and never the last path
+// segment of the owner.
+// =============================================================================
+
+TEST(AppSourceIndexTest, SubPathSourceResolvesToOwnerNotNamesake) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({
+      make_app_with_binding("detector-app", "detector", "/x"),
+      make_app_with_binding("goal_status", "goal_status", "/z"),
+  });
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "/x/detector/goal_status"), "detector-app");
+  EXPECT_EQ(index.find_owner(cache, "/x/detector/diag/goal_status"), "detector-app");
+  EXPECT_EQ(index.find_owner(cache, "/x/detector"), "detector-app");
+  EXPECT_EQ(index.find_owner(cache, "/z/goal_status"), "goal_status");
+}
+
+TEST(AppSourceIndexTest, SourceOwnedByNoAppHasNoOwner) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_app_with_binding("goal_status", "goal_status", "/z")});
+  faults::AppSourceIndex index;
+  // The last segment names an app, the path does not.
+  EXPECT_EQ(index.find_owner(cache, "/w/solo/goal_status"), "");
+  EXPECT_EQ(index.find_owner(cache, ""), "");
+}
+
+TEST(AppSourceIndexTest, PrefixCollidingNodeIsNotTheOwner) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_app_with_binding("node", "node", "/ns")});
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "/ns/node_extra"), "");
+}
+
+TEST(AppSourceIndexTest, MostSpecificOwnerWinsForNestedNodes) {
+  // Node /a/b and node /a/b/c both own /a/b/c/x; the nearer one names it.
+  ThreadSafeEntityCache cache;
+  cache.update_apps({
+      make_app_with_binding("outer", "b", "/a"),
+      make_app_with_binding("inner", "c", "/a/b"),
+  });
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "/a/b/c/x"), "inner");
+  EXPECT_EQ(index.find_owner(cache, "/a/b/other"), "outer");
+}
+
+TEST(AppSourceIndexTest, EqualOwnersResolveToSmallestId) {
+  // Two apps bound to one node both list its faults; the pick is stable.
+  ThreadSafeEntityCache cache;
+  cache.update_apps({
+      make_app_with_binding("manifest-bridge", "diagnostic_bridge", "/bridge"),
+      make_app_with_binding("diagnostic_bridge", "diagnostic_bridge", "/bridge"),
+  });
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "/bridge/diagnostic_bridge"), "diagnostic_bridge");
+}
+
+TEST(AppSourceIndexTest, ExternalAppOwnsItsBareId) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_external_app("plc-app", "plc-unit")});
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "plc-app"), "plc-app");
+  EXPECT_EQ(index.find_owner(cache, "plc-app/channel_1"), "plc-app");
+  EXPECT_EQ(index.find_owner(cache, "plc-app-2"), "");
+}
+
+TEST(AppSourceIndexTest, FollowsCacheChanges) {
+  ThreadSafeEntityCache cache;
+  cache.update_apps({make_app_with_binding("first", "detector", "/x")});
+  faults::AppSourceIndex index;
+  EXPECT_EQ(index.find_owner(cache, "/x/detector/sub"), "first");
+
+  cache.update_apps({make_app_with_binding("second", "detector", "/x")});
+  EXPECT_EQ(index.find_owner(cache, "/x/detector/sub"), "second");
+
+  cache.update_apps({});
+  EXPECT_EQ(index.find_owner(cache, "/x/detector/sub"), "");
+}
+
+TEST(SourceInScopeTest, ExactOrPathChildOnly) {
+  EXPECT_TRUE(faults::source_in_scope("/ns/node", "/ns/node"));
+  EXPECT_TRUE(faults::source_in_scope("/ns/node/sub", "/ns/node"));
+  EXPECT_FALSE(faults::source_in_scope("/ns/node_extra", "/ns/node"));
+  EXPECT_FALSE(faults::source_in_scope("/ns", "/ns/node"));
+  EXPECT_FALSE(faults::source_in_scope("/ns/node", ""));
 }
 
 int main(int argc, char ** argv) {

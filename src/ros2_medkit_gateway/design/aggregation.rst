@@ -1258,7 +1258,9 @@ library) to announce and discover gateway instances on the local network.
 
 - **Announce**: A background thread responds to mDNS queries for the configured
   service type (default: ``_medkit._tcp.local``). Other gateways on the network
-  discover this instance automatically.
+  discover this instance automatically. The SRV record carries the port the REST
+  API is bound to: ``GatewayNode`` binds before it starts the announcement, so
+  with ``server.port`` 0 it is the port the kernel picked.
 
 - **Browse**: A background thread periodically sends mDNS queries and processes
   responses. When a new peer is found, ``AggregationManager::add_discovered_peer()``
@@ -1493,6 +1495,12 @@ merge dropped, or the peer never declared, is taken out of the attribution. **Re
 ids only.** Two peers number their events independently, so a ``Last-Event-ID``
 cannot address a position in a merged stream; a reconnecting client resumes
 from what the aggregator has buffered, not from each peer's own history.
+A ``stream_reset`` a peer sends (it restarted, so the relay's cursor was
+unknown to it, or the relay fell behind its buffer) is relayed and buffered
+like its fault events, with ``x-medkit.peer``. It can reach a client mid-stream or in a later replay, and
+its ``reason`` describes the peer's stream: that peer's events were lost, so
+re-read ``GET /faults``. Buffering it means a client that reconnects later
+still learns of the loss; a stale reset costs one extra re-read.
 
 Deployment Topologies
 ---------------------

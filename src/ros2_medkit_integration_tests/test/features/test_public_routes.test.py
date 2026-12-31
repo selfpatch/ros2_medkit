@@ -32,9 +32,7 @@ refused entry is observed as an exit code.
 
 import json
 import os
-import select
-import signal
-import subprocess
+import re
 import tempfile
 import time
 import unittest
@@ -42,6 +40,7 @@ import unittest
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import requests
 
 from ros2_medkit_test_utils.constants import (
@@ -325,64 +324,28 @@ def _write_params(name, enabled, entries):
     return path
 
 
-class _Gateway:
+class _Gateway(ManagedProcess):
     """A `gateway_node` subprocess on the sweep port.
 
     `rc` is None while the gateway runs, else its exit code. Leaving the block
-    kills its process group.
+    ends its process group.
     """
 
     def __init__(self, params_file, timeout=45):
-        self.command = [
+        command = [
             'ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
             '-p', f'server.port:={SWEEP_PORT}', '-p', 'server.host:=127.0.0.1',
             '--params-file', params_file,
         ]
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        super().__init__(command, env=env, name='gateway_node', stop_timeout=15)
         self.timeout = timeout
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
 
-    @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
-
-    def _read_until(self, marker):
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                return 'exit'
-            self._chunks.append(chunk)
-            if marker.encode() in b''.join(self._chunks[-2:]):
-                return 'marker'
-        return 'deadline'
-
-    def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True)
-        outcome = self._read_until(READY_LINE)
-        self.ready = outcome == 'marker'
-        if outcome == 'exit':
-            self._process.wait(timeout=15)
-            self.rc = self._process.returncode
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.rc is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        self._process.communicate()
-        return False
+    def on_started(self):
+        seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
+        self.ready = seen is not None
 
 
 MALFORMED = (

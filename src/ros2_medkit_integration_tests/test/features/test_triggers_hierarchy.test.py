@@ -31,7 +31,6 @@ import unittest
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -62,12 +61,10 @@ def generate_test_description():
         lidar_faulty=False,
     )
 
-    delayed = TimerAction(period=2.0, actions=demo_nodes)
-
     return (
         LaunchDescription([
             gateway,
-            delayed,
+            *demo_nodes,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway},

@@ -120,6 +120,12 @@ CyclicSubscriptionHandlers::post_subscription(const http::TypedRequest & req,
   }
   const auto & entity = *entity_result;
 
+  // A lock that covers cyclic subscriptions deletes the entity's subscriptions
+  // when it expires, so one another client creates meanwhile would end unseen.
+  if (auto lock_err = ctx_.validate_lock_access(req, entity, "cyclic-subscriptions"); !lock_err) {
+    return tl::unexpected(lock_err.error());
+  }
+
   // Validate protocol (optional, defaults to "sse")
   std::string protocol = body.protocol.value_or(std::string{"sse"});
 
@@ -321,6 +327,10 @@ CyclicSubscriptionHandlers::put_subscription(const http::TypedRequest & req,
     return tl::unexpected(flatten_validator_error(entity_result.error()));
   }
 
+  if (auto lock_err = ctx_.validate_lock_access(req, *entity_result, "cyclic-subscriptions"); !lock_err) {
+    return tl::unexpected(lock_err.error());
+  }
+
   auto sub_id_result = read_subscription_id(req);
   if (!sub_id_result) {
     return tl::unexpected(sub_id_result.error());
@@ -383,6 +393,10 @@ http::Result<http::NoContent> CyclicSubscriptionHandlers::del_subscription(const
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
     return tl::unexpected(flatten_validator_error(entity_result.error()));
+  }
+
+  if (auto lock_err = ctx_.validate_lock_access(req, *entity_result, "cyclic-subscriptions"); !lock_err) {
+    return tl::unexpected(lock_err.error());
   }
 
   auto sub_id_result = read_subscription_id(req);

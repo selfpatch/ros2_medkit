@@ -42,6 +42,7 @@ from ros2_medkit_test_utils.constants import (
     DEFAULT_DOMAIN_ID,
     get_time_scale,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.graph_fixtures import (
     fixture_path,
     GhostInjection,
@@ -49,17 +50,22 @@ from ros2_medkit_test_utils.graph_fixtures import (
     observed_enclaves,
     split_fqn,
     stop_process,
+    wait_departed,
+    wait_marker_listed,
     wait_observed,
+    wait_participant_listed,
+    wait_running,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
 
 TIME_SCALE = get_time_scale()
 
-# Backstop refresh, so the observation windows below count refreshes that ran.
+# Backstop refresh, so a quiet graph still gets the passes the observations below count.
 REFRESH_INTERVAL_MS = 500
 REFRESH_DEBOUNCE_MS = 500
-# How long a claim is watched: three refreshes. A window, not a give-up bound, so not scaled.
-OBSERVE_SEC = 3 * REFRESH_INTERVAL_MS / 1000.0
+# A claim that something is not listed is watched until this many refresh passes ended
+# after the watch began, none pending (GET /health discovery.refresh), not for a fixed time.
+OBSERVE_PASSES = 3
 # Give-up bounds for the fixture (30 s of its own), DDS discovery and process start or exit.
 INJECTION_TIMEOUT_SEC = 45.0 * TIME_SCALE
 APPEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
@@ -86,6 +92,7 @@ AFTER_HOLD_FQN = '/leftover_hold_ns/leftover_after'
 
 def generate_test_description():
     gateway_node = create_gateway_node(
+        refresh_log=True,
         extra_params={
             'refresh_interval_ms': REFRESH_INTERVAL_MS,
             'discovery.refresh_debounce_ms': REFRESH_DEBOUNCE_MS,
@@ -155,12 +162,20 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 f'{cls.after_hold.output()}')
         if _poll_app_listed(_app_id(AFTER_HOLD_FQN), APPEAR_TIMEOUT_SEC) is None:
             raise AssertionError(f'{AFTER_HOLD_FQN} runs but never appeared in GET /apps')
-        cls.after_hold.leave()
+        # Remove the node while its participant stays, and let the participant leave only
+        # once the gateway dropped the node. A departure with both at once can leave an
+        # entry of its own: the node's last discovery sample can reach the gateway after
+        # its participant left. With the participant still there, a later sample without
+        # the node replaces it.
+        if not cls.after_hold.remove_node(INJECTION_TIMEOUT_SEC):
+            raise AssertionError(
+                f'ghost_node_injector never removed {AFTER_HOLD_FQN}:\n{cls.after_hold.output()}')
         cls.after_hold_departed = _poll_app_listed(
             _app_id(AFTER_HOLD_FQN), LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC,
             listed=False)
         if cls.after_hold_departed is None:
-            raise AssertionError(f'{AFTER_HOLD_FQN} left, but GET /apps kept listing it')
+            raise AssertionError(f'{AFTER_HOLD_FQN} was removed, but GET /apps kept listing it')
+        cls.after_hold.leave()
 
     @classmethod
     def tearDownClass(cls):
@@ -243,12 +258,10 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         return count
 
     @staticmethod
-    def _observe(check):
-        """Run `check` every 250 ms for OBSERVE_SEC; it fails the test on the first bad sample."""
-        deadline = time.monotonic() + OBSERVE_SEC
-        while time.monotonic() < deadline:
-            check()
-            time.sleep(0.25)
+    def _observe(proc_output, gateway_node, check):
+        """Run `check` after each of OBSERVE_PASSES refresh passes; it fails the test."""
+        wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL, OBSERVE_PASSES,
+                            check=check)
 
     # ---- cases --------------------------------------------------------------------------
 
@@ -284,7 +297,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 f'a Function is still derived from the namespace only the leftover of {fqn} '
                 'occupies')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(
             observed_enclaves(self.observer, fqn), [''],
             f'the leftover of {fqn} left the test process graph during the observation, so the '
@@ -332,7 +345,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             self.assertEqual(ids - set(self._ids('apps')), set(),
                              'a node dropped out of GET /apps')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         for fqn in (far, twin, quiet):
             self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 0)
 
@@ -363,7 +376,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 app_ids.count('leftover_again'), 1,
                 f'{fqn} runs next to its leftover and must be listed exactly once: {app_ids}')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 1)
 
     def test_04_leftover_does_not_rename_a_live_node_sharing_its_bare_name(
@@ -402,7 +415,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 [app_id for app_id in app_ids if app_id.endswith('_leftover_collider')],
                 f'a namespace-prefixed id was derived for a collision with a leftover: {app_ids}')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         # Once the live node is gone, the leftover would take the un-prefixed id.
         type(self).hidden_leftovers.append((fqn, 'leftover_collider', hidden_at))
 
@@ -447,7 +460,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 'bridged', self._ids('apps'),
                 f'{fqn} was seen running and has an endpoint, but dropped out of GET /apps')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 0)
 
     def test_06_many_leftovers_next_to_live_nodes(self, proc_output, gateway_node):
@@ -461,7 +474,13 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         leftover = self._start_leftover(
             '/leftover_many_ns/leftover_many', delay_sec=PUBLISH_ON_COMMAND_DELAY_SEC,
             announce=MANY_LEFTOVERS - 1)
-        # Announce after GET /apps lists the node, or its own discovery message can replace it.
+        # Announce after this process's graph lists the node's last endpoint. The
+        # participant's own discovery message lists only that node; arriving after the
+        # announce (another writer, so no order between them), it replaces it. Seen here
+        # under ASan.
+        self.assertTrue(wait_marker_listed(self.observer, leftover.fqn, APPEAR_TIMEOUT_SEC),
+                        'the test process graph never listed the leftover marker before the '
+                        'announce')
         self.assertTrue(leftover.announce_nodes(INJECTION_TIMEOUT_SEC), leftover.output())
         fqns = [leftover.fqn] + leftover.announced_fqns()
         ids = {_app_id(fqn) for fqn in fqns}
@@ -472,6 +491,15 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             ids - set(self._ids('apps')), set(),
             'the gateway never listed every announced node running, so it did not see them run')
 
+        # Else wait_departed() could not tell the participant left from never seen.
+        self.assertTrue(wait_participant_listed(self.observer, leftover.participant_gid,
+                                                APPEAR_TIMEOUT_SEC),
+                        'the test process graph never saw the fixture participant')
+        # The announce sample can reach this process after the gateway. Arriving after the
+        # departure, it would leave every announced node listed here, and wait_departed()
+        # below would fail (seen under TSan).
+        self.assertEqual(wait_running(self.observer, fqns, APPEAR_TIMEOUT_SEC), [],
+                         'the test process graph never listed these nodes running')
         leftover.leave()
         # This process's graph can show the leftovers before the late sample goes out, so it
         # does not show that the gateway read the departure. GET /apps does.
@@ -482,6 +510,11 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             ids & set(self._ids('apps')), set(),
             'the nodes left, but GET /apps kept listing some of them, so the gateway never read '
             'the graph without them')
+        still_listed = wait_departed(self.observer, fqns, PROCESS_EXIT_TIMEOUT_SEC,
+                                     leftover.participant_gid)
+        self.assertEqual(
+            still_listed, [], 'the test process graph still lists these nodes after they left, '
+            'so a late sample sent now could be dropped with the departure')
         leftover.publish()
         self.assertTrue(leftover.wait_published(INJECTION_TIMEOUT_SEC), leftover.output())
         for fqn in fqns:
@@ -494,7 +527,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             self.assertEqual(app_ids & ids, set(), 'leftovers are listed')
             self.assertNotIn('leftover_many_ns', self._ids('functions'))
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
 
         late = '/leftover_many_live/late'
         self._start_node(late)
@@ -560,7 +593,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                           f'the leftover of {AFTER_HOLD_FQN}, past the hold, dropped out of '
                           'GET /apps')
 
-        self._observe(after_listed)
+        self._observe(proc_output, gateway_node, after_listed)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, AFTER_HOLD_FQN), 0)
 
 

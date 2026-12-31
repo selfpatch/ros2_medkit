@@ -34,7 +34,10 @@ namespace ros2_medkit_gateway {
  * Stores files in a directory structure:
  *   {storage_dir}/{entity_id}/{category}/{item_id}/
  *     descriptor.json    — metadata sidecar
- *     {original_filename} — payload
+ *     payload            — uploaded bytes
+ *
+ * The original filename is kept only in the descriptor. Items stored by older versions have the
+ * payload under its original filename, and stay readable.
  *
  * Thread-safe: uses mutex for rename + descriptor write operations.
  * Large payload writes happen outside the lock.

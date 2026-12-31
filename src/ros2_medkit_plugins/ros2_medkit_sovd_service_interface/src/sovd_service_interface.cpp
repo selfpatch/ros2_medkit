@@ -266,7 +266,53 @@ void SovdServiceInterface::handle_list_entity_faults(
             }
           }
         }
-        response->faults.push_back(std::move(fault));
+        // The fault manager's owner of the record. A peer gateway's HTTP item names its records
+        // in x-medkit.records instead: one Fault per record, with the owner (source_id) of a
+        // per_source record, and `*` for a shared one. An item without either is one shared record.
+        if (fault_json.contains("owner") && fault_json["owner"].is_string()) {
+          fault.owner = fault_json["owner"].get<std::string>();
+          response->faults.push_back(std::move(fault));
+          continue;
+        }
+        nlohmann::json records = nlohmann::json::array();
+        if (const auto xm = fault_json.find("x-medkit"); xm != fault_json.end() && xm->is_object()) {
+          const auto found = xm->find("records");
+          if (found != xm->end() && found->is_array()) {
+            records = *found;
+          }
+        }
+        bool pushed = false;
+        for (const auto & record : records) {
+          if (!record.is_object()) {
+            continue;
+          }
+          ros2_medkit_msgs::msg::Fault one = fault;
+          const auto source = record.find("source_id");
+          if (source != record.end() && source->is_string()) {
+            one.owner = source->get<std::string>();
+            one.reporting_sources = {one.owner};
+          } else {
+            one.owner = "*";
+            const auto sources = record.find("reporting_sources");
+            if (sources != record.end() && sources->is_array()) {
+              one.reporting_sources.clear();
+              for (const auto & src : *sources) {
+                if (src.is_string()) {
+                  one.reporting_sources.push_back(src.get<std::string>());
+                }
+              }
+            }
+          }
+          if (record.contains("status") && record["status"].is_string()) {
+            one.status = record["status"].get<std::string>();
+          }
+          response->faults.push_back(std::move(one));
+          pushed = true;
+        }
+        if (!pushed) {
+          fault.owner = "*";
+          response->faults.push_back(std::move(fault));
+        }
       }
     }
 

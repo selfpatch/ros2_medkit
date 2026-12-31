@@ -57,10 +57,8 @@ constexpr int kForgetGrace = 2;                  // missed-sweep grace before fo
 
 // What one transport call costs the WATCHED node, in parameter-service round trips.
 //
-// Nothing in the build ties these literals to the transport they describe. Compiling the gateway's
-// Ros2ParameterTransport into the plugin (see PARAMETER_TRANSPORT_SOURCES in CMakeLists.txt) only
-// guarantees that the constants and the code are the same VERSION - a round trip added inside the
-// transport would leave every one of them stale and still compile.
+// The plugin and gateway link the same Ros2ParameterTransport. A round trip added inside
+// the transport would still leave these literals stale without a compiler error.
 //
 // Two DIFFERENT tests are needed to hold them true, and neither can do the other's job:
 //

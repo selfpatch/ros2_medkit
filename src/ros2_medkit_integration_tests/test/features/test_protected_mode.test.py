@@ -27,7 +27,7 @@ bind exits instead of announcing itself.
 
 import errno
 import os
-import select
+import re
 import shutil
 import signal
 import socket
@@ -39,6 +39,7 @@ import unittest
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 import requests
 
@@ -353,48 +354,39 @@ if hold:
 """
 
 
-class _StandIn:
+class _StandIn(ManagedProcess):
     """A process that holds a port with SO_REUSEPORT, serves one connection and closes it first.
 
-    With `hold` it then keeps listening until the block ends; without, it exits.
+    With `hold` it then keeps listening, reading its stdin, until the block
+    ends; without, it exits.
     """
 
     def __init__(self, testcase, port, hold):
+        super().__init__(
+            ['python3', '-c', STAND_IN, str(port), 'hold' if hold else 'exit'],
+            name='stand-in', stop_timeout=15, stdin=subprocess.PIPE)
         self.testcase = testcase
         self.port = port
-        self.hold = hold
-        self._process = None
 
-    @property
-    def pid(self):
-        return self._process.pid
-
-    def __enter__(self):
-        self._process = subprocess.Popen(
-            ['python3', '-c', STAND_IN, str(self.port), 'hold' if self.hold else 'exit'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'listening')
+    def on_started(self):
+        self.testcase.assertIsNotNone(self.wait_for_line('^listening$', 15), self.tail())
         client = socket.create_connection(('127.0.0.1', self.port), timeout=15)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'closed')
-        self.testcase.assertEqual(client.recv(1), b'')
-        client.close()
-        return self
+        try:
+            self.testcase.assertIsNotNone(self.wait_for_line('^closed$', 15), self.tail())
+            self.testcase.assertEqual(client.recv(1), b'')
+        finally:
+            client.close()
 
-    def wait_exit(self):
-        self._process.wait(timeout=30)
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._process.poll() is None:
-            self._process.stdin.close()
-            try:
-                self._process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-        return False
+    def wait_exit(self, timeout=30):
+        """Wait for the stand-in without `hold` to exit; return its exit code, or None."""
+        return super().wait_exit(timeout)
 
 
-class _Listener:
-    """A process listening on 127.0.0.1:`port` with SO_REUSEPORT only, like a released gateway."""
+class _Listener(ManagedProcess):
+    """A process listening on 127.0.0.1:`port` with SO_REUSEPORT only, like a released gateway.
+
+    It reads its stdin, so it keeps listening until the block ends.
+    """
 
     SCRIPT = r"""
 import socket, sys
@@ -407,105 +399,58 @@ sys.stdin.read()
 """
 
     def __init__(self, testcase, port):
+        super().__init__(['python3', '-c', self.SCRIPT, str(port)], name='listener',
+                         stop_timeout=15, stdin=subprocess.PIPE)
         self.testcase = testcase
-        self.port = port
 
-    def __enter__(self):
-        self._process = subprocess.Popen(['python3', '-c', self.SCRIPT, str(self.port)],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'listening')
-        return self
-
-    @property
-    def pid(self):
-        return self._process.pid
-
-    def __exit__(self, exc_type, exc, tb):
-        self._process.stdin.close()
-        self._process.wait(timeout=15)
-        return False
+    def on_started(self):
+        self.testcase.assertIsNotNone(self.wait_for_line('^listening$', 15), self.tail())
 
 
-class _Process:
+class _Process(ManagedProcess):
     """A subprocess whose output is read until the ready line, or until it exits.
 
     `rc` is the exit code when the process ended before the ready line, else
-    None. Leaving the block kills the process group.
+    None. Leaving the block ends the process group.
     """
 
     def __init__(self, testcase, command, env_extra=None, timeout=60, port=None, until=READY_LINE):
         self.testcase = testcase
-        self.command = command
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self.env.update(env_extra or {})
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        env.update(env_extra or {})
+        super().__init__(command, env=env, name=os.path.basename(command[0]), stop_timeout=20)
         self.timeout = timeout
         self.until = until
-        self.wait_seen_at = None
-        self.exit_at = None
         self.port = port if port is not None else PORT
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
 
     @property
-    def pid(self):
-        return self._process.pid
+    def wait_seen_at(self):
+        """Return when the bind-wait line was read, or None."""
+        seen = self.wait_for_line(re.escape(WAIT_LINE), 0)
+        return None if seen is None else seen.at
 
     @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
+    def exit_at(self):
+        """Return when the output ended, or None."""
+        return self.eof_at
 
-    def _read_until(self, marker):
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                if self.exit_at is None:
-                    self.exit_at = time.monotonic()
-                return 'exit'
-            self._chunks.append(chunk)
-            if self.wait_seen_at is None and WAIT_LINE.encode() in b''.join(self._chunks[-2:]):
-                self.wait_seen_at = time.monotonic()
-            if marker.encode() in b''.join(self._chunks[-2:]):
-                return 'marker'
-        return 'deadline'
-
-    def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True)
-        outcome = self._read_until(self.until)
+    def on_started(self):
+        _, self.rc = self.wait_for_line_or_exit(re.escape(self.until), self.timeout)
         self.ready = READY_LINE in self.output
-        if outcome == 'exit':
-            self._process.wait(timeout=15)
-            self.rc = self._process.returncode
-        return self
 
     def wait_exit(self, timeout=90):
         """Read until the process ends; return its exit code."""
         if self.rc is not None:
             return self.rc
-        outcome = self._read_until('\0never')
-        self.testcase.assertEqual(outcome, 'exit', f'still running: {self.output[-400:]}')
-        self._process.wait(timeout=timeout)
-        self.rc = self._process.returncode
+        rc = super().wait_exit(self.timeout + timeout)
+        self.testcase.assertIsNotNone(rc, f'still running: {self.output[-400:]}')
+        self.testcase.assertIsNotNone(
+            self.eof_at,
+            f'exited, but a process left behind holds its output: {self.output[-400:]}')
+        self.rc = rc
         return self.rc
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.rc is None and self._process.poll() is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
-        return False
 
     def assert_refused(self, host, reason=REFUSAL_OFF):
         t = self.testcase
@@ -788,7 +733,7 @@ class TestBindFailure(unittest.TestCase):
 def _leave_time_wait(testcase, port):
     """Have a stand-in for a released gateway leave a TIME_WAIT entry on 127.0.0.1:`port`."""
     with _StandIn(testcase, port, hold=False) as old:
-        old.wait_exit()
+        testcase.assertEqual(old.wait_exit(), 0, old.tail())
     _wait_for_time_wait(testcase, port, 'no TIME_WAIT entry, so a clean port proves nothing')
 
 

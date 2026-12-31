@@ -333,6 +333,10 @@ class ScriptedTransport : public ros2_medkit_gateway::ParameterTransport {
                                                      const nlohmann::json & /*value*/) override {
     return {};
   }
+  ros2_medkit_gateway::ParameterResult restore_default(const std::string & /*node*/, const std::string & /*name*/,
+                                                       const nlohmann::json & /*value*/) override {
+    return {};
+  }
   ros2_medkit_gateway::ParameterResult list_own_parameters() override {
     return {};
   }

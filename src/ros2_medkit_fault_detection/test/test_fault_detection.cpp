@@ -25,13 +25,15 @@ namespace fd = ros2_medkit::fault_detection;
 
 namespace {
 
-const fd::FaultSignal * find(const std::vector<fd::FaultSignal> & v, const std::string & code) {
+// The signal with this code. A missing code fails the test and gives an empty signal.
+fd::FaultSignal find(const std::vector<fd::FaultSignal> & v, const std::string & code) {
   for (const auto & s : v) {
     if (s.fault_code == code) {
-      return &s;
+      return s;
     }
   }
-  return nullptr;
+  ADD_FAILURE() << "no signal with code " << code;
+  return {};
 }
 
 }  // namespace
@@ -127,10 +129,10 @@ TEST(StatusWordRule, NamedBitDecode) {
   // 0b1001 -> bit 0 and bit 3 set, bit 7 clear.
   auto out = fd::evaluate(fd::Value{static_cast<std::int64_t>(0b1001)}, r);
   ASSERT_EQ(out.size(), 3u);
-  EXPECT_TRUE(find(out, "E_STOP")->active);
-  EXPECT_TRUE(find(out, "PUMP_OVERLOAD")->active);
-  EXPECT_FALSE(find(out, "FILTER_DIRTY")->active);
-  EXPECT_EQ(find(out, "PUMP_OVERLOAD")->message, "Pump overload");
+  EXPECT_TRUE(find(out, "E_STOP").active);
+  EXPECT_TRUE(find(out, "PUMP_OVERLOAD").active);
+  EXPECT_FALSE(find(out, "FILTER_DIRTY").active);
+  EXPECT_EQ(find(out, "PUMP_OVERLOAD").message, "Pump overload");
 }
 
 TEST(StatusWordRule, AllClearWhenZero) {
@@ -174,13 +176,13 @@ TEST(StatusWordRule, WidthMasksSignExtendedHighBits) {
 
   const auto sign_extended = static_cast<std::int64_t>(0xFFFFFFFFFFFF8000ULL);
   auto out = fd::evaluate(fd::Value{sign_extended}, r);
-  EXPECT_TRUE(find(out, "REAL_FAULT")->active);
-  EXPECT_FALSE(find(out, "SPURIOUS")->active);
+  EXPECT_TRUE(find(out, "REAL_FAULT").active);
+  EXPECT_FALSE(find(out, "SPURIOUS").active);
 
   // Without a width the same value would spuriously fire bit 20.
   fd::StatusWordRule wide;
   wide.bits = {{20u, {"SPURIOUS", "ERROR", "spurious"}}};
-  EXPECT_TRUE(find(fd::evaluate(fd::Value{sign_extended}, wide), "SPURIOUS")->active);
+  EXPECT_TRUE(find(fd::evaluate(fd::Value{sign_extended}, wide), "SPURIOUS").active);
 }
 
 // -- Fault-code enum ---------------------------------------------------------
@@ -196,10 +198,10 @@ TEST(EnumMapRule, CodeMapsToFaultAndText) {
 
   auto out = fd::evaluate(fd::Value{static_cast<std::int64_t>(11)}, r);
   ASSERT_EQ(out.size(), 3u);
-  EXPECT_FALSE(find(out, "VFD_OVERVOLTAGE")->active);
-  EXPECT_TRUE(find(out, "VFD_OVERCURRENT")->active);
-  EXPECT_EQ(find(out, "VFD_OVERCURRENT")->message, "Output overcurrent");
-  EXPECT_FALSE(find(out, "VFD_OVERTEMP")->active);
+  EXPECT_FALSE(find(out, "VFD_OVERVOLTAGE").active);
+  EXPECT_TRUE(find(out, "VFD_OVERCURRENT").active);
+  EXPECT_EQ(find(out, "VFD_OVERCURRENT").message, "Output overcurrent");
+  EXPECT_FALSE(find(out, "VFD_OVERTEMP").active);
 }
 
 TEST(EnumMapRule, OkValueRaisesNothing) {
@@ -222,13 +224,13 @@ TEST(EnumMapRule, OkValuesAreHealthyStates) {
 
   for (std::int64_t healthy : {2, 4, 6}) {
     auto out = fd::evaluate(fd::Value{healthy}, r);
-    EXPECT_FALSE(find(out, "ABORTED")->active) << healthy;
-    EXPECT_FALSE(find(out, "STATE_UNMAPPED")->active) << healthy;
+    EXPECT_FALSE(find(out, "ABORTED").active) << healthy;
+    EXPECT_FALSE(find(out, "STATE_UNMAPPED").active) << healthy;
   }
-  EXPECT_TRUE(find(fd::evaluate(fd::Value{static_cast<std::int64_t>(9)}, r), "ABORTED")->active);
+  EXPECT_TRUE(find(fd::evaluate(fd::Value{static_cast<std::int64_t>(9)}, r), "ABORTED").active);
   auto other = fd::evaluate(fd::Value{static_cast<std::int64_t>(11)}, r);
-  EXPECT_FALSE(find(other, "ABORTED")->active);
-  EXPECT_TRUE(find(other, "STATE_UNMAPPED")->active);
+  EXPECT_FALSE(find(other, "ABORTED").active);
+  EXPECT_TRUE(find(other, "STATE_UNMAPPED").active);
 }
 
 TEST(EnumMapRule, UnmappedNonOkRaisesCatchAll) {
@@ -241,18 +243,17 @@ TEST(EnumMapRule, UnmappedNonOkRaisesCatchAll) {
 
   auto out = fd::evaluate(fd::Value{static_cast<std::int64_t>(99)}, r);
   ASSERT_EQ(out.size(), 3u);
-  EXPECT_FALSE(find(out, "OVERVOLT")->active);
-  EXPECT_FALSE(find(out, "OVERCURR")->active);
-  const auto * unk = find(out, "VFD_UNMAPPED");
-  ASSERT_NE(unk, nullptr);
-  EXPECT_TRUE(unk->active);
-  EXPECT_EQ(unk->message, "unmapped fault code 99");
+  EXPECT_FALSE(find(out, "OVERVOLT").active);
+  EXPECT_FALSE(find(out, "OVERCURR").active);
+  const auto unk = find(out, "VFD_UNMAPPED");
+  EXPECT_TRUE(unk.active);
+  EXPECT_EQ(unk.message, "unmapped fault code 99");
 
   // ok and mapped values keep the catch-all inactive so the tracker clears it.
-  EXPECT_FALSE(find(fd::evaluate(fd::Value{static_cast<std::int64_t>(0)}, r), "VFD_UNMAPPED")->active);
+  EXPECT_FALSE(find(fd::evaluate(fd::Value{static_cast<std::int64_t>(0)}, r), "VFD_UNMAPPED").active);
   auto mapped = fd::evaluate(fd::Value{static_cast<std::int64_t>(10)}, r);
-  EXPECT_TRUE(find(mapped, "OVERVOLT")->active);
-  EXPECT_FALSE(find(mapped, "VFD_UNMAPPED")->active);
+  EXPECT_TRUE(find(mapped, "OVERVOLT").active);
+  EXPECT_FALSE(find(mapped, "VFD_UNMAPPED").active);
 }
 
 TEST(EnumMapRule, NonFiniteValueHoldsState) {
@@ -334,8 +335,8 @@ TEST(TransitionTracker, EnumCodeChangeClearsOldRaisesNew) {
   // Code switches 10 -> 11: clear OVERVOLT, raise OVERCURR in one step.
   auto changes = tracker.apply(fd::evaluate(fd::Value{static_cast<std::int64_t>(11)}, r));
   ASSERT_EQ(changes.size(), 2u);
-  EXPECT_FALSE(find(changes, "OVERVOLT")->active);
-  EXPECT_TRUE(find(changes, "OVERCURR")->active);
+  EXPECT_FALSE(find(changes, "OVERVOLT").active);
+  EXPECT_TRUE(find(changes, "OVERCURR").active);
 }
 
 // -- Raise qualifier ---------------------------------------------------------
@@ -613,12 +614,10 @@ TEST(RaiseQualifierFilter, StatusBitsQualifyIndependently) {
   EXPECT_EQ(second[0].fault_code, "A");
   auto third = p.step(word(0b10), rule, q, t);  // A clears, B: 2nd sample
   ASSERT_EQ(third.size(), 2u);
-  const auto * a = find(third, "A");
-  const auto * b = find(third, "B");
-  ASSERT_NE(a, nullptr);
-  ASSERT_NE(b, nullptr);
-  EXPECT_FALSE(a->active);
-  EXPECT_TRUE(b->active);
+  const auto a = find(third, "A");
+  const auto b = find(third, "B");
+  EXPECT_FALSE(a.active);
+  EXPECT_TRUE(b.active);
 }
 
 TEST(RaiseQualifierFilter, EnumCodeSwitchWaitsForTheNewCode) {

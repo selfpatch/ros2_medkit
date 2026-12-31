@@ -27,6 +27,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 
+#include "medkit_test/wait_until.hpp"
+
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
 #include "ros2_medkit_gateway/test_support/spinning_executor.hpp"
 
@@ -307,16 +309,34 @@ TEST_F(Ros2SubscriptionExecutorTest, WatchdogDetectsStuckTask) {
     release_f.wait();
   });
 
-  // threshold is 200ms; wait 350ms for watchdog to trip
-  std::this_thread::sleep_for(350ms);
-  auto s = sub_exec_->stats();
+  // The watchdog thread sets and clears `degraded` on its own 50 ms tick, so
+  // a loaded runner can see either change late. Wait for each state instead of
+  // sleeping a fixed time (a fixed 150 ms missed the clear on Humble CI).
+  // watchdog_tick() sets `degraded` before it bumps `watchdog_trips`, and
+  // stats() reads them one by one, so the trip wait checks both fields.
+  const auto stats_reach = [this](auto done) {
+    Ros2SubscriptionExecutor::Stats s;
+    medkit_test::wait_until(
+        [&] {
+          s = sub_exec_->stats();
+          return done(s);
+        },
+        5s, 5ms);
+    return s;
+  };
+
+  auto s = stats_reach([](const Ros2SubscriptionExecutor::Stats & st) {
+    return st.degraded && st.watchdog_trips >= 1u;
+  });
   EXPECT_TRUE(s.degraded);
   EXPECT_GE(s.watchdog_trips, 1u);
 
   release.set_value();
-  std::this_thread::sleep_for(150ms);
-  auto s2 = sub_exec_->stats();
+  auto s2 = stats_reach([](const Ros2SubscriptionExecutor::Stats & st) {
+    return !st.degraded;
+  });
   EXPECT_FALSE(s2.degraded);
+  EXPECT_EQ(s2.watchdog_trips, s.watchdog_trips) << "the clear must not count as a new trip";
 }
 
 TEST_F(Ros2SubscriptionExecutorTest, DeletedCopyAndMove) {

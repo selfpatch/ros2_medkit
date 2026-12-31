@@ -49,6 +49,13 @@ on:
     # Daily at 04:00 UTC - safety net against breaks that slip past the path filter.
     - cron: '0 4 * * *'
 
+concurrency:
+  # A new push to a pull request cancels the run for its older commit, so the
+  # old run does not keep runners while the new run waits for them. Runs on main
+  # from a push or the nightly schedule are grouped by commit and never cancel.
+  group: opcua-plugin-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit-tests:
     name: Unit tests (${{ matrix.ros_distro }})
@@ -68,6 +75,10 @@ jobs:
     continue-on-error: ${{ matrix.ros_distro == 'lyrical' }}
     container:
       image: ${{ matrix.os_image }}
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --cap-add=SYS_PTRACE
     timeout-minutes: 60
     defaults:
       run:
@@ -76,9 +87,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -92,7 +103,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -114,10 +125,11 @@ jobs:
       - name: Install asyncua (jazzy)
         # For test_opcua_browse_path and test_alarm_server_smoke, which skip
         # without it. --user leaves the apt cryptography alone.
+        # robot_server.py uses the asyncua 2 API for nodes with a fixed NodeId.
         if: matrix.ros_distro == 'jazzy'
         run: |
           .github/scripts/apt-retry.sh install -y python3-pip
-          pip3 install --break-system-packages --user asyncua
+          pip3 install --break-system-packages --user asyncua==2.2.0
 
       - name: Build ros2_medkit_opcua (and upstream deps)
         env:
@@ -455,7 +467,7 @@ jobs:
       - name: Install jq + asyncua (smoke test prerequisite)
         run: |
           sudo .github/scripts/apt-retry.sh install -y jq python3-pip
-          pip3 install --break-system-packages asyncua
+          pip3 install --break-system-packages asyncua==2.2.0
 
       - name: Run alarm integration suite
         env:
@@ -499,6 +511,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ros:jazzy-ros-base
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --cap-add=SYS_PTRACE
     timeout-minutes: 60
     defaults:
       run:
@@ -507,9 +523,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -523,7 +539,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -586,6 +602,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ros:jazzy-ros-base
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --cap-add=SYS_PTRACE
     timeout-minutes: 60
     defaults:
       run:
@@ -594,9 +614,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -610,7 +630,7 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          rosdep update
+          .github/scripts/rosdep-update.sh
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -622,7 +642,8 @@ jobs:
           .github/scripts/apt-retry.sh -- bash -ec install_deps
           # asyncua: the server of test_opcua_browse_path and the client of
           # test_alarm_server_smoke. --user leaves the apt cryptography alone.
-          pip3 install --break-system-packages --user asyncua
+          # robot_server.py uses the asyncua 2 API for nodes with a fixed NodeId.
+          pip3 install --break-system-packages --user asyncua==2.2.0
 
       - name: Build ros2_medkit_opcua write-capable
         env:

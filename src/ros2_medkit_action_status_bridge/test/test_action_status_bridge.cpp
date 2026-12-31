@@ -16,6 +16,8 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,22 @@ GoalStatusArray make_array(const std::vector<std::pair<uint8_t, int8_t>> & goals
 GoalStatusArray one_goal(uint8_t goal_byte, int8_t status) {
   return make_array({{goal_byte, status}});
 }
+
+// The bridge as it comes up with one parameter set and everything else at its default.
+std::shared_ptr<ActionStatusBridgeNode> bridge_with(const std::string & parameter, double value) {
+  rclcpp::NodeOptions options;
+  options.append_parameter_override(parameter, value);
+  return std::make_shared<ActionStatusBridgeNode>(options);
+}
+
+// Values no timer can run at. A "not positive" test alone does not catch the last three, and
+// create_wall_timer throws on them.
+constexpr std::array<double, 6> kPeriodsNoTimerCanRunAt{0.0,
+                                                        -1.0,
+                                                        -std::numeric_limits<double>::infinity(),
+                                                        std::numeric_limits<double>::quiet_NaN(),
+                                                        std::numeric_limits<double>::infinity(),
+                                                        1.0e10};
 
 }  // namespace
 
@@ -148,6 +166,40 @@ TEST_F(ActionStatusBridgeTest, NodeCreation) {
   auto node = std::make_shared<ActionStatusBridgeNode>();
   EXPECT_NE(node, nullptr);
   EXPECT_STREQ(node->get_name(), "action_status_bridge");
+}
+
+// --- period parameters ---
+
+TEST_F(ActionStatusBridgeTest, RescanPeriodNoTimerCanRunAtFallsBackToTheDefault) {
+  for (const double refused : kPeriodsNoTimerCanRunAt) {
+    SCOPED_TRACE("rescan_period_sec " + std::to_string(refused));
+    std::shared_ptr<ActionStatusBridgeNode> node;
+    EXPECT_NO_THROW(node = bridge_with("rescan_period_sec", refused));
+    if (node) {
+      EXPECT_DOUBLE_EQ(ActionStatusBridgeTestAccess(node.get()).rescan_period_sec(), 2.0);
+    }
+  }
+}
+
+TEST_F(ActionStatusBridgeTest, RetryPeriodNoTimerCanRunAtFallsBackToTheDefault) {
+  for (const double refused : kPeriodsNoTimerCanRunAt) {
+    SCOPED_TRACE("retry_period_sec " + std::to_string(refused));
+    std::shared_ptr<ActionStatusBridgeNode> node;
+    EXPECT_NO_THROW(node = bridge_with("retry_period_sec", refused));
+    if (node) {
+      EXPECT_DOUBLE_EQ(ActionStatusBridgeTestAccess(node.get()).retry_period_sec(), 0.05);
+    }
+  }
+}
+
+TEST_F(ActionStatusBridgeTest, PeriodATimerCanRunAtIsKept) {
+  for (const double kept : {0.001, 7.5, 9.0e9}) {
+    SCOPED_TRACE("period " + std::to_string(kept));
+    auto rescan = bridge_with("rescan_period_sec", kept);
+    EXPECT_DOUBLE_EQ(ActionStatusBridgeTestAccess(rescan.get()).rescan_period_sec(), kept);
+    auto retry = bridge_with("retry_period_sec", kept);
+    EXPECT_DOUBLE_EQ(ActionStatusBridgeTestAccess(retry.get()).retry_period_sec(), kept);
+  }
 }
 
 // --- derive_state: net state from a whole array ---

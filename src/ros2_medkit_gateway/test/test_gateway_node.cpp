@@ -15,16 +15,13 @@
 #include <gtest/gtest.h>
 #include <httplib.h>  // NOLINT(build/include_order)
 
-#include <arpa/inet.h>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <memory>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -41,33 +38,6 @@ using namespace std::chrono_literals;
 // API version prefix - must match rest_server.cpp
 static constexpr const char * API_BASE_PATH = "/api/v1";
 
-/// Reserve a free TCP port by binding to port 0, reading the assigned port, then closing the socket.
-/// The port is briefly available for the next caller; works reliably on Linux with SO_REUSEADDR.
-static int reserve_free_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 class TestGatewayNode : public ::testing::Test {
  protected:
   static void SetUpTestSuite() {
@@ -79,11 +49,7 @@ class TestGatewayNode : public ::testing::Test {
   }
 
   void SetUp() override {
-    // Reserve a free port for this test to avoid cross-test port collisions
-    int free_port = reserve_free_port();
-    ASSERT_NE(free_port, 0) << "Failed to reserve a free port for test";
-
-    create_node_with_overrides({rclcpp::Parameter("server.port", free_port)});
+    create_node_with_overrides({rclcpp::Parameter("server.port", 0)});
   }
 
   void create_node_with_overrides(const std::vector<rclcpp::Parameter> & overrides) {
@@ -91,9 +57,9 @@ class TestGatewayNode : public ::testing::Test {
     options.parameter_overrides(overrides);
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
 
-    // Get server configuration from node parameters
+    // The configured host and the port the server bound
     server_host_ = node_->get_parameter("server.host").as_string();
-    server_port_ = static_cast<int>(node_->get_parameter("server.port").as_int());
+    server_port_ = node_->bound_port();
 
     // Wait for the server to be ready
     wait_for_server_ready();
@@ -256,11 +222,8 @@ TEST_F(TestGatewayNode, test_root_endpoint) {
 TEST_F(TestGatewayNode, test_fault_manager_namespace_configures_event_subscribers) {
   node_.reset();
 
-  int free_port = reserve_free_port();
-  ASSERT_NE(free_port, 0) << "Failed to reserve a free port for test";
-
   create_node_with_overrides({
-      rclcpp::Parameter("server.port", free_port),
+      rclcpp::Parameter("server.port", 0),
       rclcpp::Parameter("fault_manager.namespace", "robot5"),
   });
 
@@ -300,10 +263,8 @@ TEST_F(TestGatewayNode, test_service_call_timeout_sec_is_clamped_to_the_document
     SCOPED_TRACE("service_call_timeout_sec=" + std::to_string(configured));
     node_.reset();
 
-    int free_port = reserve_free_port();
-    ASSERT_NE(free_port, 0) << "Failed to reserve a free port for test";
     create_node_with_overrides({
-        rclcpp::Parameter("server.port", free_port),
+        rclcpp::Parameter("server.port", 0),
         rclcpp::Parameter("service_call_timeout_sec", configured),
     });
 
@@ -944,12 +905,10 @@ TEST_F(TestGatewayNode, auth_enabled_with_empty_secret_fails_closed) {
   // it, and the node must propagate that as a fatal (throw) instead of disabling
   // auth and serving unauthenticated.
   node_.reset();
-  int free_port = reserve_free_port();
-  ASSERT_NE(free_port, 0);
 
   rclcpp::NodeOptions options;
   options.parameter_overrides({
-      rclcpp::Parameter("server.port", free_port),
+      rclcpp::Parameter("server.port", 0),
       rclcpp::Parameter("auth.enabled", true),
       rclcpp::Parameter("auth.jwt_secret", std::string("")),
       rclcpp::Parameter("auth.jwt_algorithm", std::string("HS256")),
@@ -961,12 +920,10 @@ TEST_F(TestGatewayNode, tls_enabled_with_missing_cert_fails_closed) {
   // server.tls.enabled=true with no cert/key: the TlsConfigBuilder rejects it,
   // and the node must refuse to start in plaintext.
   node_.reset();
-  int free_port = reserve_free_port();
-  ASSERT_NE(free_port, 0);
 
   rclcpp::NodeOptions options;
   options.parameter_overrides({
-      rclcpp::Parameter("server.port", free_port),
+      rclcpp::Parameter("server.port", 0),
       rclcpp::Parameter("server.tls.enabled", true),
       rclcpp::Parameter("server.tls.cert_file", std::string("")),
       rclcpp::Parameter("server.tls.key_file", std::string("")),
@@ -977,22 +934,18 @@ TEST_F(TestGatewayNode, tls_enabled_with_missing_cert_fails_closed) {
 // Both options would declare the overrides, secrets included, as served parameters.
 TEST_F(TestGatewayNode, automatically_declared_overrides_are_refused) {
   node_.reset();
-  int free_port = reserve_free_port();
-  ASSERT_NE(free_port, 0);
 
   rclcpp::NodeOptions options;
-  options.parameter_overrides({rclcpp::Parameter("server.port", free_port)});
+  options.parameter_overrides({rclcpp::Parameter("server.port", 0)});
   options.automatically_declare_parameters_from_overrides(true);
   EXPECT_THROW(std::make_shared<ros2_medkit_gateway::GatewayNode>(options), std::invalid_argument);
 }
 
 TEST_F(TestGatewayNode, undeclared_parameters_are_refused) {
   node_.reset();
-  int free_port = reserve_free_port();
-  ASSERT_NE(free_port, 0);
 
   rclcpp::NodeOptions options;
-  options.parameter_overrides({rclcpp::Parameter("server.port", free_port)});
+  options.parameter_overrides({rclcpp::Parameter("server.port", 0)});
   options.allow_undeclared_parameters(true);
   EXPECT_THROW(std::make_shared<ros2_medkit_gateway::GatewayNode>(options), std::invalid_argument);
 }

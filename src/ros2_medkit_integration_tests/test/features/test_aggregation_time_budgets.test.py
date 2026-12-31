@@ -49,7 +49,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing.actions
 import requests
@@ -211,7 +210,8 @@ def generate_test_description():
         generous_gateway,
         tight_gateway,
         peer_gateway,
-        TimerAction(period=2.0, actions=[slow_service, lidar]),
+        slow_service,
+        lidar,
         launch_testing.actions.ReadyToTest(),
     ])
 

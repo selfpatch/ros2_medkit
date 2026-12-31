@@ -49,10 +49,20 @@ struct AuditEvent {
   std::string transition;     ///< one of the kTransition* constants below
   uint8_t severity{0};        ///< severity at the time of the transition
   std::string status;         ///< resulting fault status (e.g. CONFIRMED)
-  std::string source_id;      ///< reporting source that drove the transition
+  std::string source_id;      ///< the report's source, or a kAuditSource* mechanism for an automatic transition
   std::string description;    ///< human-readable description
   int64_t occurred_at_ns{0};  ///< wall-clock timestamp of the transition
+  /// Owner of a per-source record. Empty for a shared record. Hashed only when non-empty, so every
+  /// row of a shared record hashes as it did before the field existed.
+  std::string owner;
 };
+
+/// `source_id` of the rows no report drives. Stored verbatim, so they are part of the hash.
+constexpr const char * kAuditSourceAutoConfirm = "auto_confirm_timer";
+constexpr const char * kAuditSourceAutoHeal = "auto_heal";
+constexpr const char * kAuditSourceClearService = "clear_service";
+constexpr const char * kAuditSourceCorrelationAutoClear = "correlation_auto_clear";
+constexpr const char * kAuditSourceStartupReclassify = "startup_reclassify";
 
 /// Canonical transition kinds. Stored verbatim, so they are part of the hash.
 constexpr const char * kTransitionOccurred = "occurred";
@@ -67,6 +77,9 @@ constexpr const char * kTransitionHealed = "healed";
 /// its own start and stop.
 constexpr const char * kTransitionLoggingActivated = "logging_activated";
 constexpr const char * kTransitionLoggingDeactivated = "logging_deactivated";
+/// A client deleted a recording the fault is linked to. Recorded in every audit mode; its status is
+/// the fault's status at the delete.
+constexpr const char * kTransitionRosbagDeleted = "rosbag_deleted";
 // NOTE: there is deliberately no "ack" kind. The open fault_manager has no
 // acknowledge action separate from clearing: ~/clear_fault IS the acknowledge,
 // and it is recorded as kTransitionCleared (clear == ack). A separate "ack" kind
@@ -125,7 +138,8 @@ class FaultAuditLog {
   /// @param db_path SQLite path. Use ":memory:" for an in-memory log.
   /// @param retention_max_records Max records to retain before rotation seals
   ///        and prunes the oldest segment. 0 disables rotation (unlimited).
-  /// @throws std::runtime_error if the database cannot be opened or initialized.
+  /// @throws std::runtime_error if the database cannot be opened or initialized, or its chain head
+  ///         cannot be read.
   explicit FaultAuditLog(const std::string & db_path, int64_t retention_max_records = 0);
 
   ~FaultAuditLog();
@@ -143,18 +157,25 @@ class FaultAuditLog {
   /// @return the monotonic seq assigned to the new record.
   int64_t append(const AuditEvent & event);
 
+  /// Append @p events in one transaction, the hash chain advanced per event: all or none.
+  /// @throws std::runtime_error when the transaction fails; no event is then stored.
+  void append_all(const std::vector<AuditEvent> & events);
+
   /// Walk the persisted chain oldest-first and validate every link.
+  /// @throws std::runtime_error when a read fails; a failed read is never a verdict.
   AuditVerifyResult verify() const;
 
   /// Read records oldest-first.
   /// @param limit Max records to return (0 = all).
   /// @param after_seq Only return records with seq > after_seq (0 = from start).
+  /// @throws std::runtime_error when the read fails; a failed read never returns fewer records.
   std::vector<AuditRecord> read(int64_t limit = 0, int64_t after_seq = 0) const;
 
   /// Current persisted chain head.
   ChainHead head() const;
 
   /// Number of records currently retained (excludes pruned/sealed rows).
+  /// @throws std::runtime_error when the read fails.
   int64_t record_count() const;
 
   /// Number of best-effort rotation cycles that failed AFTER a durable append.
@@ -180,11 +201,13 @@ class FaultAuditLog {
  private:
   void initialize_schema();
   /// Read the persisted chain head row (audit_chain_head id=1) straight from the
-  /// DB. Returns nullopt when the row is absent. verify() relies on this so a
+  /// DB. Returns nullopt when the row is absent; a failed read throws. verify() relies on this so a
   /// deleted head row is treated as tampering rather than silently recovered.
   std::optional<ChainHead> read_head_row_locked() const;
   ChainHead load_head_locked() const;
   void store_head_locked(const ChainHead & head_record);
+  /// Insert @p event as the record after @p prev, inside the caller's transaction. Returns the new head.
+  ChainHead insert_record_locked(const ChainHead & prev, const AuditEvent & event);
   /// Seal + prune the oldest segment if the retained count exceeds the limit.
   void rotate_if_needed_locked();
 

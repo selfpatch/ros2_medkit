@@ -269,7 +269,11 @@ Send a control action to stop a running script:
 Supported actions:
 
 - ``stop`` - sends SIGTERM to the subprocess, allowing graceful shutdown
-- ``forced_termination`` - sends SIGKILL for immediate termination
+- ``forced_termination`` - sends SIGKILL for immediate termination. It also ends a script that
+  ignored an earlier ``stop``
+
+After ``stop`` the status is ``terminated`` at once; ``completed_at`` appears when the process
+has exited and its output is closed.
 
 Deleting an Execution Record
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -277,7 +281,7 @@ Deleting an Execution Record
 ``DELETE /api/v1/{entity_type}/{entity_id}/scripts/{script_id}/executions/{execution_id}``
 
 Removes a completed, failed, or terminated execution record. Returns ``204 No
-Content``. Returns ``409`` if the execution is still running.
+Content``. Returns ``409`` until ``completed_at`` is set, also after a ``stop``.
 
 .. note::
 

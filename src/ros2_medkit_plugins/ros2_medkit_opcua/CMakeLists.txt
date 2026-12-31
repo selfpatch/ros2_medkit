@@ -608,6 +608,9 @@ if(BUILD_TESTING)
     medkit_add_gtest(test_opcua_client_reconnect
       test/test_opcua_client_reconnect.cpp
       src/opcua_client.cpp
+      src/opcua_poller.cpp
+      src/detection_pipeline.cpp
+      src/node_map.cpp
       TIMEOUT 120
     )
     add_dependencies(test_opcua_client_reconnect test_alarm_server)
@@ -619,11 +622,13 @@ if(BUILD_TESTING)
     )
     medkit_target_dependencies(test_opcua_client_reconnect
       ros2_medkit_gateway
+      ros2_medkit_fault_detection
       rclcpp
     )
     target_link_libraries(test_opcua_client_reconnect
       open62541pp::open62541pp
       nlohmann_json::nlohmann_json
+      yaml-cpp::yaml-cpp
     )
     install(PROGRAMS
       test/fixtures/test_alarm_server/smoke_test.py
@@ -719,12 +724,12 @@ if(BUILD_TESTING)
     # raise_after_samples / raise_after_ms through a real gateway and fault
     # manager: a poll leg, a subscription leg and a subscription leg with a
     # 60 s poll. Worst case of the subscription leg: fault manager 30 s, ready
-    # 90 s, checks and sleeps 40 s, 38 fixture writes at 2 s each 76 s, process
-    # stops 32 s, so about 268 s. The poll leg adds the frozen server: the 1
-    # seen 5 s, 1.5 s, link down 15 s, reconnect 30 s, the raise 8 s and 2
-    # writes 4 s, so about 332 s. The third: 30 + 90 + 8 s of waits, 2 writes
-    # 4 s, stops 32 s, so about 164 s. With the server (25 s start, 8 s stop)
-    # that is about 797 s.
+    # 90 s, checks 29 s, the two blip runs 22 s, 6 fixture writes at 2 s each
+    # 12 s, process stops 32 s, so about 215 s. The poll leg adds the frozen
+    # server: the 1 seen 5 s, the freeze 6.5 s, link down 15 s, reconnect 30 s,
+    # the raise 8 s and 2 writes 4 s, so about 284 s. The third: 30 + 90 + 8 s
+    # of waits, 2 writes 4 s, stops 32 s, so about 164 s. With the server (25 s
+    # start, 8 s stop) that is about 696 s.
     medkit_add_wrapped_test(test_opcua_raise_qualifier
       COMMAND "${Python3_EXECUTABLE}"
               "${CMAKE_CURRENT_SOURCE_DIR}/test/integration/test_opcua_raise_qualifier.test.py"

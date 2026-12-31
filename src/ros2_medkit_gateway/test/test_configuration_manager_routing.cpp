@@ -90,6 +90,12 @@ class MockParameterTransport : public ParameterTransport {
     return r;
   }
 
+  ParameterResult restore_default(const std::string & node_name, const std::string & param_name,
+                                  const json & value) override {
+    ++restore_calls_;
+    return set_parameter(node_name, param_name, value);
+  }
+
   ParameterResult list_own_parameters() override {
     ++own_list_calls_;
     ParameterResult r;
@@ -201,6 +207,7 @@ class MockParameterTransport : public ParameterTransport {
   int list_calls_ = 0;
   int get_calls_ = 0;
   int set_calls_ = 0;
+  int restore_calls_ = 0;
   int own_list_calls_ = 0;
   int own_get_calls_ = 0;
   int get_default_calls_ = 0;
@@ -269,6 +276,7 @@ TEST(ConfigurationManagerRoutingTest, ResetParameterUsesCachedDefaultThenSet) {
   EXPECT_EQ(mock->last_get_default_node_, "/node");
   EXPECT_EQ(mock->last_get_default_name_, "p");
   EXPECT_EQ(mock->set_calls_, 1);
+  EXPECT_EQ(mock->restore_calls_, 1);
   EXPECT_EQ(mock->last_set_value_, 99);
   ASSERT_TRUE(r.data.is_object());
   EXPECT_EQ(r.data["reset_to_default"], true);
@@ -294,6 +302,7 @@ TEST(ConfigurationManagerRoutingTest, ResetAllParametersFanOutsAndAggregates) {
   EXPECT_FALSE(r.success);  // partial failure
   EXPECT_EQ(mock->list_defaults_calls_, 1);
   EXPECT_EQ(mock->set_calls_, 3);
+  EXPECT_EQ(mock->restore_calls_, 3);
   ASSERT_TRUE(r.data.is_object());
   EXPECT_EQ(r.data["reset_count"], 2u);
   EXPECT_EQ(r.data["failed_count"], 1u);

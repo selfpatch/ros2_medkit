@@ -299,8 +299,17 @@ BindResult HttpServerManager::bind(const std::string & host, int port, int64_t w
     error = "no server instance";
     return BindResult::kFailed;
   }
-  errno = 0;
-  if (srv->bind_to_port(host, port)) {
+  // Port 0: bind_to_any_port returns the port the kernel picked.
+  const auto bind_once = [&]() {
+    errno = 0;
+    const int got = port == 0 ? srv->bind_to_any_port(host) : (srv->bind_to_port(host, port) ? port : -1);
+    if (got <= 0) {
+      return false;
+    }
+    bound_port_ = got;
+    return true;
+  };
+  if (bind_once()) {
     return BindResult::kBound;
   }
   int bind_errno = errno;
@@ -310,7 +319,8 @@ BindResult HttpServerManager::bind(const std::string & host, int port, int64_t w
     return BindResult::kFailed;
   }
   error = bind_errno != 0 ? std::strerror(bind_errno) : "bind failed";
-  if (bind_errno != EADDRINUSE || live_listener_holds(host, port)) {
+  // With port 0 EADDRINUSE means no free port is left; no wait releases one.
+  if (port == 0 || bind_errno != EADDRINUSE || live_listener_holds(host, port)) {
     return BindResult::kFailed;
   }
   if (wait_sec <= 0) {
@@ -351,8 +361,7 @@ BindResult HttpServerManager::bind(const std::string & host, int port, int64_t w
       error = std::strerror(EADDRINUSE);
       return BindResult::kFailed;
     }
-    errno = 0;
-    if (srv->bind_to_port(host, port)) {
+    if (bind_once()) {
       const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
       MEDKIT_LOG_INFO(log::Logger("http_server"), "%s:%d bound after waiting %.1f s", host.c_str(), port, waited);
       return BindResult::kBound;

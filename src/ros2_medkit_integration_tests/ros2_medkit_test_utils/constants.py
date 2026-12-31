@@ -182,7 +182,8 @@ DISCOVERY_INTERVAL = 0.5  # seconds between discovery polls
 # larger timeout costs nothing on the passing path (the poll returns the moment
 # the endpoint answers 200) and only bounds how long a genuinely dead service
 # waits before failing, well inside the sanitizer jobs' 360s ctest budget.
-PARAM_SERVICE_TIMEOUT = 90.0 * get_time_scale()
+PARAM_SERVICE_TIMEOUT_BASE = 90.0
+PARAM_SERVICE_TIMEOUT = PARAM_SERVICE_TIMEOUT_BASE * get_time_scale()
 
 # Operations
 ACTION_TIMEOUT = 30.0 * get_time_scale()

@@ -38,12 +38,9 @@ namespace dto {
 // (the route path already says which app) and `crossed` (a runtime latch
 // persisted to the store, never part of the REST response).
 //
-// The three routes are `raw()` registrations, so nothing parses a request or
-// writes a response through these descriptors - the engine does both by hand.
-// They exist so the published schema and the engine's field names are one edit
-// apart. `field_enum` is therefore documentation here rather than enforcement,
-// and both vocabularies are copied from the engine's own validators
-// (`valid_operator`, `valid_severity`).
+// The HTTP list and create responses are written using this descriptor.
+// Creation keeps the engine's request validation, including its error messages
+// and handling of the optional active flag.
 // =============================================================================
 struct FaultTriggerRule {
   std::string id;

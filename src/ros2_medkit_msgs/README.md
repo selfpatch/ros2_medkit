@@ -14,7 +14,22 @@ This package provides the interface definitions used by the fault management com
 
 ### Fault.msg
 
-Core fault data model representing an aggregated fault condition with AUTOSAR DEM-style debounce filtering.
+Core fault data model representing one fault record with AUTOSAR DEM-style debounce filtering.
+
+A record is identified by the pair (`fault_code`, owner). A code listed with `per_source: true`
+in `fault_thresholds.yaml` has one record per reporting source, owned by the `source_id` of the
+`ReportFault` call. Every other code has one record shared by all its sources, owned by the
+reserved id `*`, which `ReportFault` refuses as a `source_id`. Each record has its own status,
+debounce counter, `occurrence_count`, severity and timestamps, and is cleared on its own. The
+services that act on a single record (`ClearFault`, `GetFault`, `GetSnapshots`, `GetRosbag`) carry
+a `source_id` request field. It names the owner (`*` for a shared record). A reporting source that
+owns no record reaches the record it reports into, and so does a source whose own record is CLEARED
+while the code now sends its reports to another record. An empty `source_id` is unscoped: it means
+the one record of the `fault_code` that is not CLEARED. With several active records, a code
+configured shared means its shared record only while that record is active; otherwise the call
+fails as ambiguous, and an old per-source record left from before a switch to shared is reached with
+its `source_id`. With none active, a shared code means its shared record and a code with one record
+means that one.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -26,7 +41,8 @@ Core fault data model representing an aggregated fault condition with AUTOSAR DE
 | `last_passed` | builtin_interfaces/Time | When fault last reported PASSED (zero = never) |
 | `occurrence_count` | uint32 | Times this fault has occurred, counted on edges (first FAILED, then each FAILED that arrives while CLEARED). Repeats within one occurrence do not increment it |
 | `status` | string | Current status (see STATUS_* constants) |
-| `reporting_sources` | string[] | List of source identifiers that reported this fault |
+| `reporting_sources` | string[] | Every source that reported this record: one for a per-source record, all of them for a shared one |
+| `owner` | string | Owner of the record: the reporting source of a per-source record, `*` for a shared one |
 
 **Severity Levels:**
 | Constant | Value | Description |
@@ -121,12 +137,14 @@ Query faults with optional filtering.
 
 ### ClearFault.srv
 
-Clear/acknowledge a fault. Cleared faults are retained and queryable with `statuses=["CLEARED"]`.
+Clear/acknowledge one fault record. Cleared records are retained and queryable with
+`statuses=["CLEARED"]`.
 
 **Request:**
 | Field | Type | Description |
 |-------|------|-------------|
-| `fault_code` | string | The fault to clear |
+| `fault_code` | string | The fault code to clear |
+| `source_id` | string | Owner of the record (`*` for a shared record), or a source that reports into it. Empty means unscoped and follows the rule above: the one active record; with several, the shared record of a shared code while it is active; with none, the shared record or the only record. Otherwise it fails with a message beginning `ambiguous:` and clears nothing |
 | `skip_correlation_auto_clear` | bool | When `true`, only the requested fault_code is cleared; symptom faults that the correlation engine would normally auto-clear via `auto_clear_with_root` rules are left untouched. Default `false` (cascade clear). The gateway sets this to `true` on per-entity `DELETE /{entity-path}/faults/{fault_code}` so that an operator with access to one entity cannot cascade-clear correlated symptoms reported by apps in other entities. |
 
 **Response:**
@@ -136,7 +154,17 @@ Clear/acknowledge a fault. Cleared faults are retained and queryable with `statu
 | `message` | string | Status or error message |
 | `auto_cleared_codes` | string[] | Symptom fault codes auto-cleared with the root cause (empty when `skip_correlation_auto_clear=true`) |
 
-> **Note:** `skip_correlation_auto_clear` was added in `ros2_medkit_msgs` post-0.4.0. Adding a request field changes the service type hash, so out-of-tree callers that invoke `/fault_manager/clear_fault` directly (via `ros2 service call` or a generated client) must rebuild against the new `ros2_medkit_msgs` release to keep talking to `fault_manager`.
+> **Note:** `skip_correlation_auto_clear` was added in `ros2_medkit_msgs` post-0.4.0, and `source_id`
+> after it. `source_id` was also added to `GetFault`, `GetSnapshots` and `GetRosbag` (request),
+> `fault_owners` to `GetRosbag` (response), `owner` to `Fault`, `source_id` to `MutedFaultInfo`, and
+> `fault_owners` and `representative_owner` to `ClusterInfo`. Adding a field changes the type hash.
+> Ten interfaces change: `Fault`, `FaultEvent`, `ListFaults` and `ListFaultsForEntity` (they contain
+> `Fault`), `MutedFaultInfo` and `ClusterInfo`, and `ClearFault`, `GetFault`, `GetSnapshots` and
+> `GetRosbag`. `ReportFault` keeps its hash, so reporters that were not rebuilt keep working. Every
+> other client of the fault manager must be rebuilt against this `ros2_medkit_msgs`, including
+> out-of-tree callers that use `ros2 service call` or a generated client. A peer that was not rebuilt
+> gets no error: on Jazzy with Fast DDS it gets no fault events and its `ListFaults`, `GetFault` and
+> `ClearFault` calls never answer, and with Cyclone DDS `ListFaults` returns wrong entries.
 
 ## Usage
 

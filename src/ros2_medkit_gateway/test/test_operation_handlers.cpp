@@ -14,22 +14,16 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
 #include <example_interfaces/action/fibonacci.hpp>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <std_srvs/srv/trigger.hpp>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <memory>
 #include <regex>
 #include <set>
@@ -70,36 +64,6 @@ namespace http = ros2_medkit_gateway::http;
 namespace {
 
 using namespace std::chrono_literals;
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "Failed to create socket for test port reservation: " << std::strerror(errno);
-    return 0;
-  }
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ADD_FAILURE() << "Failed to bind socket for test port reservation: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    ADD_FAILURE() << "Failed to inspect reserved test port: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
 
 httplib::Request make_request_with_match(const std::string & path, const std::string & pattern) {
   httplib::Request req;
@@ -285,14 +249,8 @@ class MockOperationPlugin : public ros2_medkit_gateway::GatewayPlugin, public ro
 
 class OperationHandlersFixtureTest : public ::testing::Test {
  protected:
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0);
-
-    std::vector<std::string> args = {"test_operation_handlers", "--ros-args", "-p",
-                                     "server.port:=" + std::to_string(suite_server_port_), "-p",
+    std::vector<std::string> args = {"test_operation_handlers", "--ros-args", "-p", "server.port:=0", "-p",
                                      "refresh_interval_ms:=60000", "-p",
                                      // Pin the graph-event refresh debounce at its 60s maximum so the
                                      // single startup refresh_cache() that reconciles the test nodes is

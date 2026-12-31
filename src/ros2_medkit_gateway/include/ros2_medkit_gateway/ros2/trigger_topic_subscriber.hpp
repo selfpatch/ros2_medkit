@@ -27,6 +27,7 @@
 #include <rclcpp/serialized_message.hpp>
 #include <tl/expected.hpp>
 
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_slot.hpp"
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
@@ -79,12 +80,27 @@ class TriggerTopicSubscriber {
   /// rclcpp executor thread.
   using SampleCallback = std::function<void(const nlohmann::json & sample)>;
 
+  /// Default interval between retry attempts for pending subscriptions.
+  static constexpr std::chrono::milliseconds kDefaultRetryInterval{5000};
+  /// Default time a pending subscription waits for its topic type before giving up.
+  static constexpr std::chrono::seconds kDefaultPendingTimeout{60};
+
   /**
    * @brief Construct the subscriber.
    * @param node Non-owning ROS node used to create rclcpp::GenericSubscription
    *             and the retry wall timer.
+   * @param retry_interval Period of the retry timer that resolves pending
+   *             subscriptions and unresolved data triggers
+   *             (``triggers.topic_retry_interval_ms``). Must be positive.
+   * @param pending_timeout How long a pending subscription waits for its
+   *             topic type before it is dropped with an error
+   *             (``triggers.topic_resolve_timeout_sec``). Must be positive.
+   * @param activity Where the retry timer marks itself as running, so a stalled
+   *             shutdown can name it. Optional; must outlive this object.
    */
-  explicit TriggerTopicSubscriber(rclcpp::Node * node);
+  explicit TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval = kDefaultRetryInterval,
+                                  std::chrono::seconds pending_timeout = kDefaultPendingTimeout,
+                                  CallbackActivity * activity = nullptr);
 
   ~TriggerTopicSubscriber();
 
@@ -172,12 +188,6 @@ class TriggerTopicSubscriber {
     std::chrono::steady_clock::time_point created_at;
   };
 
-  /// Timeout for pending subscriptions before giving up (seconds).
-  static constexpr int kPendingTimeoutSec = 60;
-
-  /// Interval between retry attempts for pending subscriptions (seconds).
-  static constexpr int kRetryIntervalSec = 5;
-
   /// Build the rclcpp callback that deserializes a sample and dispatches it to
   /// the handle's user callback (looked up under mutex_). Pure builder - no
   /// locking, safe to call outside mutex_.
@@ -198,7 +208,17 @@ class TriggerTopicSubscriber {
   /// Retry callback for pending subscriptions. Called by retry_timer_.
   void retry_pending_subscriptions();
 
+  /// True when a "failed to create subscription" error for @p topic_name may be
+  /// logged now: at most one line per topic per 5 s, timed on the steady clock
+  /// (the node clock stays at 0 under use_sim_time with no /clock). Keyed by
+  /// topic, not handle: the transport gives a new handle on every retry tick.
+  /// A trigger deleted and created again on the same topic within 5 s logs its
+  /// first failure only after the window ends. Takes mutex_.
+  bool should_log_create_failure(const std::string & topic_name);
+
   rclcpp::Node * node_;
+  /// Time a pending subscription waits for its topic type before giving up.
+  std::chrono::seconds pending_timeout_;
   // Non-owning shared subscription executor. All slot create/destroy/dispatch
   // is serialized on its single worker thread. Must outlive every slot.
   // Atomic because it is set once on the main thread (after construction) while
@@ -210,6 +230,12 @@ class TriggerTopicSubscriber {
   std::mutex mutex_;
   std::unordered_map<std::string, LiveEntry> live_;
   std::unordered_map<std::string, PendingEntry> pending_;
+  /// Steady time of the last create-failure error per topic (guarded by
+  /// mutex_). Expired entries are swept at most once per log period, so the
+  /// map holds only topics that failed in the last 10 s at most.
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_create_failure_log_;
+  std::chrono::steady_clock::time_point last_create_failure_sweep_{};
+  CallbackActivity * activity_;
   rclcpp::TimerBase::SharedPtr retry_timer_;
   RetryCallback retry_callback_;
   std::atomic<bool> shutdown_flag_{false};

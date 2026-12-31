@@ -43,6 +43,7 @@
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/faults/sqlite_entity_freeze_frame_store.hpp"
+#include "ros2_medkit_gateway/core/logs/log_scope.hpp"
 #include "ros2_medkit_gateway/core/net/bind_address.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
 #include "ros2_medkit_gateway/core/resource_switches.hpp"
@@ -271,6 +272,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("auth.issuer", "ros2_medkit_gateway");
   declare_parameter("auth.public_routes", std::vector<std::string>{});
 
+  rcl_interfaces::msg::ParameterDescriptor audit_parameters;
+  audit_parameters.read_only = true;
+  declare_parameter("audit.enabled", false, audit_parameters);
+  declare_parameter("audit.record_for", "write", audit_parameters);
+  declare_parameter("audit.exclude_paths", std::vector<std::string>{}, audit_parameters);
+
   // The three parameters that carry secrets are never declared with their
   // value: the parameter services serve it to every participant on the domain.
   // Their values are taken from the overrides, handed to their consumers below,
@@ -348,6 +355,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("triggers.max_triggers", 1000);
   declare_parameter("triggers.on_restart_behavior", "reset");
   declare_parameter("triggers.storage.path", "");
+  // Period of the retry that subscribes data triggers whose topic was not
+  // resolvable yet (late publisher, restored trigger). Clamped to [100, 60000] ms.
+  declare_parameter("triggers.topic_retry_interval_ms", static_cast<int64_t>(5000));
+  // How long a data trigger keeps trying to resolve its topic before it gives up
+  // with an error. Clamped to [1, 3600] s.
+  declare_parameter("triggers.topic_resolve_timeout_sec", static_cast<int64_t>(60));
 
   // Config-less threshold-rule (fault-trigger) engine parameters (issue #235).
   declare_parameter("fault_triggers.enabled", true);
@@ -501,9 +514,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                      .with_max_age(static_cast<int>(get_parameter("cors.max_age_seconds").as_int()))
                      .build();
 
-  // Validate port range
-  if (server_port_raw < 1024 || server_port_raw > 65535) {
-    RCLCPP_ERROR(get_logger(), "Invalid port %" PRId64 ". Must be between 1024-65535. Using default 8080.",
+  // 0 lets the kernel pick a free port at bind time.
+  if (server_port_raw != 0 && (server_port_raw < 1024 || server_port_raw > 65535)) {
+    RCLCPP_ERROR(get_logger(),
+                 "Invalid port %" PRId64 ". Must be 0 (any free port) or between 1024-65535. Using default 8080.",
                  server_port_raw);
     server_port_ = 8080;
   } else {
@@ -1256,7 +1270,24 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     // Subscribe to data topics for data triggers. The adapter is created
     // before the trigger manager because the manager takes the transport
     // by shared_ptr at construction time.
-    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(this);
+    static constexpr int64_t kMinTopicRetryMs = 100;
+    static constexpr int64_t kMaxTopicRetryMs = 60000;
+    const auto raw_retry_ms = get_parameter("triggers.topic_retry_interval_ms").as_int();
+    const auto retry_ms = std::clamp(raw_retry_ms, kMinTopicRetryMs, kMaxTopicRetryMs);
+    if (retry_ms != raw_retry_ms) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_retry_interval_ms %" PRId64 " clamped to %" PRId64, raw_retry_ms,
+                  retry_ms);
+    }
+    static constexpr int64_t kMinTopicResolveSec = 1;
+    static constexpr int64_t kMaxTopicResolveSec = 3600;
+    const auto raw_resolve_sec = get_parameter("triggers.topic_resolve_timeout_sec").as_int();
+    const auto resolve_sec = std::clamp(raw_resolve_sec, kMinTopicResolveSec, kMaxTopicResolveSec);
+    if (resolve_sec != raw_resolve_sec) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_resolve_timeout_sec %" PRId64 " clamped to %" PRId64, raw_resolve_sec,
+                  resolve_sec);
+    }
+    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(
+        this, std::chrono::milliseconds(retry_ms), std::chrono::seconds(resolve_sec), &callback_activity_);
     trigger_topic_transport_ = std::make_shared<ros2::Ros2TopicSubscriptionTransport>(trigger_topic_subscriber_.get());
 
     // The deferred-resolution budget must outlive at least one full discovery
@@ -1273,7 +1304,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       RCLCPP_WARN(get_logger(), "%s", message.c_str());
     };
     trigger_wiring.unresolved_timeout =
-        std::max(std::chrono::seconds(60), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
+        std::max(std::chrono::seconds(resolve_sec), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
     trigger_host_ = make_trigger_host(trigger_config, *resource_change_notifier_, *condition_registry_, trigger_wiring);
     // Persistent triggers are restored once, inside make_trigger_host. A trigger the store holds but that pass does not
     // put back stays absent until the next restart, so the count is worth having in the log of every start that asked
@@ -1290,6 +1321,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
     // Wire LogManager <-> TriggerManager for log_settings integration
     if (log_mgr_) {
+      // A "logs" change names the one app whose log scope holds the logger, or
+      // no entity.
+      auto owners = std::make_shared<logs::LoggerOwnerIndex>();
+      log_mgr_->set_logger_owner_fn([this, owners](const std::string & logger_name) {
+        return owners->find_owner(get_thread_safe_cache(), logger_name);
+      });
       log_mgr_->set_notifier(resource_change_notifier_.get());
     }
 
@@ -1300,22 +1337,11 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       trigger_host_.manager->retry_unresolved_triggers();
     });
 
-    // Wire node-to-entity resolver for trigger notifications (#305).
-    // The resolver looks up node FQNs in the ThreadSafeEntityCache's node_to_app
-    // mapping (populated from linking result). Captures 'this' - the lambda is
-    // called from ROS subscription callbacks on the same node's executor.
-    auto node_resolver = [this](const std::string & ros_fqn) -> std::string {
-      return resolve_trigger_entity(thread_safe_cache_, ros_fqn);
-    };
-
     if (trigger_fault_subscriber_) {
-      trigger_fault_subscriber_->set_node_to_entity_resolver(node_resolver);
-      trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & entity_id) {
-        return thread_safe_cache_.entity_types_of(entity_id);
+      trigger_fault_subscriber_->set_fault_owner_resolver(make_fault_owner_resolver(thread_safe_cache_));
+      trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & id) {
+        return thread_safe_cache_.entity_types_of(id);
       });
-    }
-    if (log_mgr_) {
-      log_mgr_->set_node_to_entity_resolver(node_resolver);
     }
 
     RCLCPP_INFO(get_logger(), "Trigger subsystem: enabled (max=%d, storage=%s)", trigger_host_.max_triggers,
@@ -1325,6 +1351,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   }
 
   // --- Aggregation (peer gateway federation) ---
+  // The host is built after the REST API is bound: mDNS announces the bound port.
+  std::optional<AggregationConfig> aggregation_config;
   if (get_parameter("aggregation.enabled").as_bool()) {
     AggregationConfig agg_config;
     agg_config.enabled = true;
@@ -1423,9 +1451,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       }
     }
 
-    aggregation_host_ =
-        std::make_unique<AggregationHost>(agg_config, server_port_, get_parameter("aggregation.mdns_name").as_string(),
-                                          log::Logger(get_logger().get_name()));
+    aggregation_config = std::move(agg_config);
   } else {
     RCLCPP_INFO(get_logger(), "Aggregation: disabled");
   }
@@ -1475,6 +1501,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // a single atomic check per tick.
   graph_event_ = this->get_graph_event();
   graph_check_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "graph check timer");
     if (!graph_event_) {
       return;
     }
@@ -1484,7 +1511,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     // most one refresh per `refresh_debounce_ms` (default 1000 ms) - the ROS
     // graph rarely changes faster than that in practice, and coalescing
     // bounds the per-event allocation churn (issue #442). A pending event is
-    // always serviced within refresh_debounce_ms + one 100 ms tick.
+    // serviced within refresh_debounce_ms + one 100 ms tick, plus the length of
+    // a backstop pass that runs meanwhile: both timers are in the default
+    // (mutually exclusive) callback group.
     const bool event_fired = graph_event_->check_and_clear();
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed_ms =
@@ -1493,11 +1522,21 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     const auto decision = decide_graph_refresh(event_fired, graph_dirty_.load(std::memory_order_relaxed), elapsed_ms,
                                                refresh_debounce_ms_);
     graph_dirty_.store(decision.dirty, std::memory_order_relaxed);
+    auto & tracker = discovery_mgr_->refresh_tracker();
     if (!decision.refresh) {
+      // GET /health reports the change as pending until the pass that reads it has run.
+      tracker.set_pending(decision.dirty);
       return;  // nothing pending, or still within the debounce window
     }
     last_graph_refresh_.store(now, std::memory_order_relaxed);
-    refresh_cache();
+    // A change that came in during the pass is still pending: its event waits for the next tick.
+    tracker.run_graph_pass(
+        [this] {
+          refresh_cache();
+        },
+        [this] {
+          return graph_dirty_.load(std::memory_order_relaxed) || graph_event_->check();
+        });
     // Note: orphan-trigger sweep is deliberately NOT run from the graph-event
     // path. Graph events fire on every node up/down at high frequency,
     // including the cold-start window where DDS discovery has only seen a
@@ -1515,6 +1554,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // also the only place we sweep orphan triggers, because by this cadence
   // the entity cache is guaranteed to reflect a settled DDS view.
   backstop_timer_ = create_wall_timer(std::chrono::milliseconds(refresh_interval_ms_), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "backstop refresh timer");
     refresh_cache();
 
     // Sweep triggers whose entities disappeared from discovery
@@ -1525,11 +1565,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   // Setup periodic cleanup of old action goals (every 60 seconds, remove goals older than 5 minutes)
   cleanup_timer_ = create_wall_timer(60s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "goal cleanup timer");
     operation_mgr_->cleanup_old_goals(std::chrono::seconds(300));
   });
 
   // Setup periodic cleanup of expired cyclic subscriptions (every 30 seconds)
   subscription_cleanup_timer_ = create_wall_timer(30s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "subscription cleanup timer");
     size_t removed = subscription_mgr_->cleanup_expired();
     if (removed > 0) {
       RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired cyclic subscriptions", removed);
@@ -1548,6 +1590,16 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(get_logger(), "Resource '%s' is not supported: its routes answer 404", name.c_str());
   }
   rest_config.resources = resources;
+  rest_config.audit.enabled = get_parameter("audit.enabled").as_bool();
+  if (rest_config.audit.enabled) {
+    const auto record_for = get_parameter("audit.record_for").as_string();
+    try {
+      rest_config.audit.record_for = string_to_auth_requirement(record_for);
+    } catch (const std::invalid_argument &) {
+      throw std::invalid_argument("Invalid audit.record_for: " + record_for + ". Supported: none, write, all");
+    }
+  }
+  rest_config.audit.exclude_paths = get_parameter("audit.exclude_paths").as_string_array();
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();
@@ -1557,6 +1609,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_server_ =
       std::make_unique<RESTServer>(*this, std::make_shared<Ros2LifecycleStateReader>(this), server_host_, server_port_,
                                    cors_config_, auth_config_, rate_limit_config_, rest_config, tls_config_);
+  bind_rest_server();
+
+  if (aggregation_config) {
+    aggregation_host_ = std::make_unique<AggregationHost>(*aggregation_config, bound_port(),
+                                                          get_parameter("aggregation.mdns_name").as_string(),
+                                                          log::Logger(get_logger().get_name()));
+  }
 
   // Wire trigger handlers into REST server
   if (trigger_host_.manager) {
@@ -1571,6 +1630,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // Sweep expired refresh records every 5 minutes. Logins and refreshes also sweep; this covers a quiet gateway.
   if (rest_server_->auth_manager() != nullptr) {
     refresh_token_cleanup_timer_ = create_wall_timer(std::chrono::minutes(5), [this]() {
+      const CallbackActivity::Scope activity(callback_activity_, "refresh token cleanup timer");
       size_t removed = rest_server_->auth_manager()->cleanup_expired_tokens();
       if (removed > 0) {
         RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired refresh token records", removed);
@@ -1582,12 +1642,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   std::string protocol = tls_config_.enabled ? "HTTPS" : "HTTP";
   RCLCPP_INFO(get_logger(), "ROS 2 Medkit Gateway ready on %s://%s:%d", protocol.c_str(), server_host_.c_str(),
-              server_port_);
+              bound_port());
 
   // One-shot discovery summary a few seconds after startup. The delay lets DDS
   // discovery settle so the counts (and any empty-graph warning) reflect a
   // converged view rather than the cold-start moment.
   startup_summary_timer_ = create_wall_timer(std::chrono::seconds(5), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "startup summary timer");
     startup_summary_timer_->cancel();
     startup_summary_timer_.reset();
     log_startup_summary();
@@ -1602,6 +1663,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   if (aggregation_host_) {
     peer_merge_enabled_.store(true);
     first_peer_merge_timer_ = create_wall_timer(std::chrono::milliseconds(0), [this](rclcpp::TimerBase & timer) {
+      const CallbackActivity::Scope activity(callback_activity_, "first peer merge timer");
       timer.cancel();
       refresh_cache();
     });
@@ -1711,7 +1773,7 @@ void GatewayNode::log_startup_summary() {
                               thread_safe_cache_.get_apps().size() + thread_safe_cache_.get_functions().size();
 
   const std::string protocol = tls_config_.enabled ? "https" : "http";
-  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(server_port_);
+  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(bound_port());
 
   RCLCPP_INFO(get_logger(),
               "Discovery summary: %zu peer node(s), %zu topic(s), %zu medkit entit%s. REST API: %s  Try: curl "
@@ -1787,10 +1849,12 @@ GatewayNode::~GatewayNode() {
   // 5b. Stop the fault-trigger evaluation loop BEFORE plugin/fault shutdown:
   //     it resolves into plugin routes and the FaultManager, neither of which
   //     may be used once shutdown_all() has run.
+  fault_trigger_engine_.store(nullptr, std::memory_order_release);
   fault_trigger_host_.reset();
   // 6. Drop the entity freeze-frame capture BEFORE plugin shutdown: its
   //    capture thread (joined here) resolves into plugin DataProviders and
   //    routes, which must not be reachable once shutdown_all() has run.
+  entity_freeze_frame_capture_ptr_.store(nullptr, std::memory_order_release);
   entity_freeze_frame_capture_.reset();
   //    Shutdown plugins
   if (plugin_mgr_) {
@@ -1854,6 +1918,12 @@ void GatewayNode::set_topic_data_provider(std::shared_ptr<TopicDataProvider> pro
     topic_transport_->set_data_provider(topic_data_provider_.get());
   }
   if (discovery_mgr_) {
+    // The introspection copy is a plain pointer read by refresh passes, and a
+    // pass can run on an HTTP worker (a plugin route calling
+    // notify_entities_changed()) while main attaches the provider. Passes hold
+    // refresh_mutex_, so writing under it orders the two and keeps one pass
+    // from seeing two different providers.
+    std::lock_guard<std::recursive_mutex> refresh_lock(refresh_mutex_);
     discovery_mgr_->set_topic_data_provider(topic_data_provider_.get());
   }
   if (topic_data_provider_) {
@@ -2000,6 +2070,9 @@ void GatewayNode::init_entity_freeze_frame_capture(ros2_common::Ros2Subscription
       [this](const std::string & source_id) {
         return faults::hosted_entities_of(get_thread_safe_cache(), source_id);
       });
+  // Publish only once the capture is fully built. Release pairs with the acquire
+  // in get_entity_freeze_frame_capture(), read by HTTP worker threads.
+  entity_freeze_frame_capture_ptr_.store(entity_freeze_frame_capture_.get(), std::memory_order_release);
 }
 
 std::shared_ptr<EntityFreezeFrameStore> GatewayNode::open_entity_freeze_frame_store() {
@@ -2035,7 +2108,7 @@ std::shared_ptr<EntityFreezeFrameStore> GatewayNode::open_entity_freeze_frame_st
 }
 
 EntityFreezeFrameCapture * GatewayNode::get_entity_freeze_frame_capture() const {
-  return entity_freeze_frame_capture_.get();
+  return entity_freeze_frame_capture_ptr_.load(std::memory_order_acquire);
 }
 
 void GatewayNode::set_trigger_subscription_executor(ros2_common::Ros2SubscriptionExecutor & exec) {
@@ -2069,10 +2142,14 @@ void GatewayNode::init_fault_trigger_engine() {
     RCLCPP_WARN(get_logger(), "%s", message.c_str());
   };
   fault_trigger_host_ = make_fault_trigger_host(config, wiring);
+  // Publish only once the host is fully built. Release pairs with the acquire
+  // in get_fault_trigger_engine(), read by HTTP worker threads.
+  fault_trigger_engine_.store(fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr,
+                              std::memory_order_release);
 }
 
 FaultTriggerEngine * GatewayNode::get_fault_trigger_engine() const {
-  return fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr;
+  return fault_trigger_engine_.load(std::memory_order_acquire);
 }
 
 ResourceSamplerRegistry * GatewayNode::get_sampler_registry() const {
@@ -2097,6 +2174,10 @@ TriggerManager * GatewayNode::get_trigger_manager() const {
 
 ConditionRegistry * GatewayNode::get_condition_registry() const {
   return condition_registry_.get();
+}
+
+int GatewayNode::bound_port() const {
+  return rest_server_ ? rest_server_->bound_port() : 0;
 }
 
 AggregationManager * GatewayNode::get_aggregation_manager() const {
@@ -2258,6 +2339,17 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
 }
 
 void GatewayNode::refresh_cache() {
+  // Also runs outside the timers (plugin notifications), so it marks itself too.
+  const CallbackActivity::Scope activity(callback_activity_, "refresh_cache");
+  const auto passes = discovery_mgr_->refresh_tracker().run_pass([this] {
+    refresh_cache_pass();
+  });
+  // After the count moved, also for a failed pass: a test that sees this line
+  // reads the cache this pass wrote. Each pass prints its own number.
+  RCLCPP_DEBUG(refresh_logger_, "refresh pass %llu done", static_cast<unsigned long long>(passes));
+}
+
+void GatewayNode::refresh_cache_pass() {
   // Serialize refresh passes across the refresh timer, plugin
   // `notify_entities_changed` notifications, and any other caller. The
   // discovery pipeline cached inside DiscoveryManager is not thread-safe on
@@ -2539,8 +2631,8 @@ void GatewayNode::refresh_cache() {
   }
 }
 
-void GatewayNode::start_rest_server() {
-  // Bound here so a failure ends the gateway before it announces itself.
+void GatewayNode::bind_rest_server() {
+  // Bound before the mDNS announcement and the ready line, so a failure ends the gateway before it announces itself.
   std::string bind_error;
   const BindResult bound = rest_server_->bind(bind_error);
   if (bound == BindResult::kStopped) {
@@ -2552,6 +2644,9 @@ void GatewayNode::start_rest_server() {
     throw std::runtime_error("Cannot bind the REST API to " + server_host_ + ":" + std::to_string(server_port_) + ": " +
                              bind_error);
   }
+}
+
+void GatewayNode::start_rest_server() {
   server_thread_ = std::make_unique<std::thread>([this]() {
     try {
       rest_server_->start();

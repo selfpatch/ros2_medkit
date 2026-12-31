@@ -96,7 +96,10 @@ Parameters
        (``/serial_driver`` logging ``Lost comm with motor controller``), so a
        hierarchical rule with ``mute_symptoms`` mutes it. Check such patterns,
        or anchor them (``MOTOR_COMM_*``). ``false`` gives the
-       ``<PREFIX>_<NODE>_<HASH>`` codes of earlier releases.
+       ``<PREFIX>_<NODE>_<HASH>`` code of earlier releases for a message of
+       ASCII characters; a namespaced node also needs
+       ``resolve_namespaced_nodes: false``. A message with a non-ASCII
+       character gets a new code either way.
    * - ``exclude_nodes``
      - ``[]``
      - Node names whose logs are ignored.

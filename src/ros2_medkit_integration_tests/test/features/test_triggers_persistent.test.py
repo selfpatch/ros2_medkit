@@ -36,7 +36,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
+from launch.actions import ExecuteProcess, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 import launch_testing
 import launch_testing.actions
@@ -47,6 +47,7 @@ from ros2_medkit_test_utils.constants import (
     API_BASE_PATH,
     get_test_port,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
 
@@ -90,6 +91,7 @@ def _make_gateway_node(port, *, on_restart_behavior):
     return create_gateway_node(
         name=f'ros2_medkit_gateway_{port}',
         port=port,
+        refresh_log=True,
         extra_params={
             'triggers.enabled': True,
             'triggers.storage.path': DB_PATH,
@@ -106,12 +108,6 @@ def generate_test_description():
     # Demo nodes are shared by both gateways (same ROS 2 graph).
     demo = create_demo_nodes(['temp_sensor'], lidar_faulty=False)
 
-    # Demo nodes start after 2s so gateway discovers them.
-    delayed_demo = TimerAction(
-        period=2.0,
-        actions=demo + [launch_testing.actions.ReadyToTest()],
-    )
-
     # The secondary starts when the gate file appears, never on a clock: it
     # simulates a gateway restart, and a restart that happens before the
     # trigger is created restores nothing.
@@ -125,7 +121,9 @@ def generate_test_description():
     )
 
     return (
-        LaunchDescription([primary, gate, gated_secondary, delayed_demo]),
+        LaunchDescription([
+            primary, gate, gated_secondary, *demo, launch_testing.actions.ReadyToTest(),
+        ]),
         {'primary': primary, 'secondary': secondary},
     )
 
@@ -191,14 +189,15 @@ class TestTriggersPersistent(GatewayTestCase):
 
     # Shared state across tests (sequential by name).
     _trigger_id: str = ''
+    _ephemeral_id: str = ''
 
     @classmethod
     def setUpClass(cls):
         """Wait for both gateways and the demo node."""
         _wait_for_health(BASE_URL_PRIMARY, timeout=60.0)
         _wait_for_app(BASE_URL_PRIMARY, APP_ID, timeout=60.0)
-        # Allow a few discovery refresh cycles so the entity is stable
-        time.sleep(3.0)
+        # test_01 waits for two refresh passes: launch_testing hands proc_output
+        # to test methods, not to setUpClass.
         # The secondary is not running yet: it starts once test_01 opens the
         # gate, and test_03 waits for it there. The gate file is dropped at the
         # end of the class so a rerun in the same temp directory cannot inherit
@@ -210,12 +209,14 @@ class TestTriggersPersistent(GatewayTestCase):
     # ------------------------------------------------------------------
 
     # @verifies REQ_INTEROP_029
-    def test_01_create_persistent_trigger(self):
+    def test_01_create_persistent_trigger(self, proc_output, primary):
         """POST persistent=true trigger on primary gateway returns 201.
 
         Creates the trigger that will later be verified on the secondary
         (restarted) gateway instance.
         """
+        # Two refresh passes with the app listed, so the entity is stable
+        wait_refresh_passes(proc_output, primary, BASE_URL_PRIMARY, 2)
         body = {
             'resource': RESOURCE_URI,
             'trigger_condition': {'condition_type': 'OnChange'},
@@ -240,7 +241,19 @@ class TestTriggersPersistent(GatewayTestCase):
         # Stash the ID for subsequent tests.
         TestTriggersPersistent._trigger_id = trig['id']
 
-        # The persistent trigger is now a row in the shared store, which is the
+        # A non-persistent trigger, created while the secondary has not started:
+        # had it been stored, the secondary's one-time restore would load it,
+        # and test_05 would see it.
+        ephemeral = requests.post(
+            f'{BASE_URL_PRIMARY}/apps/{APP_ID}/triggers',
+            json={**body, 'persistent': False},
+            timeout=5,
+        )
+        self.assertEqual(ephemeral.status_code, 201, f'Create failed: {ephemeral.text}')
+        self.assertFalse(ephemeral.json().get('persistent'), 'trigger must not be persistent')
+        TestTriggersPersistent._ephemeral_id = ephemeral.json()['id']
+
+        # Both triggers now exist before the secondary starts, which is the
         # precondition the secondary's restore path needs. Opening the gate
         # starts it.
         with open(GATE_PATH, 'w', encoding='utf-8') as gate:
@@ -272,7 +285,7 @@ class TestTriggersPersistent(GatewayTestCase):
     # Test 03: trigger is restored on the SECONDARY (restarted) gateway
     # ------------------------------------------------------------------
 
-    def test_03_trigger_restored_on_secondary(self):
+    def test_03_trigger_restored_on_secondary(self, proc_output, secondary):
         """Persistent trigger is restored on a gateway pointing to the same DB.
 
         The secondary gateway starts with ``on_restart_behavior=restore`` and
@@ -288,7 +301,8 @@ class TestTriggersPersistent(GatewayTestCase):
         # the first point at which it can be up at all.
         _wait_for_health(BASE_URL_SECONDARY, timeout=60.0)
         _wait_for_app(BASE_URL_SECONDARY, APP_ID, timeout=30.0)
-        time.sleep(2.0)  # Allow discovery to stabilize
+        # Two refresh passes with the app listed, so the entity is stable
+        wait_refresh_passes(proc_output, secondary, BASE_URL_SECONDARY, 2)
 
         deadline = time.monotonic() + 15.0
         found = False
@@ -348,26 +362,13 @@ class TestTriggersPersistent(GatewayTestCase):
     # ------------------------------------------------------------------
 
     def test_05_non_persistent_trigger_not_restored(self):
-        """A trigger created with persistent=false on primary is absent on secondary."""
-        # Create a non-persistent trigger on the primary gateway.
-        body = {
-            'resource': RESOURCE_URI,
-            'trigger_condition': {'condition_type': 'OnChange'},
-            'multishot': True,
-            'persistent': False,
-            'lifetime': 3600,
-        }
-        r = requests.post(
-            f'{BASE_URL_PRIMARY}/apps/{APP_ID}/triggers',
-            json=body,
-            timeout=5,
-        )
-        self.assertEqual(r.status_code, 201, f'Create failed: {r.text}')
-        ephemeral_id = r.json()['id']
+        """A trigger created with persistent=false on primary is absent on secondary.
 
-        # Give secondary a moment to sync if it were to (it should not).
-        time.sleep(1.0)
-
+        test_01 created it before the secondary started, and test_03 waited for
+        the secondary, so its restore has run.
+        """
+        ephemeral_id = self._ephemeral_id
+        self.assertTrue(ephemeral_id, 'test_01 must set _ephemeral_id before test_05 runs')
         r = requests.get(
             f'{BASE_URL_SECONDARY}/apps/{APP_ID}/triggers/{ephemeral_id}',
             timeout=5,

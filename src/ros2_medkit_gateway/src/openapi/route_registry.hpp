@@ -74,6 +74,7 @@ struct RouteGate {
   std::function<bool()> available;
   /// Returned when `available()` is false.
   ErrorInfo unavailable;
+  std::optional<unsigned int> retry_after_seconds;
 };
 
 /// Shared handle to a route's gate. An empty optional means "no gate". Held by
@@ -340,7 +341,7 @@ class RouteEntry {
   ///
   /// **Hand-applied, and only half-checked - do not read it as derived.** The
   /// header read that decides the 409 lives in
-  /// `HandlerContext::validate_lock_access`, which 12 handlers call; a
+  /// `HandlerContext::validate_lock_access`, which 15 handlers call; a
   /// registration cannot see through that call, and the document is
   /// regenerated per `/docs` request rather than captured at registration
   /// time. Nothing therefore infers this marker from the handler: omitting the
@@ -394,7 +395,9 @@ class RouteEntry {
   /// The status is declared via `errors()`, which means a sub-400
   /// `unavailable.http_status` is rejected and surfaced by
   /// `validate_completeness()` rather than silently published.
-  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable);
+  /// Set Retry-After on the unavailable response when a retry interval is supplied.
+  RouteEntry & gated_on(std::function<bool()> available, ErrorInfo unavailable,
+                        std::optional<unsigned int> retry_after_seconds = std::nullopt);
 
   /// Hide this route from the OpenAPI spec output.
   /// The route is still registered with cpp-httplib and serves HTTP requests,
