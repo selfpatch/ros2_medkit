@@ -47,12 +47,14 @@ services:
 
   robot:
     <<: *image
-    command: ros2 launch offmission_robot base.launch.py
+    command: /robot.sh
     environment:
       <<: *partition
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-17}
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
     shm_size: 512m
+    # Only for the cable of the inspection camera, see src/offmission_camera.
+    cap_add: [NET_ADMIN, SYS_ADMIN]
     stop_signal: SIGINT
     depends_on:
       sim:

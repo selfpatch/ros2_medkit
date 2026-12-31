@@ -1,0 +1,8 @@
+# Check the newest image of the inspection camera.
+string run_id
+uint16 row
+uint16 number
+---
+bool success
+string message
+InspectionResult result

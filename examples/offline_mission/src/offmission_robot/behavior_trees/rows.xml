@@ -1,0 +1,23 @@
+<!-- Follow the row. Between the panels there is no room to turn, so the robot never does that by
+     itself. When it gets stuck, it clears its obstacle maps and waits. -->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="8" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="0.5">
+          <ReactiveSequence>
+            <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.7"/>
+            <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"
+                                     error_code_id="{compute_path_error_code}"/>
+          </ReactiveSequence>
+        </RateController>
+        <FollowPath path="{path}" controller_id="FollowPath" error_code_id="{follow_path_error_code}"/>
+      </PipelineSequence>
+      <Sequence name="Recovery">
+        <ClearEntireCostmap name="ClearLocal" service_name="local_costmap/clear_entirely_local_costmap"/>
+        <ClearEntireCostmap name="ClearGlobal" service_name="global_costmap/clear_entirely_global_costmap"/>
+        <Delay delay_msec="2000"><AlwaysSuccess/></Delay>
+      </Sequence>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

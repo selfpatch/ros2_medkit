@@ -49,6 +49,7 @@ class Recorder:
         self.current = 0.0
         self.clock = None
         self.lamp = None
+        self.lamps = set()
         self.count = {'scan': 0, 'image': 0}
         node.create_subscription(Odometry, '/truth', self.on_truth, qos_profile_sensor_data)
         node.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
@@ -65,7 +66,9 @@ class Recorder:
         self.clock = message.clock.sec + message.clock.nanosec * 1e-9
 
     def on_lamp(self, message):
-        self.lamp = 'green' if message.g > 0.7 > message.r else 'other'
+        green, yellow = message.g > 0.7 > message.r, message.r > 0.7 and message.g > 0.4
+        self.lamp = 'green' if green else 'yellow' if yellow else 'red'
+        self.lamps.add(self.lamp)
 
     def on_sensor(self, name):
         self.count[name] += 1
@@ -114,6 +117,7 @@ def check(node, recorder):
         return [('data from the simulator', False)]
     wall_start, sim_start = time.monotonic(), recorder.clock
     recorder.count.update(scan=0, image=0)
+    recorder.lamps.clear()
     went_up, up = drive(node, recorder)
     wall, sim = time.monotonic() - wall_start, recorder.clock - sim_start
     rate = {name: count / wall for name, count in recorder.count.items()}
@@ -139,7 +143,8 @@ def check(node, recorder):
         (f'at most {off_lane[0]:.2f} m and {off_lane[1]:.2f} m beside the lane',
          max(off_lane) < 0.3),
         (f'moved {creep * 100:.1f} cm in 10 s while parked on the slope', creep < 0.005),
-        ('the robot asks for a green lamp', recorder.lamp == 'green'),
+        ('green lamp during the drive', 'green' in recorder.lamps),
+        (f'{recorder.lamp} lamp away from the depot', recorder.lamp == 'yellow'),
         (f'simulation speed {sim / wall:.2f} over {wall:.0f} s', 0.95 < sim / wall < 1.05),
         (f'{rate["scan"]:.1f} LiDAR scans per second', rate['scan'] > 9.0),
         (f'{rate["image"]:.1f} front camera images per second', rate['image'] > 4.5),

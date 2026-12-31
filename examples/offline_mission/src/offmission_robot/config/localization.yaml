@@ -1,0 +1,80 @@
+# Copyright 2026 ahmedsleem109
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Two filters: the wheels and the IMU give a smooth position (odom), GNSS keeps it at the right
+# place in the field (map).
+#
+# The rows of the _config lists: position, angle, speed, angular speed, acceleration.
+ekf_odom:
+  ros__parameters:
+    use_sim_time: true
+    frequency: 50.0
+    two_d_mode: true
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: odom
+    odom0: /wheel_odom
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true, true, false,
+                   false, false, false,
+                   false, false, false]
+    imu0: /imu
+    imu0_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
+
+ekf_map:
+  ros__parameters:
+    use_sim_time: true
+    frequency: 20.0
+    two_d_mode: true
+    transform_time_offset: 0.05
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: map
+    odom0: /wheel_odom
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true, true, false,
+                   false, false, false,
+                   false, false, false]
+    odom1: /gnss_odom
+    odom1_config: [true, true, false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    imu0: /imu
+    imu0_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
+
+navsat_transform:
+  ros__parameters:
+    use_sim_time: true
+    frequency: 10.0
+    use_local_cartesian: true
+    # Where x and y are zero on the map, the same place as in sim/make_world.py.
+    wait_for_datum: true
+    datum: [37.4, -5.9, 0.0]
+    zero_altitude: true
+    yaw_offset: 0.0
+    magnetic_declination_radians: 0.0

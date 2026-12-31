@@ -215,8 +215,47 @@ class World:
                 scale=f'{size:.2f} {size:.2f} {size * 1.1:.2f}'))
         yield static_model('surroundings', ''.join(parts))
 
+    @staticmethod
+    def camera(name, topic, size, view, pose):
+        return f"""
+      <sensor name="{name}" type="camera">
+        <pose>{pose}</pose><topic>{topic}</topic>
+        <gz_frame_id>{name}_optical</gz_frame_id><update_rate>5</update_rate>
+        <always_on>1</always_on>
+        <camera>
+          <horizontal_fov>{view}</horizontal_fov>
+          <image><width>{size[0]}</width><height>{size[1]}</height><format>R8G8B8</format></image>
+          <clip><near>.05</near><far>250</far></clip>
+        </camera>
+      </sensor>"""
+
+    def camera_head(self):
+        """Return the inspection camera. It turns on the mast to the angle on camera_pan."""
+        size = (960, 540) if self.high else (480, 270)
+        # Not on the topic of an image for ROS: the robot gets the images over the cable.
+        sensor = self.camera(
+            'inspection_camera', '/robot/inspection_camera_raw', size, 1.25, '.095 0 .055 0 .10 0')
+        controller = system('joint-position-controller', 'JointPositionController', """
+      <joint_name>camera_pan</joint_name><topic>/robot/camera_pan</topic>
+      <p_gain>6</p_gain><d_gain>.8</d_gain><cmd_max>5</cmd_max><cmd_min>-5</cmd_min>""")
+        return f"""
+    <link name="camera_head"><pose>-.08 0 1.10 0 0 0</pose>
+      {inertial(CAMERA_HEAD_KG, .15, .1, .1, '0 0 .05 0 0 0')}
+      {self.visual('camera_head', 'camera_head.glb')}{sensor}
+    </link>
+    <joint name="camera_pan" type="revolute">
+      <parent>base_link</parent><child>camera_head</child>
+      <axis><xyz>0 0 1</xyz>
+        <limit><lower>-3.2</lower><upper>3.2</upper><effort>8</effort><velocity>1.5</velocity></limit>
+        <dynamics><damping>.3</damping></dynamics>
+      </axis>
+    </joint>
+    {controller}"""
+
     def sensors(self):
         size = (640, 360) if self.high else (320, 180)
+        front_camera = self.camera(
+            'front_camera', '/robot/front_camera', size, 1.5, '.51 0 .30 0 0 0')
         rate_noise = ''.join(f'<{a}>{noise(0.002)}</{a}>' for a in 'xyz')
         acceleration_noise = ''.join(f'<{a}>{noise(0.03)}</{a}>' for a in 'xyz')
         # The horizontal noise is in degrees: 1.5 cm, like a receiver with RTK corrections.
@@ -235,17 +274,7 @@ class World:
           <range><min>.35</min><max>25</max><resolution>.01</resolution></range>
           {noise(0.01)}
         </lidar>
-      </sensor>
-      <sensor name="front_camera" type="camera">
-        <pose>.51 0 .30 0 0 0</pose><topic>/robot/front_camera</topic>
-        <gz_frame_id>front_camera_optical</gz_frame_id><update_rate>5</update_rate>
-        <always_on>1</always_on>
-        <camera>
-          <horizontal_fov>1.5</horizontal_fov>
-          <image><width>{size[0]}</width><height>{size[1]}</height><format>R8G8B8</format></image>
-          <clip><near>.05</near><far>250</far></clip>
-        </camera>
-      </sensor>
+      </sensor>{front_camera}
       <sensor name="imu" type="imu">
         <topic>/robot/imu</topic><gz_frame_id>base_link</gz_frame_id>
         <always_on>1</always_on><update_rate>100</update_rate>
@@ -314,11 +343,7 @@ class World:
         <geometry><cylinder><radius>.036</radius><length>.07</length></cylinder></geometry>
         {colour('.9 .6 0', glows=True)}
       </visual>
-    </link>{fixed('lamp')}
-    <link name="camera_head"><pose>-.08 0 1.10 0 0 0</pose>
-      {inertial(CAMERA_HEAD_KG, .15, .1, .1, '0 0 .05 0 0 0')}
-      {self.visual('camera_head', 'camera_head.glb')}
-    </link>{fixed('camera_head')}
+    </link>{fixed('lamp')}{self.camera_head()}
     <link name="payload"><pose>-.30 0 .30 0 0 0</pose>{inertial(PAYLOAD_KG, .1, .2, .1)}
     </link>{fixed('payload')}{wheels}
     {plugin('tyre_grip', 'TyreGrip', '<slip1>.00005</slip1><slip2>.0010</slip2>')}

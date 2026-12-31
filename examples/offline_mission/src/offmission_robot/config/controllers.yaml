@@ -22,6 +22,8 @@ wheels:
     wheel_radius: 0.18
     odom_frame_id: odom
     base_frame_id: base_link
+    # The filter in config/localization.yaml publishes it.
+    enable_odom_tf: false
     publish_rate: 50.0
     cmd_vel_timeout: 0.5
     pose_covariance_diagonal: [0.01, 0.01, 0.1, 0.1, 0.1, 0.05]
