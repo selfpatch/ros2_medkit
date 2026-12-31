@@ -14,11 +14,14 @@
 
 #include <gtest/gtest.h>
 #include <httplib.h>  // NOLINT(build/include_order)
+#include <rcutils/logging.h>
 
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
@@ -272,6 +275,83 @@ TEST_F(TestGatewayNode, test_service_call_timeout_sec_is_clamped_to_the_document
     ASSERT_NE(operation_mgr, nullptr);
     EXPECT_EQ(operation_mgr->service_call_timeout_sec(), expected);
   }
+}
+
+namespace {
+
+std::mutex g_eviction_log_mutex;
+std::vector<std::pair<int, std::string>> g_eviction_logs;
+rcutils_logging_output_handler_t g_prev_eviction_log_handler = nullptr;
+
+void capture_eviction_logs(const rcutils_log_location_t * location, int severity, const char * name,
+                           rcutils_time_point_value_t timestamp, const char * format, va_list * args) {
+  if (format != nullptr && args != nullptr) {
+    va_list copy;
+    va_copy(copy, *args);
+    char buf[512];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    std::vsnprintf(buf, sizeof(buf), format, copy);
+#pragma GCC diagnostic pop
+    va_end(copy);
+    std::lock_guard<std::mutex> lock(g_eviction_log_mutex);
+    g_eviction_logs.emplace_back(severity, std::string(buf));
+  }
+  if (g_prev_eviction_log_handler != nullptr) {
+    g_prev_eviction_log_handler(location, severity, name, timestamp, format, args);
+  }
+}
+
+struct EvictionLogCapture {
+  EvictionLogCapture() {
+    std::lock_guard<std::mutex> lock(g_eviction_log_mutex);
+    g_eviction_logs.clear();
+    g_prev_eviction_log_handler = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(capture_eviction_logs);
+  }
+  ~EvictionLogCapture() {
+    rcutils_logging_set_output_handler(g_prev_eviction_log_handler);
+  }
+  EvictionLogCapture(const EvictionLogCapture &) = delete;
+  EvictionLogCapture & operator=(const EvictionLogCapture &) = delete;
+  EvictionLogCapture(EvictionLogCapture &&) = delete;
+  EvictionLogCapture & operator=(EvictionLogCapture &&) = delete;
+  std::vector<std::pair<int, std::string>> entries() const {
+    std::lock_guard<std::mutex> lock(g_eviction_log_mutex);
+    return g_eviction_logs;
+  }
+};
+
+}  // namespace
+
+TEST_F(TestGatewayNode, test_operation_manager_eviction_logs_warning_to_gateway_logger) {
+  auto * operation_mgr = node_->get_operation_manager();
+  ASSERT_NE(operation_mgr, nullptr);
+
+  ros2_medkit_gateway::ActionGoalInfo info;
+  info.goal_id = "0123456789abcdef0123456789abcdef";
+  info.action_path = "/test/stuck_action";
+  info.action_type = "example_interfaces/action/Fibonacci";
+  info.status = ros2_medkit_gateway::ActionGoalStatus::EXECUTING;
+  const auto stale_time = std::chrono::system_clock::now() - std::chrono::seconds(700);
+  info.created_at = stale_time;
+  info.last_update = stale_time;
+  operation_mgr->inject_tracked_goal_for_testing(info);
+
+  EvictionLogCapture capture;
+  operation_mgr->cleanup_old_goals(std::chrono::seconds(300));
+
+  EXPECT_FALSE(operation_mgr->get_tracked_goal(info.goal_id).has_value());
+
+  bool saw_warning = false;
+  for (const auto & [severity, msg] : capture.entries()) {
+    if (severity == RCUTILS_LOG_SEVERITY_WARN &&
+        msg.find("Evicting stuck action goal '0123456789abcdef0123456789abcdef'") != std::string::npos) {
+      saw_warning = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_warning);
 }
 
 TEST_F(TestGatewayNode, test_version_info_endpoint) {
