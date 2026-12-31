@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <iterator>
 
 #include <lifecycle_msgs/srv/get_state.hpp>
 
@@ -64,14 +65,20 @@ std::optional<std::string> Ros2LifecycleStateReader::get_state(const std::string
   // for the whole timeout and head-of-line-block every other concurrent
   // /status read (ros2_fault_service_transport.cpp keeps wait_for_service
   // outside its executor mutex for the same reason).
-  rclcpp::Client<lifecycle_msgs::srv::GetState>::SharedPtr client;
+  Client::SharedPtr client;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    try {
-      client = client_node_->create_client<lifecycle_msgs::srv::GetState>(get_state_service_path);
-    } catch (const std::exception & e) {
-      RCLCPP_WARN(logger_, "GetState client creation failed for '%s': %s", get_state_service_path.c_str(), e.what());
-      return std::nullopt;
+    const auto kept = clients_.find(get_state_service_path);
+    if (kept != clients_.end()) {
+      client = kept->second;
+    } else {
+      try {
+        client = client_node_->create_client<lifecycle_msgs::srv::GetState>(get_state_service_path);
+      } catch (const std::exception & e) {
+        RCLCPP_WARN(logger_, "GetState client creation failed for '%s': %s", get_state_service_path.c_str(), e.what());
+        return std::nullopt;
+      }
+      clients_.emplace(get_state_service_path, client);
     }
   }
 
@@ -87,10 +94,14 @@ std::optional<std::string> Ros2LifecycleStateReader::get_state(const std::string
     }
   }
 
-  // Destroy the client under the mutex: like create_client, ~Client mutates
+  // Destroy a dropped client under the mutex: like create_client, ~Client mutates
   // client_node_'s registry and would race a concurrent create_client.
   std::lock_guard<std::mutex> lock(mutex_);
   client.reset();
+  // Every path, not only this one: callers do not read a departed node again.
+  for (auto it = clients_.begin(); it != clients_.end();) {
+    it = it->second->service_is_ready() ? std::next(it) : clients_.erase(it);
+  }
   return label;
 }
 

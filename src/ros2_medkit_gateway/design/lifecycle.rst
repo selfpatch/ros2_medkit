@@ -97,7 +97,9 @@ online short-circuits to ``"notReady"`` without a GetState read (an offline node
 linger in the cache. The GetState read runs on a private node and executor (spun inline), so it
 never blocks or races the gateway executor; it is, however, serialized by an internal mutex, so a
 reachable-but-slow managed node holds that mutex across its spin and delays other concurrent
-``/status`` reads for up to the (short) read timeout.
+``/status`` reads for up to the (short) read timeout. The first read of a node creates its
+GetState client and later reads use it again, so polling ``/status`` does not change the ROS 2
+graph. Each read ends by dropping the clients whose service has left the graph.
 
 **Component status:** the synthetic host component (the one carrying ``host_metadata``,
 populated by ``HostInfoProvider``) is ``"ready"`` while the gateway is serving the request -
