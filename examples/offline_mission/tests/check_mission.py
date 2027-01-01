@@ -15,6 +15,7 @@
 """Run missions and compare the result with the exact position from the simulator.
 
     check_mission.py healthy      the short route, with a cable that loses packets for a while
+    check_mission.py restarts     a new mission at the moment in which the last one ends
     check_mission.py stops        starts on the slope: cancel, dead motors, no camera, no Nav2
 
 Runs inside of the robot container, started by run_e2e.sh.
@@ -41,6 +42,8 @@ DOCK = (-2.0, -2.75)
 # The images in front of the dirty panels of row 17, see sim/make_world.py.
 DIRTY_IMAGES = [4, 7, 8, 11]
 LOSS_PERCENT = 5
+RESTARTS = 20
+ABORTS = 3
 
 
 class Robot:
@@ -124,6 +127,54 @@ def lose_packets(percent):
         '-p', f'data: {percent}')
 
 
+def check_restarts(robot):
+    """Start the next mission as soon as the state says that the last one has ended."""
+    handle = robot.start('home', 120)
+    if not handle:
+        return [('the mission starts', False)]
+    robot.finish(handle, 60)
+    refused = {'done': 0, 'canceled': 0}
+    for _ in range(RESTARTS):
+        for route, last in (('short', 'done'), ('home', 'canceled')):
+            future = robot.missions.send_goal_async(StartMission.Goal(route=route))
+            robot.spin_until(future.done, 5)
+            handle = future.result()
+            if not handle.accepted:
+                refused[last] += 1
+                handle = robot.start(route, 10)
+            # The old phase is still there until the first message of this mission.
+            robot.spin_until(lambda: robot.state.route == route, 10)
+            if route == 'short':
+                handle.cancel_goal_async()
+            end = 'canceled' if route == 'short' else 'done'
+            robot.spin_until(lambda: robot.state.phase == end, 60)
+    return [
+        *((f'{count} of {RESTARTS} missions refused right after "{phase}"', count == 0)
+          for phase, count in refused.items()),
+        *check_restart_after_abort(robot)]
+
+
+def check_restart_after_abort(robot):
+    """Unplug the camera, and start the way home when the state says "aborted"."""
+    started = 0
+    for _ in range(ABORTS):
+        handle = robot.start('short', 30)
+        if not handle:
+            break
+        robot.spin_until(lambda: robot.state.route == 'short', 10)
+        run('ip', 'link', 'set', 'cam0', 'down')
+        try:
+            aborted = robot.spin_until(lambda: robot.state.phase == 'aborted', 60)
+            future = robot.missions.send_goal_async(StartMission.Goal(route='home'))
+            robot.spin_until(future.done, 5)
+        finally:
+            run('ip', 'link', 'set', 'cam0', 'up')
+        home = future.result()
+        started += bool(aborted and home.accepted)
+        robot.finish(home if home.accepted else handle, 60)
+    return [(f'{started} of {ABORTS} missions started right after "aborted"', started == ABORTS)]
+
+
 def check_healthy(robot):
     asked = {'loss': False, 'end': False}
 
@@ -140,11 +191,16 @@ def check_healthy(robot):
         return [('the mission starts', False)]
     robot.scan_rates.clear()
     robot.on_state = on_state
+    # The driver counts since its start, and an earlier check can have unplugged the camera.
+    robot.spin_until(lambda: robot.camera.images_delivered, 10)
+    before = robot.camera
     wall_start, sim_start = time.monotonic(), robot.clock
     status, result = robot.finish(handle, 900)
     wall, sim = time.monotonic() - wall_start, robot.clock - sim_start
     dirty = [message.number for message in robot.results if message.dirty]
     slowest = min(robot.scan_rates)
+    resent = robot.camera.packets_resent - before.packets_resent
+    dropped = robot.camera.images_dropped - before.images_dropped
     return [
         (f'mission complete after {wall:.0f} s, reason "{result.reason}"',
          status == GoalStatus.STATUS_SUCCEEDED),
@@ -152,9 +208,8 @@ def check_healthy(robot):
          result.images_done == result.images_planned == 12),
         (f'missing rows {list(result.missing_rows)}', not result.missing_rows),
         (f'dirty panels in the images {dirty}', dirty == DIRTY_IMAGES),
-        (f'{robot.camera.packets_resent} lost packets sent again',
-         robot.camera.packets_resent > 0),
-        (f'{robot.camera.images_dropped} images dropped', robot.camera.images_dropped == 0),
+        (f'{resent} lost packets sent again', resent > 0),
+        (f'{dropped} images dropped', dropped == 0),
         (f'parked {robot.from_dock() * 100:.0f} cm beside the dock', robot.from_dock() < 0.15),
         (f'at least {slowest:.1f} LiDAR scans per second', slowest > 8.0),
         (f'simulation speed {sim / wall:.2f}', 0.95 < sim / wall < 1.05),
@@ -244,7 +299,9 @@ def check_stops(robot):
 
 
 def main():
-    check = {'healthy': check_healthy, 'stops': check_stops}[sys.argv[1]]
+    check = {
+        'healthy': check_healthy, 'restarts': check_restarts,
+        'stops': check_stops}[sys.argv[1]]
     bridge = subprocess.Popen(
         ['ros2', 'run', 'ros_gz_bridge', 'parameter_bridge',
          '/robot/truth@nav_msgs/msg/Odometry[gz.msgs.Odometry',

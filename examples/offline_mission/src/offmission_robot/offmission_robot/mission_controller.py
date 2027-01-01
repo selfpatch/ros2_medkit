@@ -48,7 +48,6 @@ RED = ColorRGBA(r=0.9, g=0.0, b=0.0, a=1.0)
 
 # How often each route visits the rows.
 ROUTES = {'short': 1, 'long': 2, 'home': 0}
-ACTIVE_PHASES = ('driving', 'inspecting', 'returning')
 # The camera looks to the left of the robot, at the panels.
 LOOK_LEFT = math.pi / 2
 LOOK_AHEAD = 0.0
@@ -91,9 +90,10 @@ class MissionController(Node):
             self.plan = yaml.safe_load(file)
         self.rows = {row['number']: row for row in self.plan['rows']}
 
-        self.running = False
+        # The goal of the mission that uses the robot now.
+        self.running = None
         self.reserved_until = 0.0
-        self.goal_lock = threading.Lock()
+        self.goal_lock = threading.Lock()  # for the start and the end of a mission
         self.light = YELLOW
         self.shown_light = None
         self.state = MissionState(phase='idle')
@@ -399,17 +399,27 @@ class MissionController(Node):
         return GoalResponse.REJECT
 
     def run(self, goal):
-        self.running = True
+        self.running = goal
         try:
             return self.run_mission(goal)
         finally:
-            if self.state.phase in ACTIVE_PHASES:
+            if self.running is goal:
                 # An error in this program. The action server logs it and aborts the action.
                 self.send(0.0, 0.0)
                 self.light = RED
-                self.enter('aborted')
+                self.finish('aborted')
+
+    def finish(self, phase, end=lambda: None):
+        """End the mission.
+
+        The lock keeps a new goal waiting until all of this is done. So a client that starts the
+        next mission as soon as it sees the end of this one is not refused.
+        """
+        with self.goal_lock:
+            end()
             self.reserved_until = 0.0
-            self.running = False
+            self.running = None
+            self.enter(phase)
 
     def run_mission(self, goal):
         route = goal.request.route
@@ -428,8 +438,7 @@ class MissionController(Node):
                     self.drive_to(goal, self.plan['cross_x'], lane_y)
                 self.inspect_row(goal, number)
             self.drive_home(goal)
-            goal.succeed()
-            self.enter('done')
+            self.finish('done', goal.succeed)
         except Abort as abort:
             self.give_up(goal, str(abort))
         except Canceled:
@@ -446,7 +455,6 @@ class MissionController(Node):
         self.state.abort_reason = reason
         self.light = RED
         self.get_logger().error(f'mission aborted in row {self.state.row or "-"}: {reason}')
-        self.enter('aborted', self.state.row)
         self.progress_since = time.monotonic()
         try:
             self.drive_home(goal)
@@ -456,15 +464,13 @@ class MissionController(Node):
         except Canceled:
             self.stop_here(goal)
             return
-        goal.abort()
-        self.enter('aborted')
+        self.finish('aborted', goal.abort)
 
     def stop_here(self, goal):
         self.send(0.0, 0.0)
         self.camera_pan.publish(Float64(data=LOOK_AHEAD))
         self.light = YELLOW
-        goal.canceled()
-        self.enter('canceled')
+        self.finish('canceled', goal.canceled)
 
 
 def main():

@@ -49,6 +49,7 @@ check() {
   docker compose exec -T robot /entrypoint.sh python3 - "${@:2}" < "tests/$1"
 }
 if [ "$part" != drive ]; then
+  check check_mission.py restarts
   check check_mission.py healthy
 fi
 if [ "$part" != mission ]; then

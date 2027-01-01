@@ -6,4 +6,4 @@ uint16 row              # 0 when the robot is not in a row
 uint16 images_done
 uint16 images_planned
 uint16[] rows_done
-string abort_reason     # empty, NO_IMAGES, NO_PROGRESS or NAVIGATION
+string abort_reason     # empty, NO_IMAGES, NO_PROGRESS or NAVIGATION. Set before the way home

@@ -174,6 +174,8 @@ them at the same time on one computer, the simulation has to run at real speed.
 
 1. A mission on the short route, with 5 % packet loss for the first half of row 17. All 12 images
    have to arrive, and the inspection has to find the dirty panels.
+2. 20 times in a row, a new mission at the moment in which the last one ends. The same after a
+   mission that was aborted.
 
 `drive`:
 
