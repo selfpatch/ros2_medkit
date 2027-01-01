@@ -148,6 +148,11 @@ class OperationManager {
   ActionGetResultResult get_action_result(const std::string & action_path, const std::string & action_type,
                                           const std::string & goal_id);
 
+  /// Fetch and cache the action result once when a tracked goal is terminal
+  /// and has not yet been fetched. Returns the updated ActionGoalInfo (or
+  /// nullopt if the goal is unknown or evicted while fetching).
+  std::optional<ActionGoalInfo> fetch_goal_result_if_needed(const std::string & goal_id);
+
   /// Get tracked goal info by goal_id.
   std::optional<ActionGoalInfo> get_tracked_goal(const std::string & goal_id) const;
 
@@ -205,6 +210,12 @@ class OperationManager {
   /// reconciled by the cancel-timeout path, so the repair is not optional.
   void unsubscribe_from_action_status(const std::string & action_path);
 
+  /// Subscribe (idempotently) to action feedback updates for @p action_path.
+  void subscribe_to_action_feedback(const std::string & action_path, const std::string & action_type);
+
+  /// Unsubscribe from action feedback updates while no goal remains tracked.
+  void unsubscribe_from_action_feedback(const std::string & action_path);
+
   /// Resolved service / action call budget in seconds. Every service call and
   /// every action RPC (send_goal, cancel_goal, get_result) is bounded by it,
   /// so the value the gateway actually applies is observable rather than
@@ -245,6 +256,10 @@ class OperationManager {
   /// the tracking map, firing the resource-change notifier on transitions.
   void on_status_callback(const std::string & action_path, const std::string & goal_id, ActionGoalStatus status);
 
+  /// Propagate an action feedback sample observed via the action transport
+  /// into the tracking map while the goal is non-terminal.
+  void on_feedback_callback(const std::string & action_path, const std::string & goal_id, const json & feedback);
+
   /// Forward an internal diagnostic to the injected log_sink (if any).
   void emit_log(int level, std::string_view msg) const {
     if (log_sink_) {
@@ -273,6 +288,7 @@ class OperationManager {
   /// Used so cleanup_old_goals can issue a single unsubscribe per path.
   mutable std::mutex subscriptions_mutex_;
   std::map<std::string, bool> subscribed_paths_;
+  std::map<std::string, std::string> subscribed_feedback_paths_;
 
   /// Records of forwarded goals by goal id, and their ids oldest first.
   /// Guarded by forwarded_goals_mutex_, which no other lock is taken under.

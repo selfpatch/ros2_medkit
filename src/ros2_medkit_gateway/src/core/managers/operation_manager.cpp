@@ -40,11 +40,6 @@ constexpr size_t kUuidHexLength = 32;
 /// when an action server crashes.
 constexpr int kStuckGoalAgeMultiplier = 2;
 
-bool is_terminal_status(ActionGoalStatus status) {
-  return status == ActionGoalStatus::SUCCEEDED || status == ActionGoalStatus::CANCELED ||
-         status == ActionGoalStatus::ABORTED;
-}
-
 }  // namespace
 
 OperationManager::OperationManager(std::shared_ptr<ServiceTransport> service_transport,
@@ -68,13 +63,20 @@ void OperationManager::shutdown() {
   // tear down its underlying ROS state safely (idempotent on the transport
   // side too).
   std::map<std::string, bool> paths_to_drop;
+  std::map<std::string, std::string> feedback_paths_to_drop;
   {
     std::lock_guard<std::mutex> lock(subscriptions_mutex_);
     paths_to_drop.swap(subscribed_paths_);
+    feedback_paths_to_drop.swap(subscribed_feedback_paths_);
   }
   for (const auto & [path, _] : paths_to_drop) {
     if (action_transport_) {
       action_transport_->unsubscribe_status(path);
+    }
+  }
+  for (const auto & [path, _] : feedback_paths_to_drop) {
+    if (action_transport_) {
+      action_transport_->unsubscribe_feedback(path);
     }
   }
 
@@ -256,6 +258,7 @@ ActionSendGoalResult OperationManager::send_action_goal(const std::string & acti
   if (result.success && result.goal_accepted && !result.goal_id.empty()) {
     track_goal(result.goal_id, action_path, action_type, entity_id, entity_type, owner_id);
     subscribe_to_action_status(action_path);
+    subscribe_to_action_feedback(action_path, action_type);
     update_goal_status(result.goal_id, ActionGoalStatus::EXECUTING);
   }
 
@@ -379,8 +382,44 @@ ActionGetResultResult OperationManager::get_action_result(const std::string & ac
 
   if (result.success) {
     update_goal_status(goal_id, result.status);
+    std::lock_guard<std::mutex> lock(goals_mutex_);
+    auto it = tracked_goals_.find(goal_id);
+    if (it != tracked_goals_.end()) {
+      it->second.result = result.result;
+      it->second.result_fetched = true;
+    }
   }
   return result;
+}
+
+std::optional<ActionGoalInfo> OperationManager::fetch_goal_result_if_needed(const std::string & goal_id) {
+  std::string action_path;
+  std::string action_type;
+  {
+    std::lock_guard<std::mutex> lock(goals_mutex_);
+    auto it = tracked_goals_.find(goal_id);
+    if (it == tracked_goals_.end()) {
+      return std::nullopt;
+    }
+    if (!is_terminal_status(it->second.status) || it->second.result_fetched || !action_transport_) {
+      return it->second;
+    }
+    action_path = it->second.action_path;
+    action_type = it->second.action_type;
+  }
+
+  auto res = get_action_result(action_path, action_type, goal_id);
+
+  std::lock_guard<std::mutex> lock(goals_mutex_);
+  auto it = tracked_goals_.find(goal_id);
+  if (it == tracked_goals_.end()) {
+    return std::nullopt;
+  }
+  it->second.result_fetched = true;
+  if (res.success) {
+    it->second.result = std::move(res.result);
+  }
+  return it->second;
 }
 
 std::optional<ActionGoalInfo> OperationManager::get_tracked_goal(const std::string & goal_id) const {
@@ -565,6 +604,7 @@ void OperationManager::cleanup_old_goals(std::chrono::seconds max_age) {
     auto remaining_goals = get_goals_for_action(action_path);
     if (remaining_goals.empty()) {
       unsubscribe_from_action_status(action_path);
+      unsubscribe_from_action_feedback(action_path);
     }
   }
 }
@@ -666,6 +706,70 @@ void OperationManager::on_status_callback(const std::string & action_path, const
     goal_json["status"] = action_status_to_string(status);
     notifier_->notify("operations", entity_type, entity_id, goal_id, goal_json);
   }
+}
+
+void OperationManager::subscribe_to_action_feedback(const std::string & action_path, const std::string & action_type) {
+  if (!action_transport_) {
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    if (subscribed_feedback_paths_.count(action_path) > 0) {
+      return;
+    }
+    subscribed_feedback_paths_[action_path] = action_type;
+  }
+
+  action_transport_->subscribe_feedback(
+      action_path, action_type, [this](const std::string & path, const std::string & goal_id, const json & feedback) {
+        on_feedback_callback(path, goal_id, feedback);
+      });
+}
+
+void OperationManager::unsubscribe_from_action_feedback(const std::string & action_path) {
+  std::string action_type;
+  bool was_subscribed = false;
+  {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    if (has_goals_for_action(action_path)) {
+      return;
+    }
+    auto it = subscribed_feedback_paths_.find(action_path);
+    if (it != subscribed_feedback_paths_.end()) {
+      action_type = it->second;
+      subscribed_feedback_paths_.erase(it);
+      was_subscribed = true;
+    }
+  }
+  if (!was_subscribed || !action_transport_) {
+    return;
+  }
+  action_transport_->unsubscribe_feedback(action_path);
+
+  auto latest = get_latest_goal_for_action(action_path);
+  if (!latest.has_value()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    subscribed_feedback_paths_.erase(action_path);
+  }
+  subscribe_to_action_feedback(action_path, latest->action_type.empty() ? action_type : latest->action_type);
+}
+
+void OperationManager::on_feedback_callback(const std::string & action_path, const std::string & goal_id,
+                                            const json & feedback) {
+  std::lock_guard<std::mutex> lock(goals_mutex_);
+  auto it = tracked_goals_.find(goal_id);
+  if (it == tracked_goals_.end() || it->second.action_path != action_path) {
+    return;
+  }
+  if (is_terminal_status(it->second.status)) {
+    return;
+  }
+  it->second.last_feedback = feedback;
+  it->second.last_update = std::chrono::system_clock::now();
 }
 
 }  // namespace ros2_medkit_gateway

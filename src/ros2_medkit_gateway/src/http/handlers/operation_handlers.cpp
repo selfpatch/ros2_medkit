@@ -2005,11 +2005,19 @@ http::Result<dto::OperationExecution> OperationHandlers::get_execution(const htt
     return tl::make_unexpected(goal_info.error());
   }
 
+  if (is_terminal_status(goal_info->status) && !goal_info->result_fetched) {
+    if (auto refreshed = operation_mgr->fetch_goal_result_if_needed(execution_id)) {
+      *goal_info = std::move(*refreshed);
+    }
+  }
+
   dto::OperationExecution exec_dto;
   exec_dto.status = sovd_status_from_ros2(goal_info->status);
   exec_dto.capability = "execute";
 
-  if (!goal_info->last_feedback.is_null() && !goal_info->last_feedback.empty()) {
+  if (!goal_info->result.is_null() && !goal_info->result.empty()) {
+    exec_dto.parameters = goal_info->result;
+  } else if (!goal_info->last_feedback.is_null() && !goal_info->last_feedback.empty()) {
     exec_dto.parameters = goal_info->last_feedback;
   }
 

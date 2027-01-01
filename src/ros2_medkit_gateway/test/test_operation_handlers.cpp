@@ -33,6 +33,7 @@
 #include <variant>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/area.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -124,6 +125,11 @@ class TestLongCalibrationActionServer : public rclcpp::Node {
     auto feedback = std::make_shared<Fibonacci::Feedback>();
     auto result = std::make_shared<Fibonacci::Result>();
     const auto goal = goal_handle->get_goal();
+    if (goal->order == -99) {
+      result->sequence = {-99};
+      goal_handle->abort(result);
+      return;
+    }
     const size_t target_length = static_cast<size_t>(std::max<int32_t>(goal->order, 2));
     feedback->sequence = {0, 1};
 
@@ -793,8 +799,18 @@ TEST_F(OperationHandlersFixtureTest, ListExecutionsOnAPluginEntityRefusesAnUnkno
 }
 
 TEST_F(OperationHandlersFixtureTest, GetExecutionContainsStatusFields) {
-  const auto execution_id = create_action_execution();
-  ASSERT_FALSE(execution_id.empty());
+  // Inject a synthetic goal so live 10Hz server feedback cannot overwrite {"progress": 50}.
+  const std::string execution_id = "fedcba9876543210fedcba9876543210";
+  ActionGoalInfo info;
+  info.goal_id = execution_id;
+  info.action_path = "/powertrain/engine/long_calibration";
+  info.action_type = "example_interfaces/action/Fibonacci";
+  info.entity_id = "engine";
+  info.entity_type = SovdEntityType::COMPONENT;
+  info.status = ActionGoalStatus::EXECUTING;
+  info.created_at = std::chrono::system_clock::now();
+  info.last_update = info.created_at;
+  gateway_node_->get_operation_manager()->inject_tracked_goal_for_testing(std::move(info));
   gateway_node_->get_operation_manager()->update_goal_feedback(execution_id, json{{"progress", 50}});
 
   auto raw_req =
@@ -1027,4 +1043,74 @@ TEST_F(OperationHandlersFixtureTest, UpdateExecutionMissingCapabilityReturns400A
   json bad_body = json{{"parameters", {{"order", 8}}}};
   auto parsed = dto::JsonReader<dto::ExecutionUpdateRequest>::read(bad_body);
   EXPECT_FALSE(parsed.has_value());
+}
+
+TEST_F(OperationHandlersFixtureTest, GetExecutionPopulatesFeedbackWhileRunningAndResultOnCompletion) {
+  const auto execution_id = create_action_execution(10);
+  ASSERT_FALSE(execution_id.empty());
+
+  auto raw_req =
+      make_request_with_match("/api/v1/components/engine/operations/long_calibration/executions/" + execution_id,
+                              R"(/api/v1/components/([^/]+)/operations/([^/]+)/executions/([^/]+))");
+  http::TypedRequest typed(raw_req);
+
+  // Live feedback arrives while running.
+  std::optional<dto::OperationExecution> running_exec;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        auto res = handlers_->get_execution(typed);
+        if (!res.has_value() || !res->parameters.has_value() || !res->parameters->contains("sequence")) {
+          return false;
+        }
+        running_exec = *res;
+        return res->status == "running";
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(running_exec.has_value());
+  EXPECT_GE((*running_exec->parameters)["sequence"].size(), 3u);
+
+  // Once completed, parameters carries the final action result.
+  std::optional<dto::OperationExecution> done_exec;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        auto res = handlers_->get_execution(typed);
+        if (!res.has_value() || res->status != "completed") {
+          return false;
+        }
+        done_exec = *res;
+        return true;
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(done_exec.has_value());
+  ASSERT_TRUE(done_exec->parameters.has_value());
+  EXPECT_EQ((*done_exec->parameters)["sequence"].size(), 10u);
+  ASSERT_TRUE(done_exec->x_medkit.has_value());
+  EXPECT_EQ(done_exec->x_medkit->ros2_status, "succeeded");
+}
+
+TEST_F(OperationHandlersFixtureTest, GetExecutionPopulatesResultWhenAborted) {
+  const auto execution_id = create_action_execution(-99);
+  ASSERT_FALSE(execution_id.empty());
+
+  auto raw_req =
+      make_request_with_match("/api/v1/components/engine/operations/long_calibration/executions/" + execution_id,
+                              R"(/api/v1/components/([^/]+)/operations/([^/]+)/executions/([^/]+))");
+  http::TypedRequest typed(raw_req);
+
+  std::optional<dto::OperationExecution> aborted_exec;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        auto res = handlers_->get_execution(typed);
+        if (!res.has_value() || res->status != "failed") {
+          return false;
+        }
+        aborted_exec = *res;
+        return true;
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(aborted_exec.has_value());
+  ASSERT_TRUE(aborted_exec->x_medkit.has_value());
+  EXPECT_EQ(aborted_exec->x_medkit->ros2_status, "aborted");
+  ASSERT_TRUE(aborted_exec->parameters.has_value());
+  EXPECT_EQ((*aborted_exec->parameters)["sequence"], json({-99}));
 }

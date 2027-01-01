@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/serialized_message.hpp>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -84,6 +85,11 @@ class Ros2ActionTransport : public ActionTransport {
 
   bool is_goal_served(const std::string & action_path, const std::string & goal_id) const override;
 
+  void subscribe_feedback(const std::string & action_path, const std::string & action_type,
+                          FeedbackCallback callback) override;
+
+  void unsubscribe_feedback(const std::string & action_path) override;
+
  private:
   /// Cached internal-service clients for one action path.
   struct ActionClientSet {
@@ -111,6 +117,9 @@ class Ros2ActionTransport : public ActionTransport {
 
   void on_status_msg(const std::string & action_path, const action_msgs::msg::GoalStatusArray::ConstSharedPtr & msg);
 
+  void on_feedback_msg(const std::string & action_path, const std::string & feedback_msg_type,
+                       const std::shared_ptr<const rclcpp::SerializedMessage> & msg);
+
   rclcpp::Node * node_;
   /// Shared Reentrant group for RPC response dispatch and shared
   /// MutuallyExclusive group for status subscriptions; owned here because
@@ -133,6 +142,8 @@ class Ros2ActionTransport : public ActionTransport {
   std::map<std::string, rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr> status_subscriptions_;
   std::map<std::string, StatusCallback> status_callbacks_;
   std::map<std::string, LastStatus> last_status_;
+  std::map<std::string, rclcpp::GenericSubscription::SharedPtr> feedback_subscriptions_;
+  std::map<std::string, FeedbackCallback> feedback_callbacks_;
 };
 
 }  // namespace ros2_medkit_gateway::ros2
