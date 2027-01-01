@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Loads ROS 2 and the packages of the example, then runs the command.
+# Loads ROS 2, ros2_medkit and the packages of the example, then runs the command.
 set -e
 # shellcheck source=/dev/null
 source /opt/ros/jazzy/setup.bash
+# shellcheck source=/dev/null
+source /opt/medkit/setup.bash
 # shellcheck source=/dev/null
 source /opt/offmission/setup.bash
 exec "$@"

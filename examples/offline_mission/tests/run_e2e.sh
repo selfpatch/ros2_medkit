@@ -14,19 +14,23 @@
 # limitations under the License.
 
 # Starts the example without a window and checks it.
+#   run_e2e.sh ready      the check before a mission, and a start from the REST API
 #   run_e2e.sh mission    a mission on the short route
 #   run_e2e.sh drive      a drive up row 17, then missions that have to stop
-#   run_e2e.sh            both, one after the other
+#   run_e2e.sh            all, one after the other
 # It has its own compose project, so a running example is not touched. Set KEEP=1 to leave it
 # running.
 set -e
 cd "$(dirname "$0")/.."
 part=${1:-all}
 case $part in
-  mission | drive | all) ;;
-  *) echo "usage: run_e2e.sh [mission|drive]" >&2; exit 2 ;;
+  ready | mission | drive | all) ;;
+  *) echo "usage: run_e2e.sh [ready|mission|drive]" >&2; exit 2 ;;
 esac
 export COMPOSE_PROJECT_NAME=offline-mission-e2e-$part
+export COMPOSE_FILE=${COMPOSE_FILE:-compose.yaml}:tests/small_disk.yaml
+# Any free port, the checks run inside of the container.
+export MEDKIT_PORT=0
 
 finish() {
   status=$?
@@ -34,25 +38,32 @@ finish() {
     docker compose logs --no-color --tail 60 || true
   fi
   if [ -z "$KEEP" ]; then
-    docker compose down --timeout 5
+    docker compose down --volumes --timeout 5
   fi
   exit $status
 }
 trap finish EXIT
 
 # A robot of an earlier run with KEEP=1 is not at the depot any more.
-docker compose down --timeout 5
-docker compose up --build --detach --wait sim robot
+docker compose down --volumes --timeout 5
 
 check() {
   echo "== $*"
   docker compose exec -T robot /entrypoint.sh python3 - "${@:2}" < "tests/$1"
 }
-if [ "$part" != drive ]; then
+if [ "$part" = ready ] || [ "$part" = all ]; then
+  RECORDING=false docker compose up --build --detach --wait sim robot
+  check check_ready.py recorder_off
+fi
+docker compose up --build --detach --wait sim robot
+if [ "$part" = ready ] || [ "$part" = all ]; then
+  check check_ready.py all
+fi
+if [ "$part" = mission ] || [ "$part" = all ]; then
   check check_mission.py restarts
   check check_mission.py healthy
 fi
-if [ "$part" != mission ]; then
+if [ "$part" = drive ] || [ "$part" = all ]; then
   check check_drive.py
   check check_mission.py stops
 fi

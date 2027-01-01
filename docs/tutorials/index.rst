@@ -46,6 +46,11 @@ Demos
    Walkthroughs for running ros2_medkit with demo systems including
    the built-in sensor demo and TurtleBot3 simulation.
 
+`Offline mission example <https://github.com/selfpatch/ros2_medkit/tree/main/examples/offline_mission>`_
+   An inspection robot in a simulated solar farm. Its first guide answers
+   `"Is the robot ready?" <https://github.com/selfpatch/ros2_medkit/blob/main/examples/offline_mission/docs/ready.md>`_
+   with a check before the mission.
+
 Discovery Tutorials
 -------------------
 

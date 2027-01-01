@@ -2,18 +2,20 @@
 
 A simulated solar farm in Gazebo and an inspection robot with ROS 2 Jazzy. The robot drives
 along the rows with Nav2, up a slope and over rough ground, and takes 12 images of the panels
-in row 17 to find the dirty ones.
+in row 17 to find the dirty ones. ros2_medkit runs on the robot: it says if the robot is ready,
+starts the mission and keeps the faults with their recordings.
 
 ![The robot on the path beside row 17, behind it the depot with two charging stations](docs/field.jpg)
 
-This is a part of the example: the field, the robot and its mission. Faults on purpose, the
-missions without a network and ros2_medkit follow, see
-[#1041](https://github.com/selfpatch/ros2_medkit/issues/1041) to
+This is a part of the example. Missions without a network and faults on purpose follow, see
+[#1042](https://github.com/selfpatch/ros2_medkit/issues/1042) to
 [#1045](https://github.com/selfpatch/ros2_medkit/issues/1045).
 
 ## Run it
 
-You need Linux, Docker with Compose, and about 6 GB of free disk space. No graphics card.
+You need Linux, Docker with Compose, and about 8 GB of free disk space. No graphics card.
+The first build takes about 25 minutes, because it compiles the gateway and the fault manager of this
+repository.
 
 ```bash
 cd examples/offline_mission
@@ -24,12 +26,19 @@ Wait for the green lamp, or for `Managed nodes are active` in the output. Then s
 a second terminal:
 
 ```bash
-docker compose exec robot /entrypoint.sh ros2 action send_goal --feedback \
-  /mission_controller/start_mission offmission_interfaces/action/StartMission "{route: short}"
+curl -X POST http://localhost:8080/api/v1/apps/commands/operations/start_mission/executions \
+  -H 'Content-Type: application/json' -d '{"parameters": {"route": "short"}}'
 ```
 
+It checks the robot first and says what is wrong when the robot is not ready. The guide
+[Is the robot ready?](docs/ready.md) goes through the check and the start step by step.
+
 With a window that follows the robot (X11 or XWayland), start it with `./window.sh --build`
-instead. `docker compose --profile window down` stops everything.
+instead. `docker compose --profile '*' down` stops everything. The faults and recordings stay in
+a volume, `down --volumes` deletes them.
+
+The port is published on this computer only, because the example has no login. `export MEDKIT_PORT=8081`
+changes it.
 
 The lamp on the mast is green when the robot is ready or on its mission, yellow when it is not
 ready, and red after an aborted mission.
@@ -55,12 +64,13 @@ threads and an RTX 3060:
 | Drawn by | Detail | Window | Simulation speed | LiDAR scans per second |
 |---|---|---|---|---|
 | CPU | low | no | 1.00 | 10.0 |
-| CPU, limited to 4 threads | low | no | 0.97 | 9.7 |
+| CPU, limited to 4 threads | low | no | 0.90 | 9.0 |
 | CPU | high | no | 0.57, the mission was aborted | 5.7 |
 | NVIDIA | high | yes | 1.00 | 10.0 |
 
-With 4 threads there is nothing to spare: the mission works, but the test failed because the rate of
-the LiDAR fell to 8.0 for a moment.
+The rows with low detail are with Medkit on the robot, the others were measured before it was
+added. With 4 threads there is nothing to spare: the mission works, but the test fails, because the
+simulation is too slow and the rate of the LiDAR fell to 3.5 for a moment.
 
 ## The mission
 
@@ -85,7 +95,8 @@ After an abort the robot drives back to the depot, if it can, and the action end
 cancel stops the robot where it is.
 
 A mission is refused while another one runs, while the robot is not ready, and when it is not at
-the depot. The reason is in the output of the robot.
+the depot. The reason is in the output of the robot, and in the REST API in the log of the app
+`mission_controller`.
 
 `drive_row` drives without a mission. Only one of them can run at a time:
 
@@ -112,6 +123,35 @@ docker compose exec robot /entrypoint.sh gz topic -t /robot/camera_loss -m gz.ms
 The container of the robot needs `NET_ADMIN` and `SYS_ADMIN` to lay this cable. A Docker network
 would not do, a container does not notice when it is unplugged there.
 
+## Medkit on the robot
+
+The gateway and the fault manager of ros2_medkit run beside the software of the robot, built from
+this repository. `config/manifest.yaml` of `offmission_robot` names the parts of the robot, its
+apps and its functions:
+
+```bash
+curl -s http://localhost:8080/api/v1/apps | jq -r '.items[].id'
+curl -s http://localhost:8080/api/v1/apps/inspection/data/%2Finspection%2Fstatus | jq .data
+```
+
+A fault gets a recording of all topics, from 10 s before it until 10 s after it. Left out are the
+images, the clock, the log messages and the inside of ros2_control. A fault during
+a recording becomes a part of it, and right after one there is less time before the fault. Nothing
+on the robot reports faults yet.
+
+### selfpatch Platform
+
+An agent can connect the robot to selfpatch Platform (app.selfpatch.ai). It is off by default. In
+the platform open Fleet > Add robot > "Through the selfpatch agent", copy the pairing code and run:
+
+```bash
+docker compose run --rm agent pair --medkit-url http://robot:8080
+docker compose --profile platform up --detach agent
+```
+
+The pairing is kept in the volume `agent-data`. The platform can start the services of the robot,
+so the check is there as `preflight` of the app `commands`, and the mission as `start_mission` and `stop_mission`.
+
 ## What is in it
 
 | Folder | Content |
@@ -121,7 +161,7 @@ would not do, a container does not notice when it is unplugged there.
 | `src/offmission_camera` | The inspection camera with its cable, and its ROS 2 driver |
 | `src/offmission_drive` | ros2_control hardware component: one motor controller for each side |
 | `src/offmission_interfaces` | Messages of the mission, the inspection and the camera |
-| `src/offmission_robot` | Robot description, controllers, navigation, inspection, mission, `drive_row` |
+| `src/offmission_robot` | Robot description, controllers, navigation, inspection, mission, preflight, Medkit config, `drive_row` |
 | `src/offmission_sim` | Gazebo side: grip of the tyres, watchdog of the drive, status light |
 
 Gazebo never gets a speed for the robot. The motor controllers work out a current from the
@@ -140,6 +180,7 @@ no brakes yet, so on the slope it then rolls back.
 | `/mission_controller/state` | Phase, row and images of the mission |
 | `/inspection/status`, `/inspection/result` | Age of the images and rate of the scans, dirt in each image |
 | `/inspection_camera/image`, `/inspection_camera/status` | Images from the driver, and its counters |
+| `/commands/preflight`, `/commands/start_mission`, `/commands/stop_mission` | Services: the check before a mission, its start and its stop |
 | `/camera_pan` | Requested angle of the inspection camera. It is not in TF |
 | `/odometry/global` | Position on the map, from the wheels, the IMU and GNSS |
 
@@ -166,9 +207,17 @@ of the panels or rows. A new row also needs its sign from there.
 tests/run_e2e.sh
 ```
 
-It starts the example without a window in its own Compose project. It takes about 15
-minutes. `tests/run_e2e.sh mission` and `tests/run_e2e.sh drive` run only one part. Do not run
+It starts the example without a window in its own Compose project. It takes about 20
+minutes. `tests/run_e2e.sh ready`, `mission` and `drive` run only one part. Do not run
 them at the same time on one computer, the simulation has to run at real speed.
+
+`ready`, the requests of the guide [Is the robot ready?](docs/ready.md):
+
+1. Without its recorder the robot is not ready, and `start_mission` refuses.
+2. Not ready with too little disk space, with half of the LiDAR scans, with an open fault, and while the
+   fault manager hangs. Ready again after each of them.
+3. A recording of a fault has the time before and after it.
+4. A mission that is started, followed and stopped with the REST API, and a wrong request.
 
 `mission`:
 

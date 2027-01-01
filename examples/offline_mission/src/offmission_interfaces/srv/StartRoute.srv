@@ -1,0 +1,5 @@
+# Check the robot and start a mission. For clients that can call a service, but no action.
+string route            # short, long or home, see StartMission.action
+---
+bool success            # the mission is running
+string message          # why not, or how to follow it

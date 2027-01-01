@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A solar farm in Gazebo and one inspection robot.
+# A solar farm in Gazebo and one inspection robot with ros2_medkit.
 #
 #   docker compose up --build                                       without a window
 #   ./window.sh                                                     with a window (X11)
@@ -20,6 +20,11 @@
 #
 # DETAIL         low (default) runs at real speed without a graphics card, high needs one
 # ROS_DOMAIN_ID  default 17
+# MEDKIT_PORT    port of the REST API on 127.0.0.1, default 8080
+# RECORDING      true (default) or false, a robot that records nothing when a fault happens
+#
+# The faults and recordings of the robot are in the volume "robot-data" and survive a restart, as
+# on a real robot. "docker compose down --volumes" starts clean.
 
 name: offline-mission
 
@@ -34,7 +39,10 @@ x-partition: &partition
 services:
   sim:
     <<: *image
-    build: .
+    # The image contains the gateway and the fault manager of this repository.
+    build:
+      context: ../..
+      dockerfile: examples/offline_mission/Dockerfile
     command: /sim/start_sim.sh
     environment:
       <<: *partition
@@ -52,10 +60,16 @@ services:
       <<: *partition
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-17}
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      RECORDING: ${RECORDING:-true}
     shm_size: 512m
     # Only for the cable of the inspection camera, see src/offmission_camera.
     cap_add: [NET_ADMIN, SYS_ADMIN]
     stop_signal: SIGINT
+    # Without a login, so only for this computer.
+    ports:
+      - 127.0.0.1:${MEDKIT_PORT:-8080}:8080
+    volumes:
+      - robot-data:/data
     depends_on:
       sim:
         condition: service_healthy
@@ -75,3 +89,17 @@ services:
     depends_on:
       sim:
         condition: service_healthy
+
+  # Connects the robot to selfpatch Platform. Only with --profile platform, see README.md.
+  agent:
+    image: ghcr.io/selfpatch/agent:0.8.0
+    profiles: [platform]
+    command: run
+    restart: unless-stopped
+    volumes:
+      - agent-data:/data
+    depends_on: [robot]
+
+volumes:
+  robot-data:
+  agent-data:

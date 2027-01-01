@@ -31,7 +31,7 @@ from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav2_msgs.action import NavigateThroughPoses
 from nav_msgs.msg import Odometry
 from offmission_interfaces.action import StartMission
-from offmission_interfaces.msg import InspectionStatus, MissionState
+from offmission_interfaces.msg import InspectionStatus, MissionState, Problem
 from offmission_interfaces.srv import Inspect
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -93,7 +93,8 @@ class MissionController(Node):
         # The goal of the mission that uses the robot now.
         self.running = None
         self.reserved_until = 0.0
-        self.goal_lock = threading.Lock()  # for the start and the end of a mission
+        # For the start and the end of a mission, and for the state that says if one can start.
+        self.goal_lock = threading.RLock()
         self.light = YELLOW
         self.shown_light = None
         self.state = MissionState(phase='idle')
@@ -108,6 +109,7 @@ class MissionController(Node):
         self.inspection_time = 0.0
         self.navigation_time = 0.0  # when Nav2 last said that it is active
         self.navigation_request = None
+        self.drive_row = False  # drive_row uses the robot
 
         # The mission runs in a thread of its own and waits there, the rest has to go on.
         group = ReentrantCallbackGroup()
@@ -167,17 +169,27 @@ class MissionController(Node):
         # When a part of Nav2 crashes, its manager does not say so, it stops to answer.
         return time.monotonic() - self.navigation_time < 4.0
 
+    def busy(self):
+        """Return what uses the robot now, if anything."""
+        if self.running or time.monotonic() < self.reserved_until:
+            return [Problem(app='mission_controller', text='a mission is running')]
+        if self.drive_row:
+            return [Problem(app='mission_controller', text='drive_row is running')]
+        return []
+
     def not_ready(self, route):
         """Return the reasons why this route cannot start now."""
         reasons = []
         if time.monotonic() - self.pose_time > 1.0:
-            reasons.append('no position')
+            reasons.append(Problem(app='ekf_map', text='no position'))
         elif route != 'home' and distance(self.pose, self.plan['dock']) > 0.5:
-            reasons.append('the robot is not at the depot')
+            reasons.append(Problem(
+                app='mission_controller', text='the robot is not at the depot'))
         if route != 'home' and not self.images_ok():
-            reasons.append('no images from the inspection camera')
+            reasons.append(Problem(
+                app='inspection_camera', text='no images from the inspection camera'))
         if not self.navigation_ok():
-            reasons.append('navigation is not active')
+            reasons.append(Problem(app='bt_navigator', text='navigation is not active'))
         return reasons
 
     # What the robot shows.
@@ -188,6 +200,7 @@ class MissionController(Node):
             self.navigation_state.remove_pending_request(self.navigation_request)
         self.navigation_request = self.navigation_state.call_async(Trigger.Request())
         self.navigation_request.add_done_callback(self.on_navigation_state)
+        self.drive_row = self.drive_row_runs()
         if self.state.phase in ('idle', 'done'):
             self.light = YELLOW if self.not_ready('short') else GREEN
         self.show_light()
@@ -211,7 +224,9 @@ class MissionController(Node):
         # The time of the simulation, without listening to 250 clock messages per second.
         if self.pose_stamp:
             self.state.header.stamp = self.pose_stamp
-        self.state_pub.publish(self.state)
+        with self.goal_lock:
+            self.state.not_ready = self.busy() or self.not_ready('short')
+            self.state_pub.publish(self.state)
 
     def enter(self, phase, row=0):
         self.state.phase = phase
@@ -383,14 +398,12 @@ class MissionController(Node):
 
     def on_goal(self, request):
         with self.goal_lock:
+            self.drive_row = self.drive_row_runs()
             if request.route not in ROUTES:
                 reasons = [f'the route is one of {", ".join(ROUTES)}']
-            elif self.running or time.monotonic() < self.reserved_until:
-                reasons = ['a mission is running']
-            elif self.drive_row_runs():
-                reasons = ['drive_row is running']
             else:
-                reasons = self.not_ready(request.route)
+                reasons = [problem.text
+                           for problem in self.busy() or self.not_ready(request.route)]
             if not reasons:
                 # Only for a moment: when the client is gone already, run() is never called.
                 self.reserved_until = time.monotonic() + 5.0

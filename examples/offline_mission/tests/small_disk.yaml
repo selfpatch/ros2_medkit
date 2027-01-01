@@ -1,0 +1,7 @@
+# The data of the robot on a small disk in memory, so that check_ready.py can fill it.
+volumes:
+  robot-data:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=700m

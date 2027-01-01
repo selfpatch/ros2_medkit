@@ -179,4 +179,5 @@ linkcheck_ignore = [
     r'https://ros\.org/reps/rep-0149\.html',
     # Added by the pull request that links it: 404 on main until that is merged.
     r'https://github\.com/selfpatch/ros2_medkit/tree/main/examples/lerobot-so101',
+    r'https://github\.com/selfpatch/ros2_medkit/(tree|blob)/main/examples/offline_mission.*',
 ]

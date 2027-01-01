@@ -37,6 +37,7 @@ setup(
     description='The inspection robot of the offline mission example.',
     license='Apache-2.0',
     entry_points={'console_scripts': [
+        'commands = offmission_robot.commands:main',
         'drive_row = offmission_robot.drive_row:main',
         'inspection = offmission_robot.inspection:main',
         'mission_controller = offmission_robot.mission_controller:main',
