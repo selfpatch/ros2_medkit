@@ -302,8 +302,17 @@ endif()
     LABELS "integration")
 
   # Rosbag retention pins: a real fault_manager_node, sized payloads, SQLite file.
+  # The probe is preloaded into the node, so a sanitizer build, whose runtime has to come first, has none.
+  set(_stop_order_probe_env "")
+  if(NOT SANITIZER)
+    find_package(rcl REQUIRED)
+    add_library(stop_order_probe MODULE test/stop_order_probe.cpp)
+    medkit_target_dependencies(stop_order_probe rcl)
+    target_link_libraries(stop_order_probe ${CMAKE_DL_LIBS})
+    set(_stop_order_probe_env ENV "STOP_ORDER_PROBE=$<TARGET_FILE:stop_order_probe>")
+  endif()
   medkit_add_launch_test(test_rosbag_quota test/integration/test_rosbag_quota.test.py TIMEOUT 600
-    LABELS "integration")
+    LABELS "integration" ${_stop_order_probe_env})
 
   # max_bags and keep_first per retention rule: the cap, the clear and the eviction order.
   medkit_add_launch_test(test_rosbag_max_bags test/integration/test_rosbag_max_bags.test.py TIMEOUT 600

@@ -30,6 +30,7 @@ import signal
 import sqlite3
 import sys
 import time
+import unittest
 
 from launch import LaunchDescription
 import launch_testing
@@ -59,6 +60,8 @@ VICTIM_FILES = 60000
 CLEARED_REMOVAL = r'Recording removed: (\S+) \(fault cleared\)'
 REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
 LISTED = r'ListRosbags returned \d+ rosbags for entity'
+# Set by CMakeLists.txt; sanitizer builds do not have it.
+STOP_ORDER_PROBE = os.environ.get('STOP_ORDER_PROBE')
 # sqlite3_busy_timeout(db_, 5000) in sqlite_fault_storage.cpp: a refused write waits this long.
 SQLITE_BUSY_TIMEOUT_SEC = 5.0
 
@@ -396,6 +399,12 @@ class TestRosbagQuota(RetentionCase):
             self.assertEqual(fm.terminate(), 0, fm.output()[-3000:])
         self.assertFalse(os.path.exists(bag))
         self.assertEqual(bag_dirs(self.storage), [])
+
+    @unittest.skipUnless(STOP_ORDER_PROBE, 'a sanitizer runtime has to be loaded first')
+    def test_shutdown_waits_for_the_signal_thread(self):
+        """No subscription is destroyed while the signal thread destroys the /rosout publisher."""
+        with self.fm_run(env_extra={'LD_PRELOAD': STOP_ORDER_PROBE}) as fm:
+            self.assertEqual(fm.terminate(), 0, fm.output()[-3000:])
 
     def test_shutdown_drains_queued_removals(self):
         """SIGTERM with clear removals still queued runs them all before the exit."""
