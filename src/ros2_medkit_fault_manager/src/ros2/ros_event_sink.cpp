@@ -20,12 +20,19 @@
 
 namespace ros2_medkit_fault_manager::ros2 {
 
-RosEventSink::RosEventSink(rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr publisher)
-  : publisher_(std::move(publisher)) {
+RosEventSink::RosEventSink(rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr publisher,
+                           rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr history_publisher)
+  : publisher_(std::move(publisher)), history_publisher_(std::move(history_publisher)) {
 }
 
 void RosEventSink::publish(const ros2_medkit::fault_detection::FaultEventRecord & event) {
-  publisher_->publish(to_msg(event));
+  const auto msg = to_msg(event);
+  if (publisher_) {
+    publisher_->publish(msg);
+  }
+  if (history_publisher_) {
+    history_publisher_->publish(msg);
+  }
 }
 
 }  // namespace ros2_medkit_fault_manager::ros2

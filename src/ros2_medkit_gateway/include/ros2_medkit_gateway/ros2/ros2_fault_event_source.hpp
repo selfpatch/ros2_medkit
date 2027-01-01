@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_event_replay_deduplicator.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 
@@ -31,7 +32,11 @@ class Ros2FaultEventSource final : public FaultEventSource {
  public:
   /// @param node Node the subscription lives on; must outlive this object.
   /// @param topic Fully qualified events topic.
-  Ros2FaultEventSource(rclcpp::Node & node, std::string topic);
+  /// @param qos Subscription QoS. Defaults to reliable and volatile so callers
+  ///   such as trigger feeds do not replay events published before startup; the
+  ///   fault SSE stream passes transient_local on ~/events_history to recover
+  ///   events across gateway and fault manager restarts.
+  Ros2FaultEventSource(rclcpp::Node & node, std::string topic, const rclcpp::QoS & qos = rclcpp::QoS(100).reliable());
   ~Ros2FaultEventSource() override;
   Ros2FaultEventSource(const Ros2FaultEventSource &) = delete;
   Ros2FaultEventSource & operator=(const Ros2FaultEventSource &) = delete;
@@ -47,11 +52,16 @@ class Ros2FaultEventSource final : public FaultEventSource {
     Callback callback;  ///< Null once removed. Guarded by `mutex`.
   };
 
-  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg);
+  void on_message(const ros2_medkit_msgs::msg::FaultEvent & msg, const rclcpp::MessageInfo & info);
   void remove(const std::shared_ptr<Subscriber> & subscriber);
 
   rclcpp::Node & node_;
   std::string topic_;
+  rclcpp::QoS qos_;
+  bool deduplicate_replays_{false};
+  /// Guards deduplicator_. Never held while a subscriber callback runs.
+  std::mutex dedup_mutex_;
+  FaultEventReplayDeduplicator deduplicator_;
   /// Guards subscribers_ and subscription_. Never held while a callback runs.
   std::mutex subscribers_mutex_;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

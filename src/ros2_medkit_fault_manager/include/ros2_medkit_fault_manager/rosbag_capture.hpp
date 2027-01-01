@@ -317,8 +317,10 @@ class RosbagCapture {
   std::map<std::string, std::string> resolve_topics() const;
 
   /// Resolve the publisher-offered QoS for a topic so capture is faithful
-  /// (falls back to SensorDataQoS when no publisher is known or qos_match is off)
-  rclcpp::QoS resolve_topic_qos(const std::string & topic) const;
+  /// (falls back to SensorDataQoS when no publisher is known or qos_match is off).
+  /// ros2_medkit_msgs/msg/FaultEvent topics stay volatile so a late-joining
+  /// capture skips historical replay instead of stamping old events with now.
+  rclcpp::QoS resolve_topic_qos(const std::string & topic, const std::string & msg_type = "") const;
 
   /// Compute the entity topic set for a fault (the faulting source node's
   /// pub/sub topics + /tf, intersected with the subscribed set). Empty set =

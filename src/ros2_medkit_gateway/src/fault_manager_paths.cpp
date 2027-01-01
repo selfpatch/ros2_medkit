@@ -84,4 +84,12 @@ std::string build_fault_manager_events_topic(rclcpp::Node * node) {
   return build_fault_manager_events_topic(get_fault_manager_namespace(node));
 }
 
+std::string build_fault_manager_events_history_topic(const std::string & namespace_value) {
+  return build_fault_manager_base_path(namespace_value) + "/events_history";
+}
+
+std::string build_fault_manager_events_history_topic(rclcpp::Node * node) {
+  return build_fault_manager_events_history_topic(get_fault_manager_namespace(node));
+}
+
 }  // namespace ros2_medkit_gateway

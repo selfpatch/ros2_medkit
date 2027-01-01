@@ -59,6 +59,7 @@
 #include "ros2_medkit_fault_manager/rosbag_capture.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
+#include "ros2_medkit_msgs/msg/fault_event.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
 #include "test_log_sink.hpp"
 #include "test_rosbag_rows.hpp"
@@ -1945,6 +1946,188 @@ TEST_F(RosbagCaptureIntegrationTest, RetainedLatchedSamplesHaveNoGaps) {
   EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RING"), sent);
   EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RETAINED"), std::vector<size_t>{sent.back()});
   capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, FaultEventsSubscriptionStaysVolatileAndSkipsStaleReplay) {
+  const std::string events_topic = "/rosbag_test_fault_events";
+  const std::string latched_topic = "/rosbag_test_latched_state";
+  auto events_pub = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(
+      events_topic, rclcpp::QoS(100).reliable().transient_local());
+  auto latched_pub =
+      node_->create_publisher<std_msgs::msg::String>(latched_topic, rclcpp::QoS(1).reliable().transient_local());
+
+  // Publish before RosbagCapture starts so any transient_local subscription replays these.
+  ros2_medkit_msgs::msg::FaultEvent stale_event;
+  stale_event.event_type = ros2_medkit_msgs::msg::FaultEvent::EVENT_CONFIRMED;
+  stale_event.fault.fault_code = "STALE_BEFORE_CAPTURE";
+  events_pub->publish(stale_event);
+
+  std_msgs::msg::String latched_msg;
+  latched_msg.data = "LATCHED_STATE";
+  latched_pub->publish(latched_msg);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "all";
+  rosbag_config.qos_match = true;
+  rosbag_config.duration_sec = 5.0;
+  rosbag_config.duration_after_sec = 0.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  if (!capture.is_running()) {
+    capture.start();
+  }
+
+  std::vector<rclcpp::TopicEndpointInfo> event_subs;
+  std::vector<rclcpp::TopicEndpointInfo> latched_subs;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        if (events_pub->get_subscription_count() == 0 || latched_pub->get_subscription_count() == 0) {
+          return false;
+        }
+        event_subs = node_->get_subscriptions_info_by_topic(events_topic);
+        latched_subs = node_->get_subscriptions_info_by_topic(latched_topic);
+        return event_subs.size() == 1u && latched_subs.size() == 1u;
+      },
+      std::chrono::milliseconds(10000)));
+
+  ASSERT_EQ(event_subs.size(), 1u);
+  EXPECT_EQ(event_subs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  EXPECT_EQ(event_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::Volatile);
+
+  // Regular transient_local topics must keep TransientLocal durability.
+  ASSERT_EQ(latched_subs.size(), 1u);
+  EXPECT_EQ(latched_subs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::TransientLocal);
+
+  // Wait for the latched message to land before publishing the live FaultEvent.
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() >= 1u;
+      },
+      std::chrono::milliseconds(5000)));
+
+  const uint64_t reads_before_live = clock.reads();
+  ros2_medkit_msgs::msg::FaultEvent live_event;
+  live_event.event_type = ros2_medkit_msgs::msg::FaultEvent::EVENT_CONFIRMED;
+  live_event.fault.fault_code = "LIVE_DURING_CAPTURE";
+  events_pub->publish(live_event);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() > reads_before_live;
+      },
+      std::chrono::milliseconds(5000)));
+
+  const FaultId id = rec("TRIGGER_BAG");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(id);
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+
+  rosbag2_storage::StorageOptions options;
+  options.uri = row->file_path;
+  options.storage_id = row->format;
+  rosbag2_cpp::Reader reader;
+  reader.open(options, rosbag2_cpp::ConverterOptions{});
+  rclcpp::Serialization<ros2_medkit_msgs::msg::FaultEvent> event_serialization;
+  rclcpp::Serialization<std_msgs::msg::String> string_serialization;
+
+  std::vector<std::string> recorded_fault_codes;
+  std::vector<std::string> recorded_latched;
+  while (reader.has_next()) {
+    const auto bag_msg = reader.read_next();
+    const rclcpp::SerializedMessage serialized(*bag_msg->serialized_data);
+    if (bag_msg->topic_name == events_topic) {
+      ros2_medkit_msgs::msg::FaultEvent event;
+      event_serialization.deserialize_message(&serialized, &event);
+      recorded_fault_codes.push_back(event.fault.fault_code);
+    } else if (bag_msg->topic_name == latched_topic) {
+      std_msgs::msg::String str;
+      string_serialization.deserialize_message(&serialized, &str);
+      recorded_latched.push_back(str.data);
+    }
+  }
+
+  EXPECT_NE(std::find(recorded_fault_codes.begin(), recorded_fault_codes.end(), "LIVE_DURING_CAPTURE"),
+            recorded_fault_codes.end());
+  EXPECT_EQ(std::find(recorded_fault_codes.begin(), recorded_fault_codes.end(), "STALE_BEFORE_CAPTURE"),
+            recorded_fault_codes.end());
+  EXPECT_NE(std::find(recorded_latched.begin(), recorded_latched.end(), "LATCHED_STATE"), recorded_latched.end());
+}
+
+TEST_F(RosbagCaptureIntegrationTest, BroadDiscoverySkipsOwnEventsHistoryTopic) {
+  auto events_pub = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
+  auto history_pub = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>(
+      "~/events_history", rclcpp::QoS(100).reliable().transient_local());
+  const std::string events_topic = events_pub->get_topic_name();
+  const std::string history_topic = history_pub->get_topic_name();
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "all";
+  rosbag_config.qos_match = true;
+  rosbag_config.duration_sec = 5.0;
+  rosbag_config.duration_after_sec = 0.0;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  if (!capture.is_running()) {
+    capture.start();
+  }
+
+  std::vector<rclcpp::TopicEndpointInfo> event_subs;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        if (events_pub->get_subscription_count() == 0) {
+          return false;
+        }
+        event_subs = node_->get_subscriptions_info_by_topic(events_topic);
+        return event_subs.size() == 1u;
+      },
+      std::chrono::milliseconds(10000)));
+
+  EXPECT_EQ(history_pub->get_subscription_count(), 0u);
+  EXPECT_TRUE(node_->get_subscriptions_info_by_topic(history_topic).empty());
+
+  ros2_medkit_msgs::msg::FaultEvent live_event;
+  live_event.event_type = ros2_medkit_msgs::msg::FaultEvent::EVENT_CONFIRMED;
+  live_event.fault.fault_code = "SINGLE_RECORD_ONLY";
+  events_pub->publish(live_event);
+  history_pub->publish(live_event);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(node_);
+        return clock.reads() >= 1u;
+      },
+      std::chrono::milliseconds(5000)));
+
+  const FaultId id = rec("NO_DUP_HISTORY");
+  capture.on_fault_confirmed(id);
+  ASSERT_TRUE(wait_for_row(id, scaled(std::chrono::milliseconds(10000))));
+  const auto row = storage_->get_rosbag_file(id);
+  capture.stop();
+  ASSERT_TRUE(row.has_value());
+
+  rosbag2_storage::StorageOptions options;
+  options.uri = row->file_path;
+  options.storage_id = row->format;
+  rosbag2_cpp::Reader reader;
+  reader.open(options, rosbag2_cpp::ConverterOptions{});
+  size_t events_count = 0u;
+  size_t history_count = 0u;
+  while (reader.has_next()) {
+    const auto bag_msg = reader.read_next();
+    if (bag_msg->topic_name == events_topic) {
+      ++events_count;
+    } else if (bag_msg->topic_name == history_topic) {
+      ++history_count;
+    }
+  }
+  EXPECT_EQ(events_count, 1u);
+  EXPECT_EQ(history_count, 0u);
 }
 
 TEST_F(RosbagCaptureIntegrationTest, ABackwardWallClockStepStillPrunesByTheSteadyClock) {

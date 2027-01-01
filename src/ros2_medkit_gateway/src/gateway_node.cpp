@@ -1603,7 +1603,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();
-  fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, build_fault_manager_events_topic(this));
+  faults_enabled_ = resources.on("faults");
+  if (faults_enabled_) {
+    fault_events_topic_ = build_fault_manager_events_topic(this);
+    fault_events_history_topic_ = build_fault_manager_events_history_topic(this);
+    fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, fault_events_history_topic_,
+                                                                 rclcpp::QoS(100).reliable().transient_local());
+  }
   rest_config.logger_name = get_logger().get_name();
 
   rest_server_ =
@@ -1791,6 +1797,51 @@ void GatewayNode::log_startup_summary() {
                 "network (in containers: matching domain/RMW and DDS discovery not blocked).",
                 domain ? domain : "0 (default)", rmw ? rmw : "(default)", localhost_only ? localhost_only : "(unset)");
   }
+
+  check_fault_events_history_publisher(std::chrono::steady_clock::now());
+}
+
+bool GatewayNode::check_fault_events_history_publisher_for_testing(std::chrono::steady_clock::time_point now) {
+  return check_fault_events_history_publisher(now);
+}
+
+bool GatewayNode::check_fault_events_history_publisher(std::chrono::steady_clock::time_point now) {
+  if (!faults_enabled_ || !fault_event_source_) {
+    return false;
+  }
+
+  size_t events_pubs = 0;
+  size_t history_pubs = 0;
+  try {
+    events_pubs = count_publishers(fault_events_topic_);
+    history_pubs = count_publishers(fault_events_history_topic_);
+  } catch (const std::exception & e) {
+    RCLCPP_DEBUG(get_logger(), "Fault events publisher check failed: %s", e.what());
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(events_history_mismatch_mutex_);
+  if (events_pubs > 0 && history_pubs == 0) {
+    if (!events_history_mismatch_since_) {
+      events_history_mismatch_since_ = now;
+    }
+    if (!events_history_mismatch_warned_ && (now - *events_history_mismatch_since_) >= kEventsHistoryMismatchGrace) {
+      events_history_mismatch_warned_ = true;
+      RCLCPP_WARN(get_logger(),
+                  "Fault manager publishes on '%s' but not on '%s': /api/v1/faults/stream will receive no events "
+                  "until ros2_medkit_fault_manager and ros2_medkit_gateway are from the same release.",
+                  fault_events_topic_.c_str(), fault_events_history_topic_.c_str());
+    }
+    return events_history_mismatch_warned_;
+  }
+
+  events_history_mismatch_since_.reset();
+  if (history_pubs > 0 && events_history_mismatch_warned_) {
+    events_history_mismatch_warned_ = false;
+    RCLCPP_INFO(get_logger(), "Fault event history publisher is now present on '%s'; fault SSE stream events active.",
+                fault_events_history_topic_.c_str());
+  }
+  return false;
 }
 
 GatewayNode::~GatewayNode() {
@@ -2621,6 +2672,8 @@ void GatewayNode::refresh_cache_pass() {
       }
       thread_safe_cache_.update_topic_types(std::move(topic_types));
     }
+
+    check_fault_events_history_publisher(std::chrono::steady_clock::now());
 
     RCLCPP_DEBUG(get_logger(), "Cache refreshed: %zu areas, %zu components, %zu apps, %zu functions", area_count,
                  component_count, app_count, function_count);

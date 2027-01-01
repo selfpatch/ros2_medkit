@@ -362,9 +362,16 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   auto parts = core::build_core_parts(config_, log_sink_);
 
-  // Create event publisher for SSE streaming
+  // ~/events stays reliable + volatile for live listeners (triggers,
+  // freeze-frames, external tools). ~/events_history carries the same events
+  // with transient_local durability (depth 100) for SSE restart recovery
+  // without mixing durabilities on one topic (CycloneDDS 0.10.x replays
+  // transient_local history to volatile readers sharing a process with a
+  // transient_local reader on the same topic).
   event_publisher_ = create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
-  event_sink_ = std::make_unique<ros2::RosEventSink>(event_publisher_);
+  event_history_publisher_ = create_publisher<ros2_medkit_msgs::msg::FaultEvent>(
+      "~/events_history", rclcpp::QoS(100).reliable().transient_local());
+  event_sink_ = std::make_unique<ros2::RosEventSink>(event_publisher_, event_history_publisher_);
   capture_hooks_ = std::make_unique<ros2::RosCaptureHooks>(
       [this](const FaultId & id, uint8_t severity) {
         return enqueue_capture(id, severity);

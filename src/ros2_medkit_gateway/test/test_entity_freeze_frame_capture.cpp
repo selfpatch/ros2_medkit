@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "helpers/fault_event_publisher_process.hpp"
 #include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/entity_freeze_frame_capture.hpp"
 #include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
@@ -538,7 +540,7 @@ TEST_F(EntityFreezeFrameCaptureTest, DestructionAbortsBlockedLister) {
 
 /// @verifies REQ_INTEROP_088
 TEST_F(EntityFreezeFrameCaptureTest, ListerRunsOnlyAfterEventsPublisherMatched) {
-  // ~/events is reliable but volatile on both ends: a confirm published after
+  // SlotFaultEvents subscribes volatile to ~/events: a confirm published after
   // the standing snapshot but before the reader matches would be missed by
   // both paths. The catch-up must therefore wait for a matched publisher
   // before calling the lister.
@@ -818,6 +820,104 @@ TEST_F(EntityFreezeFrameCaptureTest, OldestFaultEvictedPastMaxFaults) {
   EXPECT_TRUE(capture.frames_for("PLC_EVICT_A", "*").empty());  // FIFO-evicted
   EXPECT_FALSE(capture.frames_for("PLC_EVICT_B", "*").empty());
   EXPECT_FALSE(capture.frames_for("PLC_EVICT_C", "*").empty());
+}
+
+/// @verifies REQ_INTEROP_088
+TEST_F(EntityFreezeFrameCaptureTest, EntityFreezeFrameCaptureIgnoresStaleReplayAlongsideTransientLocalReader) {
+  // Reproduces the GatewayNode cross-process topology: a separate publisher
+  // process emits identical events on ~/events (volatile) and ~/events_history
+  // (transient_local). A sibling transient_local reader in this process
+  // subscribes to ~/events_history, while EntityFreezeFrameCapture subscribes
+  // volatile on ~/events through SlotFaultEvents. A pre-start confirm must
+  // reach the transient_local reader without replaying into overwriting
+  // startup_catchup=true, whereas a subsequent live confirm (even with a
+  // far-past timestamp) sets startup_catchup=false.
+  using ros2_medkit_gateway::test_helpers::FaultEventPublisherProcess;
+
+  const std::string events_topic = "/ff_replay_sibling/fault_manager/events";
+  const std::string history_topic = "/ff_replay_sibling/fault_manager/events_history";
+  auto topic_node = std::make_shared<rclcpp::Node>(
+      "entity_ff_replay_topic_node",
+      rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true).parameter_overrides({
+          {"fault_manager.namespace", "ff_replay_sibling"},
+      }));
+
+  FaultEventPublisherProcess pub(TEST_FAULT_EVENT_PUBLISHER_BIN, events_topic, history_topic);
+  ASSERT_TRUE(pub.publish("PLC_STANDING_STALE", "plc_app"));
+
+  // Create the sibling transient_local reader (mirrors GatewayNode's SSE source)
+  // and EntityFreezeFrameCapture (volatile via SlotFaultEvents) back-to-back,
+  // matching GatewayNode startup so CycloneDDS sees both readers before history
+  // drains.
+  std::atomic<size_t> sibling_received{0};
+  auto sibling_sub =
+      topic_node->create_subscription<FaultEvent>(history_topic, rclcpp::QoS(100).reliable().transient_local(),
+                                                  [&sibling_received](const FaultEvent::ConstSharedPtr &) {
+                                                    sibling_received.fetch_add(1);
+                                                  });
+  rclcpp::executors::SingleThreadedExecutor sibling_exec;
+  sibling_exec.add_node(topic_node);
+
+  EntityFreezeFrameCapture capture(
+      topic_node.get(), *sub_exec_,
+      [this](const std::string & entity_id) -> DataProvider * {
+        return entity_id == "plc_app" ? provider_.get() : nullptr;
+      },
+      nullptr, 256,
+      [](const std::function<bool()> &) -> std::vector<EntityFreezeFrameCapture::StandingFault> {
+        return {{"PLC_STANDING_STALE", {"plc_app"}}};
+      });
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        sibling_exec.spin_some();
+        const auto [ev_subs, hist_subs] = pub.subscription_counts();
+        return sibling_received.load() >= 1u && ev_subs >= 1u && hist_subs >= 1u &&
+               !capture.frames_for("PLC_STANDING_STALE", "*").empty();
+      },
+      10s));
+
+  // Publish a distinct live confirm after startup catch-up with a far-past
+  // timestamp (sec=10): proves delivery is clock-independent and acts as a
+  // FIFO barrier ensuring any queued stale replay would already have drained.
+  provider_->set_temperature(88.0);
+  ASSERT_TRUE(pub.publish("PLC_LIVE_AFTER_START", "plc_app", "*", 10));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        sibling_exec.spin_some();
+        return !capture.frames_for("PLC_LIVE_AFTER_START", "*").empty();
+      },
+      10s));
+
+  const auto standing_frames = capture.frames_for("PLC_STANDING_STALE", "*");
+  ASSERT_EQ(standing_frames.size(), 1u);
+  EXPECT_TRUE(standing_frames[0].startup_catchup)
+      << "stale transient_local replay must not overwrite startup_catchup=true";
+  EXPECT_DOUBLE_EQ(standing_frames[0].values.value("temperature", 0.0), 42.5);
+
+  const auto live_frames = capture.frames_for("PLC_LIVE_AFTER_START", "*");
+  ASSERT_EQ(live_frames.size(), 1u);
+  EXPECT_FALSE(live_frames[0].startup_catchup);
+  EXPECT_DOUBLE_EQ(live_frames[0].values.value("temperature", 0.0), 88.0);
+
+  // A subsequent live confirm of PLC_STANDING_STALE (even with skewed timestamp)
+  // must still be delivered and overwrite startup_catchup with false.
+  provider_->set_temperature(91.0);
+  ASSERT_TRUE(pub.publish("PLC_STANDING_STALE", "plc_app", "*", 10));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        sibling_exec.spin_some();
+        const auto latest = capture.frames_for("PLC_STANDING_STALE", "*");
+        return !latest.empty() && !latest[0].startup_catchup;
+      },
+      10s));
+
+  const auto reconfirmed = capture.frames_for("PLC_STANDING_STALE", "*");
+  ASSERT_EQ(reconfirmed.size(), 1u);
+  EXPECT_FALSE(reconfirmed[0].startup_catchup);
+  EXPECT_DOUBLE_EQ(reconfirmed[0].values.value("temperature", 0.0), 91.0);
 }
 
 TEST(ContentHasLiveData, GatesOnItemsNotOnTheLinkFlag) {

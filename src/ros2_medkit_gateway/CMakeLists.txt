@@ -542,10 +542,27 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_http_server_thread_pool test/test_http_server_thread_pool.cpp)
   target_link_libraries(test_http_server_thread_pool gateway_ros2)
 
+  # Helper publisher executable for cross-process fault event replay tests
+  add_executable(test_fault_event_publisher_helper test/helpers/fault_event_publisher_helper.cpp)
+  medkit_target_dependencies(test_fault_event_publisher_helper rclcpp ros2_medkit_msgs)
+
   # Add FaultManager tests
   medkit_add_gtest(test_fault_manager test/test_fault_manager.cpp)
   target_link_libraries(test_fault_manager gateway_ros2)
   medkit_target_dependencies(test_fault_manager rclcpp ros2_medkit_msgs)
+  add_dependencies(test_fault_manager test_fault_event_publisher_helper)
+  target_compile_definitions(test_fault_manager PRIVATE
+    TEST_FAULT_EVENT_PUBLISHER_BIN="$<TARGET_FILE:test_fault_event_publisher_helper>"
+  )
+
+  # Standalone 2-process CycloneDDS lease-expiry rematch dedup test (sets 1s LeaseDuration before rclcpp::init)
+  medkit_add_gtest(test_fault_event_rematch test/test_fault_event_rematch.cpp)
+  target_link_libraries(test_fault_event_rematch gateway_ros2)
+  medkit_target_dependencies(test_fault_event_rematch rclcpp ros2_medkit_msgs rmw)
+  add_dependencies(test_fault_event_rematch test_fault_event_publisher_helper)
+  target_compile_definitions(test_fault_event_rematch PRIVATE
+    TEST_FAULT_EVENT_PUBLISHER_BIN="$<TARGET_FILE:test_fault_event_publisher_helper>"
+  )
 
   # Add error info tests
   medkit_add_gtest(test_error_info test/test_error_info.cpp)
@@ -801,6 +818,10 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_entity_freeze_frame_capture test/test_entity_freeze_frame_capture.cpp)
   target_link_libraries(test_entity_freeze_frame_capture gateway_ros2)
   medkit_target_dependencies(test_entity_freeze_frame_capture rclcpp ros2_medkit_msgs)
+  add_dependencies(test_entity_freeze_frame_capture test_fault_event_publisher_helper)
+  target_compile_definitions(test_entity_freeze_frame_capture PRIVATE
+    TEST_FAULT_EVENT_PUBLISHER_BIN="$<TARGET_FILE:test_fault_event_publisher_helper>"
+  )
 
   # Freeze-frame store and the core capture with a store (gateway_core only, no ROS node)
   medkit_add_gtest(test_entity_freeze_frame_store test/test_entity_freeze_frame_store.cpp)

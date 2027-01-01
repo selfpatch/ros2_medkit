@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -1578,6 +1579,83 @@ TEST_F(FaultEventPublishingTest, EventContainsCorrectTimestamp) {
   rclcpp::Time event_time(received_events_[0].timestamp);
   EXPECT_GE(event_time, before);
   EXPECT_LE(event_time, after);
+}
+
+TEST_F(FaultEventPublishingTest, LateJoiningTransientLocalSubscriberReceivesPriorEvents) {
+  const std::string events_topic = ns_ + "/fault_manager/events";
+  const std::string history_topic = ns_ + "/fault_manager/events_history";
+
+  std::vector<rclcpp::TopicEndpointInfo> live_pubs;
+  std::vector<rclcpp::TopicEndpointInfo> history_pubs;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(fault_manager_);
+        spin_some_once(test_node_);
+        live_pubs = fault_manager_->get_publishers_info_by_topic(events_topic);
+        history_pubs = fault_manager_->get_publishers_info_by_topic(history_topic);
+        return !live_pubs.empty() && !history_pubs.empty();
+      },
+      std::chrono::milliseconds(5000)));
+
+  EXPECT_EQ(live_pubs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  EXPECT_EQ(live_pubs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::Volatile);
+
+  EXPECT_EQ(history_pubs.front().qos_profile().reliability(), rclcpp::ReliabilityPolicy::Reliable);
+  EXPECT_EQ(history_pubs.front().qos_profile().durability(), rclcpp::DurabilityPolicy::TransientLocal);
+
+  ASSERT_TRUE(call_report_fault("LATE_JOIN_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+
+  std::vector<FaultEvent> late_history_events;
+  auto late_history_sub =
+      test_node_->create_subscription<FaultEvent>(history_topic, rclcpp::QoS(100).reliable().transient_local(),
+                                                  [&late_history_events](const FaultEvent::ConstSharedPtr & msg) {
+                                                    late_history_events.push_back(*msg);
+                                                  });
+
+  const bool history_arrived = medkit_test::wait_until(
+      [&]() {
+        spin_some_once(fault_manager_);
+        spin_some_once(test_node_);
+        return std::any_of(late_history_events.begin(), late_history_events.end(), [](const FaultEvent & e) {
+          return e.fault.fault_code == "LATE_JOIN_FAULT" && e.event_type == FaultEvent::EVENT_CONFIRMED;
+        });
+      },
+      std::chrono::milliseconds(5000));
+  EXPECT_TRUE(history_arrived) << "late-joining transient_local subscriber on ~/events_history did not receive "
+                                  "LATE_JOIN_FAULT";
+
+  // A late-joining volatile subscriber on ~/events must receive live events without replaying LATE_JOIN_FAULT.
+  std::vector<FaultEvent> late_live_events;
+  auto late_live_sub = test_node_->create_subscription<FaultEvent>(
+      events_topic, rclcpp::QoS(100).reliable(), [&late_live_events](const FaultEvent::ConstSharedPtr & msg) {
+        late_live_events.push_back(*msg);
+      });
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        spin_some_once(fault_manager_);
+        spin_some_once(test_node_);
+        return fault_manager_->count_subscribers(events_topic) >= 2u;
+      },
+      std::chrono::milliseconds(5000)));
+
+  ASSERT_TRUE(call_report_fault("LIVE_AFTER_JOIN_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+  const bool live_arrived = medkit_test::wait_until(
+      [&]() {
+        spin_some_once(fault_manager_);
+        spin_some_once(test_node_);
+        return std::any_of(late_live_events.begin(), late_live_events.end(), [](const FaultEvent & e) {
+          return e.fault.fault_code == "LIVE_AFTER_JOIN_FAULT" && e.event_type == FaultEvent::EVENT_CONFIRMED;
+        });
+      },
+      std::chrono::milliseconds(5000));
+  EXPECT_TRUE(live_arrived) << "late-joining volatile subscriber on ~/events did not receive LIVE_AFTER_JOIN_FAULT";
+  EXPECT_FALSE(std::any_of(late_live_events.begin(), late_live_events.end(), [](const FaultEvent & e) {
+    return e.fault.fault_code == "LATE_JOIN_FAULT";
+  })) << "volatile subscriber on ~/events must not receive stale pre-subscription event";
 }
 
 TEST_F(FaultEventPublishingTest, EventContainsFullFaultData) {

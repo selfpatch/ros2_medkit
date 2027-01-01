@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <future>
 #include <memory>
@@ -27,12 +29,15 @@
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include "helpers/fault_event_publisher_process.hpp"
+#include "ros2_medkit_gateway/core/faults/fault_event_replay_deduplicator.hpp"
 #include "ros2_medkit_gateway/core/managers/fault_manager.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
 #include "ros2_medkit_gateway/core/trigger_host.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
+#include "ros2_medkit_gateway/ros2/ros2_fault_event_source.hpp"
 #include "ros2_medkit_gateway/ros2/transports/ros2_fault_service_transport.hpp"
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
@@ -140,6 +145,13 @@ TEST(FaultManagerPathsTest, BuildPathsFromNamespaceString) {
   EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_topic("///"), "/fault_manager/events");
   EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_topic("robot1"), "/robot1/fault_manager/events");
   EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_topic("/robot1/"), "/robot1/fault_manager/events");
+
+  EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_history_topic(""), "/fault_manager/events_history");
+  EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_history_topic("///"), "/fault_manager/events_history");
+  EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_history_topic("robot1"),
+            "/robot1/fault_manager/events_history");
+  EXPECT_EQ(ros2_medkit_gateway::build_fault_manager_events_history_topic("/robot1/"),
+            "/robot1/fault_manager/events_history");
 }
 
 // @verifies REQ_INTEROP_088
@@ -984,6 +996,202 @@ TEST_F(FaultManagerTest, ClusterEntriesNameTheirRecords) {
   EXPECT_EQ(entry["fault_codes"], nlohmann::json::array({"CLP_STORM", "CLP_STORM"}));
   EXPECT_EQ(entry["fault_owners"], nlohmann::json::array({"/a", "/b"}));
   EXPECT_EQ(entry["representative_owner"], "/b");
+}
+
+// ============================================================================
+// FaultEventReplayDeduplicator (ROS-free replay dedup on DDS rematch)
+// ============================================================================
+
+namespace {
+
+ros2_medkit::fault_detection::FaultEventRecord make_dedup_record(const std::string & code, uint32_t occurrence = 1u,
+                                                                 int64_t ts_ns = 1'700'000'000'000'000'000LL) {
+  ros2_medkit::fault_detection::FaultEventRecord record;
+  record.event_type = ros2_medkit::fault_detection::fault_event_type::kConfirmed;
+  record.timestamp_ns = ts_ns;
+  record.fault.fault_code = code;
+  record.fault.severity = ros2_medkit::fault_detection::severity::kError;
+  record.fault.description = "Synthetic fault";
+  record.fault.first_occurred_ns = ts_ns;
+  record.fault.last_occurred_ns = ts_ns;
+  record.fault.occurrence_count = occurrence;
+  record.fault.status = ros2_medkit::fault_detection::fault_status::kConfirmed;
+  record.fault.reporting_sources = {"/sensors/temp"};
+  record.fault.owner = "*";
+  return record;
+}
+
+ros2_medkit_gateway::FaultEventReplayDeduplicator::PublisherGid make_gid(uint8_t fill) {
+  ros2_medkit_gateway::FaultEventReplayDeduplicator::PublisherGid gid{};
+  gid.fill(fill);
+  return gid;
+}
+
+}  // namespace
+
+TEST(FaultEventReplayDeduplicatorTest, PubSeqModeDropsReplaysAndTracksPerPublisherGid) {
+  ros2_medkit_gateway::FaultEventReplayDeduplicator dedup(/*max_entries=*/16, /*max_gids=*/2);
+  const auto gid_a = make_gid(0x01);
+  const auto gid_b = make_gid(0x02);
+  const auto gid_c = make_gid(0x03);
+  const auto ev = make_dedup_record("MOTOR_OVERHEAT");
+
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 1u, 100, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 2u, 200, ev));
+  // Replayed sequence numbers <= last seen for the same publisher GID are dropped.
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 1u, 100, ev));
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 2u, 200, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 3u, 300, ev));
+
+  // A restarted fault manager has a new publisher GID and starts again at pub_seq=1.
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_b, /*has_pub_seq=*/true, 1u, 400, ev));
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid_b, /*has_pub_seq=*/true, 1u, 400, ev));
+
+  // Inserting a 3rd GID evicts the least-recently-used GID (gid_a) under max_gids=2.
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_c, /*has_pub_seq=*/true, 1u, 500, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_a, /*has_pub_seq=*/true, 1u, 600, ev));
+}
+
+TEST(FaultEventReplayDeduplicatorTest, FallbackModeDropsExactReplayAcrossChangedGidWithoutClockOrdering) {
+  ros2_medkit_gateway::FaultEventReplayDeduplicator dedup(/*max_entries=*/128, /*max_gids=*/8);
+  const auto gid_before_rematch = make_gid(0x11);
+  const auto gid_after_rematch = make_gid(0x22);
+  const auto ev1 = make_dedup_record("BRAKE_FAULT", 1u, 1'700'000'005'000'000'000LL);
+  constexpr int64_t kSourceTs1 = 1'700'000'005'123'456'789LL;
+
+  // First delivery is accepted; exact replay with a different publisher GID (CycloneDDS
+  // rotates GID across lease-expiry rematch) is dropped.
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_before_rematch, /*has_pub_seq=*/false, 0u, kSourceTs1, ev1));
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid_after_rematch, /*has_pub_seq=*/false, 0u, kSourceTs1, ev1));
+
+  // Backward NTP step (earlier source_timestamp_ns) must NOT be dropped: membership is exact.
+  const auto ev_after_ntp_step = make_dedup_record("POST_NTP_STEP", 1u, 1'699'999'000'000'000'000LL);
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_after_rematch, /*has_pub_seq=*/false, 0u, kSourceTs1 - 5'000'000'000LL,
+                                             ev_after_ntp_step));
+
+  // Same source_timestamp_ns with a different payload field is not a duplicate.
+  auto ev1_diff_occ = ev1;
+  ev1_diff_occ.fault.occurrence_count = 2u;
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid_after_rematch, /*has_pub_seq=*/false, 0u, kSourceTs1, ev1_diff_occ));
+
+  // 100 back-to-back identical payloads with distinct source_timestamps are all delivered.
+  for (int64_t i = 1; i <= 100; ++i) {
+    EXPECT_FALSE(dedup.is_duplicate_and_record(gid_before_rematch, /*has_pub_seq=*/false, 0u, kSourceTs1 + i, ev1))
+        << "iteration " << i;
+  }
+
+  // Non-positive source_timestamp_ns fails open (never drops even on repeated payload).
+  for (const int64_t invalid_ts : {int64_t{0}, int64_t{-1}, int64_t{-2}}) {
+    EXPECT_FALSE(dedup.is_duplicate_and_record(gid_before_rematch, /*has_pub_seq=*/false, 0u, invalid_ts, ev1));
+    EXPECT_FALSE(dedup.is_duplicate_and_record(gid_after_rematch, /*has_pub_seq=*/false, 0u, invalid_ts, ev1));
+  }
+}
+
+TEST(FaultEventReplayDeduplicatorTest, FallbackModeEvictsOldestEntriesPastWindowSize) {
+  ros2_medkit_gateway::FaultEventReplayDeduplicator dedup(/*max_entries=*/3, /*max_gids=*/4);
+  const auto gid = make_gid(0xAA);
+  const auto ev = make_dedup_record("WINDOW_TEST");
+
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid, false, 0u, 1001, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid, false, 0u, 1002, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid, false, 0u, 1003, ev));
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid, false, 0u, 1001, ev));
+
+  // Inserting a 4th distinct entry evicts 1001 from the 3-entry FIFO window.
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid, false, 0u, 1004, ev));
+  EXPECT_TRUE(dedup.is_duplicate_and_record(gid, false, 0u, 1002, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(gid, false, 0u, 1001, ev));
+}
+
+TEST(FaultEventReplayDeduplicatorTest, AllZeroGidFallsBackToExactMembership) {
+  ros2_medkit_gateway::FaultEventReplayDeduplicator dedup(/*max_entries=*/16, /*max_gids=*/4);
+  const auto zero_gid = make_gid(0x00);
+  const auto ev = make_dedup_record("ZERO_GID_FAULT");
+
+  EXPECT_FALSE(dedup.is_duplicate_and_record(zero_gid, /*has_pub_seq=*/true, 1u, 1000, ev));
+  EXPECT_FALSE(dedup.is_duplicate_and_record(zero_gid, /*has_pub_seq=*/true, 2u, 2000, ev));
+  // Exact replay of (source_timestamp_ns, record) is deduplicated.
+  EXPECT_TRUE(dedup.is_duplicate_and_record(zero_gid, /*has_pub_seq=*/true, 1u, 1000, ev));
+  // A restarted publisher emitting pub_seq=1 again with a newer source_timestamp_ns is NOT dropped.
+  EXPECT_FALSE(dedup.is_duplicate_and_record(zero_gid, /*has_pub_seq=*/true, 1u, 3000, ev));
+}
+
+// ============================================================================
+// Cross-process replay isolation (~/events volatile vs ~/events_history TL)
+// ============================================================================
+
+TEST_F(FaultManagerTest, TriggerFaultSubscriberSkipsStaleReplayAlongsideTransientLocalReader) {
+  using ros2_medkit_gateway::Ros2FaultEventSource;
+  using ros2_medkit_gateway::test_helpers::FaultEventPublisherProcess;
+
+  const std::string ns = "trigger_sibling_replay_" + std::to_string(test_counter_++);
+  const std::string events_topic = "/" + ns + "/fault_manager/events";
+  const std::string history_topic = "/" + ns + "/fault_manager/events_history";
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_trigger_sibling_replay_" + std::to_string(test_counter_++),
+      rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true).parameter_overrides({
+          {"fault_manager.namespace", ns},
+      }));
+  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
+  // Publish from a separate process so CycloneDDS takes the inter-process
+  // transient_local replay path (in-process writers do not leak to volatile
+  // readers in CycloneDDS 0.10.x).
+  FaultEventPublisherProcess pub(TEST_FAULT_EVENT_PUBLISHER_BIN, events_topic, history_topic);
+  ASSERT_TRUE(pub.publish("STALE_BEFORE_TRIGGER_SUB", "/sensors/stale"));
+
+  // Sibling transient_local reader on ~/events_history (matches GatewayNode's SSE source).
+  Ros2FaultEventSource sibling_tl(*node_, history_topic, rclcpp::QoS(100).reliable().transient_local());
+  std::mutex tl_mutex;
+  std::vector<std::string> tl_codes;
+  auto tl_sub = sibling_tl.subscribe([&](const ros2_medkit::fault_detection::FaultEventRecord & ev) {
+    std::lock_guard<std::mutex> lock(tl_mutex);
+    tl_codes.push_back(ev.fault.fault_code);
+  });
+
+  // Start TriggerFaultSubscriber (volatile on ~/events) in the same process.
+  std::mutex trig_mutex;
+  std::vector<std::string> trigger_paths;
+  ResourceChangeNotifier notifier;
+  auto notifier_sub = notifier.subscribe({"faults", "", ""}, [&](const ResourceChange & change) {
+    std::lock_guard<std::mutex> lock(trig_mutex);
+    trigger_paths.push_back(change.resource_path);
+  });
+  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        const auto [ev_subs, hist_subs] = pub.subscription_counts();
+        std::lock_guard<std::mutex> lock(tl_mutex);
+        return ev_subs >= 1u && hist_subs >= 1u && !tl_codes.empty();
+      },
+      10s));
+
+  // Publish a live event with a far-past timestamp (sec=10) to prove delivery
+  // does not depend on publisher/gateway wall-clock agreement.
+  ASSERT_TRUE(pub.publish("LIVE_AFTER_TRIGGER_SUB", "/sensors/live", "*", 10));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        std::lock_guard<std::mutex> tl_lock(tl_mutex);
+        std::lock_guard<std::mutex> trig_lock(trig_mutex);
+        return tl_codes.size() >= 2u && !trigger_paths.empty();
+      },
+      10s));
+
+  {
+    std::lock_guard<std::mutex> lock(tl_mutex);
+    EXPECT_EQ(tl_codes, (std::vector<std::string>{"STALE_BEFORE_TRIGGER_SUB", "LIVE_AFTER_TRIGGER_SUB"}));
+  }
+  {
+    std::lock_guard<std::mutex> lock(trig_mutex);
+    EXPECT_EQ(trigger_paths, (std::vector<std::string>{"/LIVE_AFTER_TRIGGER_SUB"}));
+  }
+
+  notifier.unsubscribe(notifier_sub);
 }
 
 int main(int argc, char ** argv) {

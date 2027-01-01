@@ -430,10 +430,16 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   void stop_discovery_refresh_for_testing();
 
+  /// Test hook: evaluate the ~/events vs ~/events_history publisher mismatch
+  /// check at @p now. Returns true while the mismatch warning is active.
+  bool check_fault_events_history_publisher_for_testing(std::chrono::steady_clock::time_point now);
+
  private:
   /// One refresh pass, counted in GET /health's discovery.refresh.
   void refresh_cache();
   void refresh_cache_pass();
+  /// Warn once if ~/events has a publisher while ~/events_history does not past the grace period.
+  bool check_fault_events_history_publisher(std::chrono::steady_clock::time_point now);
   /// Binds the REST API socket; throws when it cannot.
   void bind_rest_server();
   void start_rest_server();
@@ -554,7 +560,15 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // read this atomic, never entity_freeze_frame_capture_ itself.
   std::atomic<EntityFreezeFrameCapture *> entity_freeze_frame_capture_ptr_{nullptr};
   // Destroyed after rest_server_, whose SSE fault handler holds a subscription to it.
+  bool faults_enabled_{true};
+  std::string fault_events_topic_;
+  std::string fault_events_history_topic_;
   std::unique_ptr<Ros2FaultEventSource> fault_event_source_;
+  // Tracks ~/events present without ~/events_history (version skew between gateway and fault manager).
+  static constexpr std::chrono::seconds kEventsHistoryMismatchGrace{2};
+  std::mutex events_history_mismatch_mutex_;
+  std::optional<std::chrono::steady_clock::time_point> events_history_mismatch_since_;
+  bool events_history_mismatch_warned_{false};
   // Threshold-rule engine and its evaluation loop. Reset in ~GatewayNode
   // BEFORE plugin/fault shutdown.
   std::unique_ptr<FaultTriggerHost> fault_trigger_host_;

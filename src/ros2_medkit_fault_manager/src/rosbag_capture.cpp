@@ -1022,7 +1022,7 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
   }
 
   try {
-    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name) : rclcpp::QoS(rclcpp::SensorDataQoS());
+    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name, msg_type) : rclcpp::QoS(rclcpp::SensorDataQoS());
 
     const bool latched = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
     auto callback = [this, topic, msg_type, latched](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
@@ -1352,10 +1352,14 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
     // also subscribes broadly for pre-roll and narrows to the faulting node's topics
     // only at flush time. Skip gracefully if the context is invalidated mid-call.
     try {
+      const std::string own_events_history_topic =
+          node_->get_node_topics_interface()->resolve_topic_name("~/events_history");
       auto topic_names_and_types = node_->get_topic_names_and_types();
       for (const auto & [topic, types] : topic_names_and_types) {
-        // Skip internal ROS topics
-        if (topic.find("/parameter_events") != std::string::npos || topic.find("/rosout") != std::string::npos) {
+        // Skip internal ROS topics and the transient_local mirror of ~/events
+        // so broad discovery does not duplicate FaultEvent recordings.
+        if (topic.find("/parameter_events") != std::string::npos || topic.find("/rosout") != std::string::npos ||
+            topic == own_events_history_topic) {
           continue;
         }
         // Skip high-bandwidth sensor topics in broad modes to bound memory
@@ -1397,7 +1401,7 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
   return topics;
 }
 
-rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
+rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic, const std::string & msg_type) const {
   // QoS is resolved once, at subscribe time, from the publishers present then. It is
   // not re-resolved later: if a best-effort publisher appears afterwards on a topic
   // already subscribed as reliable, that publisher is QoS-incompatible and the
@@ -1433,9 +1437,14 @@ rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
     depth = std::max(depth, std::min<size_t>(pq.depth(), 100));
   }
 
+  // ~/events_history is transient-local for gateway restart recovery, not latched state.
+  // Subscribing volatile skips historical replay (which message_callback would
+  // stamp with now) while still matching the publisher and recording live events.
+  const bool use_transient_local = all_transient_local && msg_type != "ros2_medkit_msgs/msg/FaultEvent";
+
   rclcpp::QoS qos{rclcpp::KeepLast(depth)};
   qos.reliability(all_reliable ? rclcpp::ReliabilityPolicy::Reliable : rclcpp::ReliabilityPolicy::BestEffort);
-  qos.durability(all_transient_local ? rclcpp::DurabilityPolicy::TransientLocal : rclcpp::DurabilityPolicy::Volatile);
+  qos.durability(use_transient_local ? rclcpp::DurabilityPolicy::TransientLocal : rclcpp::DurabilityPolicy::Volatile);
   return qos;
 }
 

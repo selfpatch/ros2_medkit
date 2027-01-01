@@ -1135,7 +1135,7 @@ curl http://localhost:8080/api/v1/faults?status=all
 
 #### GET /api/v1/faults/stream
 
-Real-time fault event stream using Server-Sent Events (SSE). Clients receive instant notifications when faults are confirmed, updated, or cleared.
+Real-time fault event stream using Server-Sent Events (SSE), fed from the fault manager's `~/events_history` topic (`RELIABLE` + `TRANSIENT_LOCAL`, depth 100) so events published while the gateway restarts or while the fault manager restarts are recovered into the stream buffer. Clients receive instant notifications when faults are confirmed, updated, or cleared. `ros2_medkit_gateway` and `ros2_medkit_fault_manager` must come from the same release.
 
 **Features:**
 - **Real-time notifications**: Events pushed instantly when fault state changes

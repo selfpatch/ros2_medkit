@@ -508,8 +508,9 @@ Configure how the gateway connects to the fault manager services and event topic
        See :doc:`/tutorials/snapshots` for each case.
 
 When ``fault_manager.namespace`` is set, the gateway also subscribes to the matching
-fault event topic (for example ``/robot1/fault_manager/events`` instead of the default
-``/fault_manager/events``).
+fault event topics (for example ``/robot1/fault_manager/events`` for triggers and
+freeze-frames and ``/robot1/fault_manager/events_history`` for the SSE fault stream,
+instead of the default ``/fault_manager/events`` and ``/fault_manager/events_history``).
 
 Example:
 
