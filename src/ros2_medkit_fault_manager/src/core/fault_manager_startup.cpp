@@ -37,7 +37,9 @@ int64_t wall_clock_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
 }
 
-std::unique_ptr<FaultStorage> create_storage(const FaultManagerConfig & config, LogSink & sink) {
+std::unique_ptr<FaultStorage> create_storage(const FaultManagerConfig & config, LogSink & sink,
+                                             std::string & storage_type) {
+  storage_type = config.storage_type;
   const std::string & logger = config.logger_name;
   if (config.storage_type == "memory") {
     logf(sink, LogLevel::kInfo, logger, "Using in-memory fault storage");
@@ -84,6 +86,7 @@ std::unique_ptr<FaultStorage> create_storage(const FaultManagerConfig & config, 
 
   logf(sink, LogLevel::kError, logger, "Unknown storage_type '%s', falling back to in-memory",
        config.storage_type.c_str());
+  storage_type = "memory";
   return std::make_unique<InMemoryFaultStorage>();
 }
 
@@ -222,7 +225,7 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   const std::string & logger = config.logger_name;
   CoreParts parts;
 
-  parts.storage = create_storage(config, sink);
+  parts.storage = create_storage(config, sink, parts.storage_type);
   parts.audit = create_audit_log(config, sink);
 
   if (config.snapshots_max_per_fault > 0) {
@@ -238,6 +241,7 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
     evicted_near_misses =
         parts.storage->set_max_near_misses_per_fault(static_cast<size_t>(config.near_miss_max_per_fault));
   } catch (const FaultStorage::IgnorableConnectionException & e) {
+    parts.near_miss_trim_skipped = true;
     logf(sink, LogLevel::kWarn, logger, "Skipped the startup near-miss trim, fault storage unavailable: %s", e.what());
   }
   if (evicted_near_misses > 0) {
@@ -316,7 +320,11 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
 std::vector<FaultId> reclassify_stale_healed(FaultStorage & storage,
                                              const FaultCodeThresholdResolver * fault_code_resolver,
                                              const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
-                                             const std::string & logger, const ReclassifyAuditFn & audit) {
+                                             const std::string & logger, const ReclassifyAuditFn & audit,
+                                             bool * skipped) {
+  if (skipped) {
+    *skipped = false;
+  }
   try {
     // Read before the commit: a committed reclassification never depends on a later read for its audit record.
     std::map<FaultId, fd::FaultRecord> healed;
@@ -350,13 +358,16 @@ std::vector<FaultId> reclassify_stale_healed(FaultStorage & storage,
     }
     return reclassified;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
+    if (skipped) {
+      *skipped = true;
+    }
     logf(sink, LogLevel::kWarn, logger, "Startup HEALED reclassification not done, fault storage unavailable: %s",
          e.what());
   }
   return {};
 }
 
-void warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
+bool warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
                                     LogSink & sink, const std::string & logger) {
   std::vector<FaultEntry> entries;
   try {
@@ -365,7 +376,7 @@ void warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThres
                                           fd::fault_status::kConfirmed, fd::fault_status::kHealed});
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(sink, LogLevel::kWarn, logger, "Startup identity check not done, fault storage unavailable: %s", e.what());
-    return;
+    return false;
   }
 
   // Owners of the active records of each code, and whether any of them disagrees with the configured mode.
@@ -399,6 +410,7 @@ void warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThres
          per_source ? "per_source: one record per reporting source" : "shared: one record for all sources",
          owners.c_str());
   }
+  return true;
 }
 
 }  // namespace ros2_medkit_fault_manager::core

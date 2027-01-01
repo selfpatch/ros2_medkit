@@ -90,7 +90,7 @@ FAILURE_TAIL_LINES = 60
 # Services whose handler changes no state: a call is sent again until answered. Any other request
 # is sent once.
 READ_ONLY_SERVICES = frozenset((
-    'list_faults', 'get_fault',
+    'list_faults', 'get_fault', 'list_faults_checked', 'get_fault_checked', 'get_status',
     'get_parameters', 'describe_parameters', 'list_parameters', 'get_parameter_types',
 ))
 

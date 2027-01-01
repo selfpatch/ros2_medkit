@@ -31,6 +31,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 #include "rclcpp/parameter_map.hpp"
@@ -361,6 +362,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
               capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest");
 
   auto parts = core::build_core_parts(config_, log_sink_);
+  storage_status_.storage_type = parts.storage_type;
+  storage_status_.near_miss_trim_skipped = parts.near_miss_trim_skipped;
 
   // Create event publisher for SSE streaming
   event_publisher_ = create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
@@ -431,10 +434,17 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
   const auto reclassified = core::reclassify_stale_healed(
       *storage_, core_->fault_code_resolver(), core_->global_debounce(), core_->audit_log() != nullptr, log_sink_,
-      config_.logger_name, [this](const FaultId & id, const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
+      config_.logger_name,
+      [this](const FaultId & id, const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
         audit_transition(kTransitionCleared, fault, id, kAuditSourceStartupReclassify, reclassified_at_ns);
-      });
-  core::warn_on_identity_mode_mismatch(*storage_, core_->fault_code_resolver(), log_sink_, config_.logger_name);
+      },
+      &storage_status_.healed_reclassification_skipped);
+  storage_status_.identity_check_skipped =
+      !core::warn_on_identity_mode_mismatch(*storage_, core_->fault_code_resolver(), log_sink_, config_.logger_name);
+  if (storage_status_.near_miss_trim_skipped || storage_status_.healed_reclassification_skipped ||
+      storage_status_.identity_check_skipped) {
+    storage_status_.last_error = "connection_failed";
+  }
   // Only an explicit on_cleared: delete removes the recordings of a reclassified record.
   for (const auto & id : reclassified) {
     try {
@@ -455,9 +465,12 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   using ros2_medkit_msgs::srv::ClearFault;
   using ros2_medkit_msgs::srv::DeleteRosbag;
   using ros2_medkit_msgs::srv::GetFault;
+  using ros2_medkit_msgs::srv::GetFaultChecked;
+  using ros2_medkit_msgs::srv::GetFaultManagerStatus;
   using ros2_medkit_msgs::srv::GetRosbag;
   using ros2_medkit_msgs::srv::GetSnapshots;
   using ros2_medkit_msgs::srv::ListFaults;
+  using ros2_medkit_msgs::srv::ListFaultsChecked;
   using ros2_medkit_msgs::srv::ListFaultsForEntity;
   using ros2_medkit_msgs::srv::ListRosbags;
   using ros2_medkit_msgs::srv::ReportFault;
@@ -493,6 +506,41 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                                     handle_get_fault(request, response);
                                                   },
                                                   fail_with_error_message<GetFault::Response>));
+
+  // Keep the released services above available to clients built against older messages.
+  list_faults_checked_srv_ = create_service<ListFaultsChecked>(
+      "~/list_faults_checked", guarded_service<ListFaultsChecked>(
+                                   get_logger(), "ListFaultsChecked",
+                                   [this](const auto & request, const auto & response) {
+                                     handle_list_faults(request, response);
+                                   },
+                                   [this](ListFaultsChecked::Response & response, const std::string & /*message*/) {
+                                     storage_status_.last_error = "read_failed";
+                                     response.error_message = "Fault storage unavailable";
+                                   }));
+  get_fault_checked_srv_ = create_service<GetFaultChecked>(
+      "~/get_fault_checked", guarded_service<GetFaultChecked>(
+                                 get_logger(), "GetFaultChecked",
+                                 [this](const auto & request, const auto & response) {
+                                   handle_get_fault(request, response);
+                                 },
+                                 [this](GetFaultChecked::Response & response, const std::string & /*message*/) {
+                                   storage_status_.last_error = "read_failed";
+                                   response.storage_unavailable = true;
+                                   response.error_message = "Fault storage unavailable";
+                                 }));
+  status_srv_ = create_service<GetFaultManagerStatus>(
+      "~/get_status", guarded_service<GetFaultManagerStatus>(
+                          get_logger(), "GetFaultManagerStatus",
+                          [this](const auto & /*request*/, const auto & response) {
+                            probe_storage(*response);
+                          },
+                          [this](GetFaultManagerStatus::Response & response, const std::string & /*message*/) {
+                            storage_status_.connected = false;
+                            storage_status_.last_error = "read_failed";
+                            response = storage_status_;
+                            response.last_connection_error = storage_->last_connection_error();
+                          }));
 
   clear_fault_srv_ =
       create_service<ClearFault>("~/clear_fault", guarded_service<ClearFault>(
@@ -842,9 +890,21 @@ void FaultManagerNode::arm_announce_timer() {
   }
 }
 
-void FaultManagerNode::handle_list_faults(
-    const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & request,
-    const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Response> & response) {
+void FaultManagerNode::probe_storage(ros2_medkit_msgs::srv::GetFaultManagerStatus::Response & response) {
+  try {
+    storage_->probe_read();
+    storage_status_.connected = true;
+  } catch (const FaultStorage::IgnorableConnectionException &) {
+    storage_status_.connected = false;
+    storage_status_.last_error = "connection_failed";
+  }
+  response = storage_status_;
+  response.last_connection_error = storage_->last_connection_error();
+}
+
+template <typename Request, typename Response>
+void FaultManagerNode::handle_list_faults(const std::shared_ptr<Request> & request,
+                                          const std::shared_ptr<Response> & response) {
   core::ListQuery query;
   query.filter_by_severity = request->filter_by_severity;
   query.severity = request->severity;
@@ -852,6 +912,16 @@ void FaultManagerNode::handle_list_faults(
   query.include_muted = request->include_muted;
   query.include_clusters = request->include_clusters;
   const auto outcome = core_->list(query);
+  if (outcome.storage_unavailable) {
+    storage_status_.last_error = "connection_failed";
+  }
+  if constexpr (std::is_same_v<Response, ros2_medkit_msgs::srv::ListFaultsChecked::Response>) {
+    response->success = !outcome.storage_unavailable;
+    if (!response->success) {
+      response->error_message = "Fault storage unavailable";
+      return;
+    }
+  }
 
   response->faults.reserve(outcome.faults.size());
   for (const auto & record : outcome.faults) {
@@ -907,9 +977,18 @@ void FaultManagerNode::handle_clear_fault(
   arm_announce_timer();
 }
 
-void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
-                                        const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
+template <typename Request, typename Response>
+void FaultManagerNode::handle_get_fault(const std::shared_ptr<Request> & request,
+                                        const std::shared_ptr<Response> & response) {
   const auto detail = core_->get(request->fault_code, request->source_id);
+  if (detail.storage_unavailable) {
+    storage_status_.last_error = "connection_failed";
+    if constexpr (std::is_same_v<Response, ros2_medkit_msgs::srv::GetFaultChecked::Response>) {
+      response->storage_unavailable = true;
+      response->error_message = "Fault storage unavailable";
+      return;
+    }
+  }
   response->success = detail.success;
   response->error_message = detail.error_message;
   if (detail.fault.fault_code.empty()) {

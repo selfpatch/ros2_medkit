@@ -104,6 +104,10 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
     // not aggregation is configured.
     std::vector<dto::HealthWarning> warnings;
 
+    if (const auto * manager = ctx_.services().fault_manager()) {
+      response.x_medkit_fault_manager = manager->storage_status();
+    }
+
     // Add discovery info
     auto * dm = ctx_.services().discovery();
     if (dm) {

@@ -193,6 +193,47 @@ void PgFaultStorage::fail_round(const std::string & error) const {
   next_connect_attempt_ = std::chrono::steady_clock::now() + kReconnectBackoff;
 }
 
+std::string PgFaultStorage::last_connection_error() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  // libpq may quote the server, database, user or connection options. Only
+  // return fixed categories. A localised or unfamiliar message is still a
+  // connection failure; this classification never decides request success.
+  if (last_connect_error_.empty()) {
+    return {};
+  }
+  // An identifier such as "timeout_test" is not a diagnosis. Keep the
+  // delimiters so that diagnostic phrases cannot span a removed identifier.
+  std::string error;
+  bool quoted = false;
+  for (const char ch : last_connect_error_) {
+    if (ch == '"') {
+      quoted = !quoted;
+      error += ch;
+    } else if (!quoted) {
+      error += ch;
+    }
+  }
+  if (quoted) {
+    return "connection_failed";
+  }
+  if (error.find("Connection refused") != std::string::npos) {
+    return "connection_refused";
+  }
+  if (error.find("timeout expired") != std::string::npos || error.find("timed out") != std::string::npos) {
+    return "connection_timeout";
+  }
+  if (error.find("authentication failed") != std::string::npos) {
+    return "authentication_failed";
+  }
+  if (error.find("could not translate host name") != std::string::npos) {
+    return "host_resolution_failed";
+  }
+  if (error.find("database \"\" does not exist") != std::string::npos) {
+    return "database_missing";
+  }
+  return "connection_failed";
+}
+
 bool PgFaultStorage::connected() const {
   std::lock_guard<FifoMutex> lock(mutex_);
   return db_conn_ && db_conn_->is_open();
@@ -261,8 +302,9 @@ void PgFaultStorage::throw_transaction_failure(const char * what, const std::str
 }
 
 template <typename Fn>
-auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
-                                        InDoubt in_doubt) const -> decltype(fn(std::declval<pqxx::work &>())) {
+auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn, InDoubt in_doubt,
+                                        std::chrono::milliseconds statement_timeout) const
+    -> decltype(fn(std::declval<pqxx::work &>())) {
   using Result = decltype(fn(std::declval<pqxx::work &>()));
 
   for (int attempt = 0;; ++attempt) {
@@ -270,6 +312,11 @@ auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
 
     try {
       pqxx::work tx(*db_conn_);  // inside the try: BEGIN is a network operation too
+      if (statement_timeout.count() > 0) {
+        // Also bound lock waits during schema checks after reconnect. LOCAL
+        // leaves the application's normal reads and writes unchanged.
+        execute(tx, "SET LOCAL statement_timeout = " + std::to_string(statement_timeout.count()));
+      }
       if (!schema_ready_) {
         create_schema(tx);
       }
@@ -915,16 +962,30 @@ std::vector<FaultEntry> PgFaultStorage::list_fault_entries(bool filter_by_severi
 }
 
 std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const FaultId & id) const {
+  return read_fault(id, std::chrono::milliseconds::zero());
+}
+
+void PgFaultStorage::probe_read() const {
+  // Leave room for the ROS round trip within the gateway's 250 ms budget.
+  static_cast<void>(read_fault(FaultId{"", kSharedOwner}, std::chrono::milliseconds{150}));
+}
+
+std::optional<fd::FaultRecord> PgFaultStorage::read_fault(const FaultId & id,
+                                                          std::chrono::milliseconds statement_timeout) const {
   std::lock_guard<FifoMutex> lock(mutex_);
 
-  return run_in_transaction("get_fault", [&](pqxx::work & tx) -> std::optional<fd::FaultRecord> {
-    auto res = execute(tx, std::string("SELECT ") + kFaultColumns + " FROM faults WHERE fault_code = $1 AND owner = $2",
-                       id.fault_code, id.owner);
-    if (res.empty()) {
-      return std::nullopt;
-    }
-    return read_fault_row(res[0]);
-  });
+  return run_in_transaction(
+      "get_fault",
+      [&](pqxx::work & tx) -> std::optional<fd::FaultRecord> {
+        auto res =
+            execute(tx, std::string("SELECT ") + kFaultColumns + " FROM faults WHERE fault_code = $1 AND owner = $2",
+                    id.fault_code, id.owner);
+        if (res.empty()) {
+          return std::nullopt;
+        }
+        return read_fault_row(res[0]);
+      },
+      InDoubt::kAsFailure, statement_timeout);
 }
 
 std::vector<FaultId> PgFaultStorage::get_ids_by_code(const std::string & fault_code) const {

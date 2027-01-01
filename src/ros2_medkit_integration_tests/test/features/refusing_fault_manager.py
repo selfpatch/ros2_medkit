@@ -13,19 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A fault manager that refuses to clear one of its records.
+"""
+A fault manager that refuses to clear one of its records.
 
 Companion process for test_faults_entity_clear_failure.test.py. It serves the
-fault manager's services under /fault_manager. ListFaults answers the records it
-holds. ClearFault refuses REFUSED_CODE with the answer the fault manager gives
-for a record it does not hold, and clears any other record it holds.
+fault manager's services under /fault_manager. ListFaultsChecked answers the
+records it holds. ClearFault refuses REFUSED_CODE as a missing record and
+clears any other record it holds.
 """
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
-from ros2_medkit_msgs.srv import ClearFault, GetFault, ListFaults, ReportFault
+from ros2_medkit_msgs.srv import ClearFault, GetFaultChecked, ListFaultsChecked, ReportFault
 
 ACCEPTED_CODE = 'CLEAR_ACCEPTED'
 REFUSED_CODE = 'CLEAR_REFUSED'
@@ -55,12 +56,13 @@ class RefusingFaultManager(Node):
             (ACCEPTED_CODE, OWNER_A): _record(self, ACCEPTED_CODE, OWNER_A),
             (REFUSED_CODE, OWNER_B): _record(self, REFUSED_CODE, OWNER_B),
         }
-        self.create_service(ListFaults, '/fault_manager/list_faults', self.on_list)
+        self.create_service(ListFaultsChecked, '/fault_manager/list_faults_checked', self.on_list)
         self.create_service(ClearFault, '/fault_manager/clear_fault', self.on_clear)
-        self.create_service(GetFault, '/fault_manager/get_fault', self.on_get)
+        self.create_service(GetFaultChecked, '/fault_manager/get_fault_checked', self.on_get)
         self.create_service(ReportFault, '/fault_manager/report_fault', self.on_report)
 
     def on_list(self, request, response):
+        response.success = True
         response.faults = [record for record in self.records.values()
                            if not request.statuses or record.status in request.statuses]
         return response

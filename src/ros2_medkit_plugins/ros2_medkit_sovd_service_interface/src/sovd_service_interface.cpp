@@ -232,6 +232,12 @@ void SovdServiceInterface::handle_list_entity_faults(
 
     auto faults_json = context_->list_entity_faults(entity->type, request->entity_id);
 
+    if (faults_json.is_object() && faults_json.contains("error_code")) {
+      response->success = false;
+      response->error_message = faults_json.value("message", "Fault storage unavailable");
+      return;
+    }
+
     // Convert JSON faults to Fault messages using value() for type safety
     if (faults_json.is_array()) {
       for (const auto & fault_json : faults_json) {

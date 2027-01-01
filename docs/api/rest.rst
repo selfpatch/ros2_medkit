@@ -205,6 +205,14 @@ Server Capabilities
    :ref:`waiting-for-a-refresh` for how a client waits on them. An
    aggregator reports its own passes; a peer's are in the peer's ``/health``.
 
+   When the fault manager offers ``get_status``, the full response includes
+   ``x-medkit-fault-manager``. Its ``status`` is ``healthy`` or ``degraded``,
+   with the backend, current connectivity, failure categories and skipped
+   startup work from :doc:`messages`. The top-level status remains gateway
+   liveness. A busy fault client yields ``unknown`` without queuing. A probe
+   that times out (at most 250 ms) reports ``degraded`` with ``status_timeout``
+   and no storage details. Reduced public responses omit this section.
+
    The body also always includes two subscription-pool vendor-extension
    sections, populated from atomic reads so ``/health`` never blocks even
    when the sampling pool is under load:
@@ -1726,10 +1734,16 @@ Query and manage faults.
 
    An entity that two aggregated gateways both hold lists the records of each
    gateway separately: the peer's entries are appended after this gateway's
-   merge, so one code can show once per gateway. The per-code ``GET``, the
-   per-code ``DELETE`` and the bulk ``DELETE`` read only this gateway's fault
-   manager: a ``DELETE`` clears this gateway's records and leaves the peer's
-   records as they are.
+   merge, so one code can show once per gateway. Native per-code ``GET``
+   reads only this gateway's fault manager. On a locally served OPC UA
+   component, a successful local lookup with no matching record also allows
+   a contributing peer to supply the detail. If a peer fails, available
+   records remain visible with ``x-medkit.partial``. An empty projection or
+   a detail miss during that failure returns ``503``.
+
+   Both per-code and bulk ``DELETE`` affect only this gateway's records.
+   A peer entry sharing a code with a muted local record does not make
+   that record eligible for bulk clearing.
 
    ``x-medkit.records`` on a list item and on a detail names each record the
    entry covers: ``app_id`` and ``source_id`` (the owner) for a ``per_source``
@@ -1950,18 +1964,26 @@ Query and manage faults.
      clear at least one; ``parameters.failed_codes`` names the code
    - **503:** Fault manager unavailable. On an entity whose faults a plugin
      serves, the gateway first reads the fault manager to learn which records
-     the code names. When that read times out, the answer is ``503`` and
+     the code names. When that read times out or fails, the answer is ``503`` and
      nothing is cleared: the fault manager runs and may hold records locked
-     through another entity. Only when there is no fault manager on the graph
-     is the code taken as the plugin's own: the plugin gets the clear with an
-     empty owner, and the answer is the plugin's.
+     through another entity. An independent provider can clear its own code
+     if the manager is absent or a successful lookup shows that the manager
+     does not hold the code. A projection requires a successful lookup and a
+     record in scope.
 
 .. note::
 
-   ``503`` on these two routes means the fault manager did not answer - it is
-   absent, still starting, or timed out. A fault manager that answers and
-   declines the request is reported as ``404``, not ``503``: it is reachable
-   and healthy, and the request is what it would not serve. That covers a
+   Reads that require the fault manager return ``503`` when it is absent,
+   still starting, times out or reports a read failure. This includes the
+   global and per-entity lists, detail and ownership checks before clearing.
+   A successful query with no matches returns ``200`` with empty ``items``.
+
+   An independent provider can serve its own codes without a fault manager.
+   If a manager is present but its checked list is missing, for example during
+   an upgrade, the gateway cannot exclude a stored record. In that case a
+   provider miss returns ``503`` and both single and bulk clears are blocked.
+
+   A missing or rejected code on a detail route returns ``404``. That covers a
    ``fault_code`` it does not hold and one it will not accept - it restricts
    codes to alphanumerics, underscore, hyphen and dot, a narrower set than the
    ``maxLength`` the OpenAPI document publishes, so a short code containing
@@ -1989,7 +2011,7 @@ Query and manage faults.
    - **500:** The fault manager refused to clear at least one record;
      ``parameters.failed_codes`` names their codes
    - **503:** Fault manager unavailable. On a plugin entity, also when the
-     fault manager is on the graph but its read of the held records timed out
+     fault manager is on the graph but the ownership check fails or times out
 
 ``DELETE /api/v1/faults``
    Clear all faults across the system *(ros2_medkit extension, not SOVD)*.

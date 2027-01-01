@@ -116,10 +116,16 @@ void PluginResponse::send_error(int status, const std::string & error_code, cons
 
 // -- FakePluginContext --
 
-class FakePluginContext : public RosPluginContext {
+class FakePluginContext : public RosPluginContext, public FaultAggregationContext {
  public:
   std::unordered_map<std::string, PluginEntityInfo> entities;
   nlohmann::json all_faults = nlohmann::json::object();
+
+  nlohmann::json list_entity_faults_with_metadata(SovdEntityType /*type*/, const std::string & id,
+                                                  nlohmann::json & metadata) const override {
+    metadata = all_faults.value("x-medkit", nlohmann::json::object());
+    return list_entity_faults(id);
+  }
 
   rclcpp::Node * node() const override {
     return nullptr;
@@ -138,7 +144,10 @@ class FakePluginContext : public RosPluginContext {
   }
 
   nlohmann::json list_entity_faults(const std::string & entity_id) const override {
-    // Contract: a bare JSON array of fault objects scoped to the entity.
+    if (all_faults.contains("error_code")) {
+      return all_faults;
+    }
+    // A successful read returns a bare JSON array of fault objects scoped to the entity.
     nlohmann::json result = nlohmann::json::array();
     if (all_faults.contains("faults")) {
       for (const auto & f : all_faults["faults"]) {
@@ -813,6 +822,28 @@ TEST_F(OpcuaPluginTest, ListFaultsEmpty) {
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result->content.contains("items"));
   EXPECT_TRUE(result->content["items"].empty());
+}
+
+TEST_F(OpcuaPluginTest, StorageFailurePropagatesToBothFaultRoutes) {
+  ctx_.all_faults = {{"error_code", "service-unavailable"}, {"message", "Fault storage unavailable"}};
+  const auto list = plugin_.list_faults("tank");
+  ASSERT_FALSE(list);
+  EXPECT_EQ(list.error().http_status, 503);
+  const auto detail = plugin_.get_fault("tank", "PLC_LOW_LEVEL");
+  ASSERT_FALSE(detail);
+  EXPECT_EQ(detail.error().http_status, 503);
+}
+
+TEST_F(OpcuaPluginTest, PartialFaultsKeepKnownRecordsButCannotProveAbsence) {
+  ctx_.all_faults = {{"faults", {{{"fault_code", "LOCAL"}, {"source_id", "tank"}}}}, {"x-medkit", {{"partial", true}}}};
+  const auto list = plugin_.list_faults("tank");
+  ASSERT_TRUE(list);
+  EXPECT_EQ(list->content.at("items").size(), 1u);
+  EXPECT_EQ(list->content.at("x-medkit").at("partial"), true);
+  EXPECT_TRUE(plugin_.get_fault("tank", "LOCAL"));
+  const auto missing = plugin_.get_fault("tank", "REMOTE");
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error().http_status, 503);
 }
 
 TEST_F(OpcuaPluginTest, ListFaultsWithData) {

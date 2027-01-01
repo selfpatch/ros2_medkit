@@ -182,16 +182,8 @@ class FaultHandlers {
   /**
    * @brief Map a failed fault-manager call onto an HTTP error.
    *
-   * Only a call that never obtained an answer is the server's fault. Anything
-   * the fault manager itself answered - a code it does not hold, a code it
-   * refuses to accept - is a condition of the request and is reported as 404,
-   * which is what the fault routes document as well.
-   *
-   * The classification comes from `FaultFailure`, which the transport sets
-   * from whether it received a response. It was previously derived from the
-   * store's message text, and so any refusal worded in a way the matcher did
-   * not anticipate - the fault manager's own `fault_code` validation among
-   * them - was served to the client as 503.
+   * Missing faults and rejected codes are 404. A missing reply or an
+   * explicit storage failure is 503. The error text is never parsed.
    *
    * Public for direct unit testing; called by `get_fault` and `clear_fault`.
    *
@@ -231,23 +223,28 @@ class FaultHandlers {
   static std::unordered_map<std::string, std::set<std::string>>
   build_source_entity_map(const ThreadSafeEntityCache & cache);
 
+  struct PluginClearRecords {
+    nlohmann::json held;
+    bool manager_backed;
+    std::set<std::pair<std::string, std::string>> muted{};  ///< (code, stored owner)
+  };
+
   /// Owners for a plugin FaultProvider clear of @p fault_code on a plugin entity, resolved as the
   /// per-code DELETE resolves them. When the fault manager holds the code, each record of it in
   /// the entity's scope with its stored owner (`*` for a shared record); a record locked through
   /// another entity refuses the clear (409), or with @p skip_locked is left out. When the fault
-  /// manager does not hold the code, or there is no fault manager, the code is the plugin's own:
-  /// one empty owner for the provider to resolve. An empty result means the fault manager holds
-  /// the code but no record of it is in scope. With @p status_filter, a record whose status the
-  /// filter does not take is left out.
+  /// manager does not hold the code, only an independent provider can resolve it
+  /// (one empty owner). An empty result means there is no eligible record.
+  /// Bulk DELETE passes @p status_filter and skips muted records in every status.
   tl::expected<std::vector<std::string>, ErrorInfo>
   plugin_clear_owners(const http::TypedRequest & req, const EntityInfo & entity_info, const std::string & fault_code,
-                      const nlohmann::json & held_faults, bool skip_locked,
+                      const PluginClearRecords & records, bool skip_locked,
                       const FaultStatusFilter * status_filter = nullptr);
 
-  /// Every record the fault manager holds, for plugin_clear_owners(). With no fault manager on
-  /// the graph there is nothing the route can see: an empty array. A fault manager that is on the
-  /// graph but does not answer in time is a 503: it may hold records the clear must respect.
-  tl::expected<nlohmann::json, ErrorInfo> held_records_for_plugin_clear(const EntityInfo & entity_info);
+  /// A timeout or storage failure leaves ownership unknown. Only an independent
+  /// provider may clear without a manager on the graph.
+  tl::expected<PluginClearRecords, ErrorInfo> held_records_for_plugin_clear(const EntityInfo & entity_info,
+                                                                            bool manager_backed);
 
  private:
   /**
@@ -267,11 +264,13 @@ class FaultHandlers {
    *
    * Lists every status with muted records included: the per-code routes act
    * on the code's records whatever their status. An empty result is not an
-   * error; the caller answers 404. A fault manager that cannot be read is the
-   * error, classified with `failure_summary`.
+   * error. Only an independent provider may treat an absent manager as an
+   * empty scope. A present manager that cannot be read is always an error.
    */
-  tl::expected<std::vector<nlohmann::json>, ErrorInfo>
-  records_of_code(const EntityInfo & entity_info, const std::string & fault_code, const std::string & failure_summary);
+  tl::expected<std::vector<nlohmann::json>, ErrorInfo> records_of_code(const EntityInfo & entity_info,
+                                                                       const std::string & fault_code,
+                                                                       const std::string & failure_summary,
+                                                                       bool allow_absent_manager = false);
 
   /**
    * @brief The detail of the entry `records` form (not empty, one code): the

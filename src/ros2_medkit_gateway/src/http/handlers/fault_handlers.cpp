@@ -56,6 +56,11 @@ using json = nlohmann::json;
 // Typed-handler helpers
 // =============================================================================
 
+bool is_manager_backed(const FaultProvider * provider) {
+  const auto * projection = dynamic_cast<const ManagerBackedFaultProvider *>(provider);
+  return projection != nullptr && projection->uses_fault_manager();
+}
+
 /// Sanitize a plugin-supplied error into the standard `x-medkit-plugin-error`
 /// shape: clamp HTTP status to [400, 599] and truncate message at 512 chars.
 ErrorInfo make_plugin_error(int http_status, const std::string & message, json extra_params = {}) {
@@ -257,9 +262,6 @@ dto::FaultDetailResult wrap_detail_result(json payload) {
 
 }  // namespace
 
-// Rationale and parameter contract are documented on the declaration in
-// fault_handlers.hpp. In short: 503 is reserved for a call that never got an
-// answer; anything the fault manager answered is a client error.
 ErrorInfo FaultHandlers::classify_fault_failure(FaultFailure failure, const std::string & error_message,
                                                 const std::string & unavailable_summary, const std::string & id_field,
                                                 const std::string & entity_id, const std::string & fault_code) {
@@ -269,6 +271,8 @@ ErrorInfo FaultHandlers::classify_fault_failure(FaultFailure failure, const std:
       return make_error(404, ERR_RESOURCE_NOT_FOUND, "Fault not found", params);
     case FaultFailure::Unavailable:
     case FaultFailure::TimedOut:
+    case FaultFailure::MissingCheckedService:
+    case FaultFailure::StorageUnavailable:
       break;
   }
   return make_error(503, ERR_SERVICE_UNAVAILABLE, unavailable_summary, params);
@@ -320,41 +324,50 @@ FaultHandlers::record_lock_refusal(const http::TypedRequest & req, const json & 
   return std::nullopt;
 }
 
-tl::expected<json, ErrorInfo> FaultHandlers::held_records_for_plugin_clear(const EntityInfo & entity_info) {
+tl::expected<FaultHandlers::PluginClearRecords, ErrorInfo>
+FaultHandlers::held_records_for_plugin_clear(const EntityInfo & entity_info, bool manager_backed) {
   auto * fault_mgr = ctx_.services().fault_manager();
   if (fault_mgr == nullptr) {
-    return tl::expected<json, ErrorInfo>{tl::in_place, json::array()};
+    if (manager_backed) {
+      return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager unavailable"));
+    }
+    return PluginClearRecords{json::array(), false};
   }
   auto held = fault_mgr->list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
                                      /*include_cleared=*/true, /*include_healed=*/true,
                                      /*include_muted=*/true, /*include_clusters=*/false);
-  if (!held.success && held.failure == FaultFailure::TimedOut) {
-    // The fault manager runs but did not answer: it may hold the code, with records locked through
-    // another entity, so the clear cannot go ahead as the plugin's own.
+  if (!held.success) {
+    if (!manager_backed && held.failure == FaultFailure::Unavailable) {
+      // Only a missing manager allows an independent provider to resolve the code by itself.
+      return PluginClearRecords{json::array(), false};
+    }
+    // A manager that timed out or failed to read may hold records locked through another entity.
     return tl::make_unexpected(
-        make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager did not answer in time",
+        make_error(503, ERR_SERVICE_UNAVAILABLE, "Failed to read fault ownership",
                    json{{"details", held.error_message}, {entity_info.id_field, entity_info.id}}));
   }
-  if (!held.success) {
-    // No fault manager on the graph: there is no store the route can read, so the code is the
-    // plugin's own, as on the base of this route.
-    MEDKIT_LOG_WARN(HandlerContext::logger(), "Plugin fault clear: no fault manager (%s); clearing as the plugin's own",
-                    held.error_message.c_str());
-    return tl::expected<json, ErrorInfo>{tl::in_place, json::array()};
+  PluginClearRecords records{held.data.value("faults", json::array()), manager_backed};
+  if (const auto muted = held.data.find("muted_faults"); muted != held.data.end()) {
+    for (const auto & item : *muted) {
+      records.muted.emplace(item.value("fault_code", std::string{}), item.value("source_id", std::string{}));
+    }
   }
-  return tl::expected<json, ErrorInfo>{tl::in_place, held.data.value("faults", json::array())};
+  return records;
 }
 
 tl::expected<std::vector<std::string>, ErrorInfo>
 FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityInfo & entity_info,
-                                   const std::string & fault_code, const json & held_faults, bool skip_locked,
+                                   const std::string & fault_code, const PluginClearRecords & records, bool skip_locked,
                                    const FaultStatusFilter * status_filter) {
   std::vector<std::string> owners;
+  const auto & held_faults = records.held;
   const bool store_holds_code = std::any_of(held_faults.begin(), held_faults.end(), [&](const json & fault) {
     return fault.is_object() && fault.value("fault_code", std::string{}) == fault_code;
   });
   if (!store_holds_code) {
-    owners.emplace_back();
+    if (!records.manager_backed) {
+      owners.emplace_back();
+    }
     return owners;
   }
   const auto & cache = ctx_.services().entity_cache();
@@ -367,8 +380,13 @@ FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityI
         !faults::fault_in_source_scope(fault, source_fqns)) {
       continue;
     }
+    // A visible peer or sibling can list the same code as a muted local
+    // record. It still belongs to the manager, but only a per-code DELETE
+    // may clear it.
+    const auto owner = faults::stored_owner(fault);
     if (status_filter != nullptr &&
-        !status_passes(*status_filter, fault.value("status", std::string{}), /*unknown_passes=*/false)) {
+        (records.muted.count({fault_code, owner}) != 0 ||
+         !status_passes(*status_filter, fault.value("status", std::string{}), /*unknown_passes=*/false))) {
       continue;
     }
     if (auto refusal = record_lock_refusal(req, fault, source_to_entities)) {
@@ -377,7 +395,7 @@ FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityI
       }
       return tl::make_unexpected(std::move(*refusal));
     }
-    owners.push_back(faults::stored_owner(fault));
+    owners.push_back(owner);
   }
   std::sort(owners.begin(), owners.end());
   return owners;
@@ -385,9 +403,13 @@ FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityI
 
 tl::expected<std::vector<json>, ErrorInfo> FaultHandlers::records_of_code(const EntityInfo & entity_info,
                                                                           const std::string & fault_code,
-                                                                          const std::string & failure_summary) {
+                                                                          const std::string & failure_summary,
+                                                                          bool allow_absent_manager) {
   auto * fault_mgr = ctx_.services().fault_manager();
   if (fault_mgr == nullptr) {
+    if (allow_absent_manager) {
+      return std::vector<json>{};
+    }
     return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, failure_summary,
                                           json{{entity_info.id_field, entity_info.id}, {"fault_code", fault_code}}));
   }
@@ -395,6 +417,9 @@ tl::expected<std::vector<json>, ErrorInfo> FaultHandlers::records_of_code(const 
                                        /*include_cleared=*/true, /*include_healed=*/true, /*include_muted=*/true,
                                        /*include_clusters=*/false);
   if (!result.success) {
+    if (allow_absent_manager && result.failure == FaultFailure::Unavailable) {
+      return std::vector<json>{};
+    }
     return tl::make_unexpected(classify_fault_failure(result.failure, result.error_message, failure_summary,
                                                       entity_info.id_field, entity_info.id, fault_code));
   }
@@ -1033,46 +1058,44 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
                                             json{{"details", "Fault code must be between 1 and 256 characters"}}));
     }
 
-    // Delegate to plugin FaultProvider if entity is plugin-owned
+    FaultProvider * fault_prov = nullptr;
     if (entity_info.is_plugin) {
       auto * pmgr = ctx_.services().plugin_manager();
-      auto * fault_prov = pmgr ? pmgr->get_fault_provider_for_entity(entity_info.sovd_type(), entity_id) : nullptr;
-      // Plugins without a FaultProvider report via ReportFault only (the
-      // native path): skip the plugin delegation entirely and serve the
-      // fault_manager's enriched record through the shared path below.
-      if (fault_prov != nullptr) {
-        // Records of the code the fault_manager holds in this entity's scope are
-        // served from it, environment data included, as on the native path. A
-        // code it does not hold there (e.g. an on-demand UDS DTC) goes to the
-        // plugin's own provider.
-        if (auto records = records_of_code(entity_info, fault_code, "Failed to get fault");
-            records && !records->empty()) {
-          if (auto detail = fault_detail(*records, fault_code, entity_path_info->entity_path)) {
-            return std::move(*detail);
+      fault_prov = pmgr ? pmgr->get_fault_provider_for_entity(entity_info.sovd_type(), entity_id) : nullptr;
+    }
+    // After a successful local miss a projection may still have a peer record.
+    // Only an independent provider can answer when the local read itself failed.
+    const bool independent = fault_prov != nullptr && !is_manager_backed(fault_prov);
+    auto records = records_of_code(entity_info, fault_code, "Failed to get fault", independent);
+    if (fault_prov != nullptr && (records ? records->empty() : independent)) {
+      try {
+        auto result = fault_prov->get_fault(entity_id, fault_code);
+        if (!result) {
+          // A provider can answer for its own DTCs. Its miss cannot rule out a manager record.
+          if (result.error().code == FaultProviderError::FaultNotFound) {
+            if (!records) {
+              return tl::make_unexpected(records.error());
+            }
+            if (!independent) {
+              return tl::make_unexpected(fault_not_in_scope(entity_info.id_field, entity_id, fault_code));
+            }
           }
-        }
-
-        try {
-          auto result = fault_prov->get_fault(entity_id, fault_code);
-          if (!result) {
-            return tl::make_unexpected(
-                make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
-          }
-          return std::move(*result);
-        } catch (const std::exception & e) {
-          MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw for entity '%s': %s",
-                           entity_id.c_str(), e.what());
-          return tl::make_unexpected(make_plugin_error(500, "Plugin threw exception", json{{"entity_id", entity_id}}));
-        } catch (...) {
-          MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw unknown exception for entity '%s'",
-                           entity_id.c_str());
           return tl::make_unexpected(
-              make_plugin_error(500, "Plugin threw unknown exception", json{{"entity_id", entity_id}}));
+              make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
         }
+        return std::move(*result);
+      } catch (const std::exception & e) {
+        MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw for entity '%s': %s", entity_id.c_str(),
+                         e.what());
+        return tl::make_unexpected(make_plugin_error(500, "Plugin threw exception", json{{"entity_id", entity_id}}));
+      } catch (...) {
+        MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw unknown exception for entity '%s'",
+                         entity_id.c_str());
+        return tl::make_unexpected(
+            make_plugin_error(500, "Plugin threw unknown exception", json{{"entity_id", entity_id}}));
       }
     }
 
-    auto records = records_of_code(entity_info, fault_code, "Failed to get fault");
     if (!records) {
       return tl::make_unexpected(records.error());
     }
@@ -1152,7 +1175,7 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
       if (fault_prov != nullptr) {
         // Cross-entity clear guard: the plugin clear names its own entity, but the
         // record it reaches is addressed by code. See plugin_clear_owners().
-        auto held = held_records_for_plugin_clear(entity_info);
+        auto held = held_records_for_plugin_clear(entity_info, is_manager_backed(fault_prov));
         if (!held) {
           return tl::make_unexpected(std::move(held.error()));
         }
@@ -1309,7 +1332,7 @@ http::Result<http::NoContent> FaultHandlers::clear_all_faults(const http::TypedR
             // with the owner each item names. `?status=` picks the records and the items as
             // the fault manager path picks records; an item whose status the filter cannot
             // place is cleared unless the request names a status other than `all`.
-            auto held = held_records_for_plugin_clear(entity_info);
+            auto held = held_records_for_plugin_clear(entity_info, is_manager_backed(fault_prov));
             if (!held) {
               return tl::make_unexpected(std::move(held.error()));
             }

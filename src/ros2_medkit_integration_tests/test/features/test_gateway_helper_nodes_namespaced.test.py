@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gateway helper nodes keep the process namespace, remaps and sim time.
+"""
+Gateway helper nodes keep the process namespace, remaps and sim time.
 
 The gateway runs in a namespace, with ``use_sim_time`` and with remap rules
 that are the only route to a fault manager in that namespace
@@ -30,6 +31,8 @@ import launch_testing
 import launch_testing.actions
 import rclpy
 from rclpy.node import Node
+from ros2_medkit_msgs.msg import Fault
+from ros2_medkit_msgs.srv import ReportFault
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
@@ -52,8 +55,8 @@ GATEWAY_NAME = 'ros2_medkit_gateway'
 GATEWAY_FQN = f'{NAMESPACE}/{GATEWAY_NAME}'
 FAULT_MANAGER_FQN = f'{NAMESPACE}/fault_manager'
 FAULT_SERVICES = [
-    'report_fault', 'get_fault', 'list_faults', 'clear_fault', 'get_snapshots',
-    'get_rosbag', 'list_rosbags',
+    'report_fault', 'get_fault_checked', 'list_faults', 'list_faults_checked', 'get_status',
+    'clear_fault', 'get_snapshots', 'get_rosbag', 'list_rosbags',
 ]
 LAUNCHED_APPS = {
     GATEWAY_NAME, 'fault_manager', 'temp_sensor', 'managed_lifecycle',
@@ -159,6 +162,29 @@ class TestNamespacedGatewayHelperNodes(GatewayTestCase):
         # nothing serves, and the gateway answers 503.
         data = self.poll_endpoint('/faults', timeout=20.0)
         self.assertIn('items', data)
+        self.get_json('/apps/fault_manager/faults/NOT_STORED', expected_status=404)
+        # A miss ends at the scoped list. A stored record also exercises get_fault_checked.
+        client = self._probe.create_client(ReportFault, f'{FAULT_MANAGER_FQN}/report_fault')
+        self.addCleanup(self._probe.destroy_client, client)
+        self.assertTrue(client.wait_for_service(timeout_sec=10.0))
+        code = 'REMAPPED_DETAIL'
+        request = ReportFault.Request(
+            fault_code=code, event_type=ReportFault.Request.EVENT_FAILED,
+            severity=Fault.SEVERITY_CRITICAL, source_id=FAULT_MANAGER_FQN,
+            description='namespace probe',
+        )
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(self._probe, future, timeout_sec=10.0)
+        self.assertTrue(future.done())
+        self.assertTrue(future.result().accepted)
+        detail = self.get_json(f'/apps/fault_manager/faults/{code}')
+        self.assertEqual(detail['item']['code'], code)
+        self.assertIn('environment_data', detail)
+        self.poll_endpoint_until(
+            '/health',
+            lambda d: d.get('x-medkit-fault-manager', {}).get('connected') is True,
+            timeout=20.0,
+        )
 
     def test_subscription_node_samples_topics(self):
         topic = self.encode_topic_path('/powertrain/engine/temperature')

@@ -141,7 +141,7 @@ class MockPeerServer {
 
 class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
  public:
-  explicit FakeFaultTransport(json faults) : faults_(std::move(faults)) {
+  explicit FakeFaultTransport(json faults, bool available = true) : faults_(std::move(faults)), available_(available) {
   }
 
   ros2_medkit_gateway::FaultResult list_faults(const std::string & /*source_id*/, bool /*include_prefailed*/,
@@ -149,13 +149,18 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
                                                bool /*include_healed*/, bool /*include_muted*/,
                                                bool /*include_clusters*/) override {
     ros2_medkit_gateway::FaultResult r;
+    if (faults_.is_null()) {
+      r.success = false;
+      r.failure = ros2_medkit_gateway::FaultFailure::Unavailable;
+      return r;
+    }
     r.success = true;
     r.data = {{"faults", faults_}, {"count", faults_.size()}};
     return r;
   }
 
   bool is_available() const override {
-    return true;
+    return available_;
   }
 
   // Unused by these tests - return benign failures.
@@ -195,6 +200,7 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
 
  private:
   json faults_;
+  bool available_;
 };
 
 // Two canned faults: one reported by the manifest app "brakes" (/vehicle/brakes),
@@ -324,7 +330,8 @@ class PluginContextWithPeerTest : public ::testing::Test {
     mock_.server().Get(R"(/api/v1/functions/braking/faults)", [](const httplib::Request &, httplib::Response & res) {
       json item = {
           {"fault_code", "PROTECTIVE_STOP"}, {"description", "Emergency stop triggered"}, {"status", "ACTIVE"}};
-      res.set_content(json({{"items", json::array({item})}}).dump(), "application/json");
+      json projected = {{"code", "PLC_LOW_LEVEL"}};
+      res.set_content(json({{"items", json::array({item, projected})}}).dump(), "application/json");
     });
 
     // /api/v1/faults - global faults list (items array)
@@ -647,6 +654,49 @@ bool contains_fault_code(const json & arr, const std::string & code) {
 }
 }  // namespace
 
+TEST_F(PluginContextNoAggTest, ListEntityFaultsDoesNotRequireWriteServices) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(make_local_faults(), false));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  ASSERT_NE(ctx, nullptr);
+  const auto faults = ctx->list_entity_faults(ros2_medkit_gateway::SovdEntityType::APP, "brakes");
+  ASSERT_TRUE(faults.is_array());
+  EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"));
+  EXPECT_FALSE(contains_fault_code(faults, "OTHER_NODE_FAULT"));
+}
+
+TEST_F(PluginContextNoAggTest, ListEntityFaultsFailedReadPreservesError) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(nullptr));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  ASSERT_NE(ctx, nullptr);
+  const auto faults = ctx->list_entity_faults(ros2_medkit_gateway::SovdEntityType::APP, "brakes");
+  ASSERT_TRUE(faults.is_object());
+  EXPECT_EQ(faults.at("error_code"), "service-unavailable");
+}
+
+// @verifies REQ_INTEROP_013
+TEST_F(PluginContextNoAggTest, ListAllFaultsDistinguishesReadFailureFromEmptyResult) {
+  ros2_medkit_gateway::FaultManager failed(std::make_shared<FakeFaultTransport>(nullptr));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &failed, nullptr);
+  const auto error = ctx->list_all_faults();
+  EXPECT_EQ(error.value("error_code", ""), "service-unavailable");
+  EXPECT_FALSE(error.contains("faults"));
+
+  ros2_medkit_gateway::FaultManager empty(std::make_shared<FakeFaultTransport>(json::array(), false));
+  ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &empty, nullptr);
+  const auto result = ctx->list_all_faults();
+  EXPECT_EQ(result.at("faults"), json::array());
+  EXPECT_EQ(result.at("count"), 0);
+}
+
+// @verifies REQ_INTEROP_013
+TEST_F(PluginContextWithPeerTest, ListAllFaultsDoesNotMaskLocalFailureWithPeerItems) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(nullptr));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  const auto result = ctx->list_all_faults();
+  EXPECT_EQ(result.value("error_code", ""), "service-unavailable");
+  EXPECT_FALSE(result.contains("faults"));
+}
+
 // @verifies REQ_INTEROP_013
 TEST_F(PluginContextNoAggTest, ListEntityFaults_LocalFaultManager_IncludesScopedFaultOnly) {
   ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(make_local_faults()));
@@ -701,6 +751,7 @@ TEST_F(PluginContextWithPeerTest, ListEntityFaults_MergesLocalAndPeerFaults) {
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT")) << "local fault missing from merged result";
   EXPECT_TRUE(contains_fault_code(faults, "PROTECTIVE_STOP")) << "peer fault missing from merged result";
+  EXPECT_TRUE(contains_fault_code(faults, "PLC_LOW_LEVEL")) << "projected peer code must survive the merge";
 }
 
 // @verifies REQ_INTEROP_013
@@ -744,6 +795,22 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_FunctionResolvesToHostAppFaults)
 }
 
 // @verifies REQ_INTEROP_013
+TEST_F(PluginContextFailingPeerTest, FailedPeerCannotEstablishAnEmptyResult) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(json::array()));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  ASSERT_NE(ctx, nullptr);
+  json metadata;
+  auto faults = ctx->list_entity_faults(ros2_medkit_gateway::SovdEntityType::FUNCTION, "braking", metadata);
+  EXPECT_EQ(faults.at("error_code"), "service-unavailable");
+  EXPECT_EQ(metadata.at("partial"), true);
+  EXPECT_EQ(metadata.at("failed_peers"), json::array({"failing_peer"}));
+  auto all = ctx->list_all_faults();
+  EXPECT_EQ(all.at("error_code"), "service-unavailable");
+  EXPECT_FALSE(all.contains("faults"));
+  EXPECT_EQ(all.at("x-medkit").at("partial"), true);
+}
+
+// @verifies REQ_INTEROP_013
 TEST_F(PluginContextFailingPeerTest, ListEntityFaults_FailingPeerPreservesLocalFaults) {
   ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(make_local_faults()));
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
@@ -772,4 +839,5 @@ TEST_F(PluginContextFailingPeerTest, ListAllFaults_FailingPeerPreservesLocalFaul
   ASSERT_TRUE(result.contains("faults"));
   EXPECT_TRUE(contains_fault_code(result["faults"], "LOCAL_BRAKE_FAULT"))
       << "local faults must survive when a peer fails the fan-out";
+  EXPECT_EQ(result.at("x-medkit").at("partial"), true);
 }

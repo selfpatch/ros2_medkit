@@ -33,7 +33,7 @@ from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 import requests
 from ros2_medkit_msgs.msg import Fault
-from ros2_medkit_msgs.srv import ClearFault, GetFault, ListFaults, ReportFault
+from ros2_medkit_msgs.srv import ClearFault, GetFaultChecked, ListFaultsChecked, ReportFault
 from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES, API_BASE_PATH, DEFAULT_PORT, GATEWAY_STARTUP_TIMEOUT,
     get_test_port, PARAM_SERVICE_TIMEOUT, PARAM_SERVICE_TIMEOUT_BASE,
@@ -348,6 +348,7 @@ class TestGatewayRequestAudit(unittest.TestCase):
     def exercise_clear(self, client, headers, trigger_delete_paths):
         # The ROS service response is the independent oracle for this HTTP request's cascade.
         def list_faults(_request, response):
+            response.success = True
             response.faults = [Fault(fault_code=ROOT, status='CONFIRMED')]
             return response
 
@@ -372,8 +373,9 @@ class TestGatewayRequestAudit(unittest.TestCase):
         context = Context()
         rclpy.init(context=context)
         node = rclpy.create_node('audit_simulated_fault_manager', context=context)
-        node.create_service(ListFaults, '/fault_manager/list_faults', list_faults)
-        node.create_service(GetFault, '/fault_manager/get_fault', lambda _request, reply: reply)
+        node.create_service(ListFaultsChecked, '/fault_manager/list_faults_checked', list_faults)
+        node.create_service(GetFaultChecked, '/fault_manager/get_fault_checked',
+                            lambda _request, reply: reply)
         node.create_service(ClearFault, '/fault_manager/clear_fault', clear_fault)
         node.create_service(ReportFault, '/fault_manager/report_fault', report_fault)
         executor = SingleThreadedExecutor(context=context)

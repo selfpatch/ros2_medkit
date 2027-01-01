@@ -221,6 +221,7 @@ struct Health {
   std::vector<HealthWarning> warnings;
   /// Present and true when the body is cut to liveness. Wire key: "x-medkit-reduced".
   std::optional<bool> x_medkit_reduced;
+  std::optional<nlohmann::json> x_medkit_fault_manager;
 };
 
 template <>
@@ -239,6 +240,7 @@ inline constexpr auto dto_fields<Health> = std::make_tuple(
           "carried on X-Medkit-Fan-Out-Visited by the global fault list, so a gateway already asked is not asked "
           "again."),
     field("warning_schema_version", &Health::warning_schema_version), field("warnings", &Health::warnings),
+    field("x-medkit-fault-manager", &Health::x_medkit_fault_manager),
     field("x-medkit-reduced", &Health::x_medkit_reduced,
           "True when the caller sent no token this gateway accepts and the route is in auth.public_routes. The "
           "body then carries liveness only, and an empty warnings array does not mean nothing is wrong."));
