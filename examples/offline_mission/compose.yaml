@@ -22,6 +22,9 @@
 # ROS_DOMAIN_ID  default 17
 # MEDKIT_PORT    port of the REST API on 127.0.0.1, default 8080
 # RECORDING      true (default) or false, a robot that records nothing when a fault happens
+# NETWORK        depot (default), the robot has no network in the field, or everywhere
+#
+# Set them with "export": a later command with other values starts the robot again with those.
 #
 # The faults and recordings of the robot are in the volume "robot-data" and survive a restart, as
 # on a real robot. "docker compose down --volumes" starts clean.
@@ -47,6 +50,7 @@ services:
     environment:
       <<: *partition
       DETAIL: ${DETAIL:-low}
+    networks: [wiring]
     healthcheck:
       test: /entrypoint.sh gz topic -l | grep -qx /clock
       interval: 3s
@@ -61,8 +65,11 @@ services:
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-17}
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
       RECORDING: ${RECORDING:-true}
+      NETWORK: ${NETWORK:-depot}
+    networks: [wiring, default]
     shm_size: 512m
-    # Only for the cable of the inspection camera, see src/offmission_camera.
+    # For the cable of the inspection camera, see src/offmission_camera, and for the network loss in the
+    # field, see src/offmission_sim/src/uplink.cpp.
     cap_add: [NET_ADMIN, SYS_ADMIN]
     stop_signal: SIGINT
     # Without a login, so only for this computer.
@@ -83,6 +90,7 @@ services:
       DISPLAY:
       XAUTHORITY: /tmp/xcookie
       QT_X11_NO_MITSHM: 1
+    networks: [wiring]
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix
       - ${XCOOKIE:-/dev/null}:/tmp/xcookie:ro
@@ -90,15 +98,25 @@ services:
       sim:
         condition: service_healthy
 
-  # Connects the robot to selfpatch Platform. Only with --profile platform, see README.md.
+  # Connects the robot to selfpatch Platform. Only with --profile platform, see README.md. It is a
+  # program on the robot, so it has the network of the robot and loses it in the field.
   agent:
     image: ghcr.io/selfpatch/agent:0.8.0
     profiles: [platform]
     command: run
     restart: unless-stopped
+    network_mode: service:robot
     volumes:
       - agent-data:/data
-    depends_on: [robot]
+    depends_on:
+      robot:
+        condition: service_started
+        restart: true
+
+networks:
+  # The signals of the simulated devices. Not a network of the robot, so it goes on in the field.
+  wiring:
+    internal: true
 
 volumes:
   robot-data:

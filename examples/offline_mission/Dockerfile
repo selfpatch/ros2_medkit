@@ -68,6 +68,10 @@ RUN . /opt/ros/jazzy/setup.sh && cd /ws \
       --install-base /opt/offmission --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 
 FROM base
+# Only for the network loss in the field, see src/offmission_sim/src/uplink.cpp.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nftables \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=medkit /opt/medkit /opt/medkit
 COPY --from=build /opt/offmission /opt/offmission
 COPY examples/offline_mission/assets/meshes /assets/meshes

@@ -2,13 +2,14 @@
 
 A simulated solar farm in Gazebo and an inspection robot with ROS 2 Jazzy. The robot drives
 along the rows with Nav2, up a slope and over rough ground, and takes 12 images of the panels
-in row 17 to find the dirty ones. ros2_medkit runs on the robot: it says if the robot is ready,
-starts the mission and keeps the faults with their recordings.
+in row 17 to find the dirty ones. It has no network in the field. ros2_medkit runs on the robot: it
+says if the robot is ready, starts the mission and keeps the faults with their recordings until the
+robot is back.
 
 ![The robot on the path beside row 17, behind it the depot with two charging stations](docs/field.jpg)
 
-This is a part of the example. Missions without a network and faults on purpose follow, see
-[#1042](https://github.com/selfpatch/ros2_medkit/issues/1042) to
+This is a part of the example. Faults on purpose and the guides for them follow, see
+[#1043](https://github.com/selfpatch/ros2_medkit/issues/1043) to
 [#1045](https://github.com/selfpatch/ros2_medkit/issues/1045).
 
 ## Run it
@@ -32,6 +33,9 @@ curl -X POST http://localhost:8080/api/v1/apps/commands/operations/start_mission
 
 It checks the robot first and says what is wrong when the robot is not ready. The guide
 [Is the robot ready?](docs/ready.md) goes through the check and the start step by step.
+
+A few seconds later the REST API does not answer any more, because the robot has left its network. It
+answers again when the robot is back in its dock, see [No network in the field](#no-network-in-the-field).
 
 With a window that follows the robot (X11 or XWayland), start it with `./window.sh --build`
 instead. `docker compose --profile '*' down` stops everything. The faults and recordings stay in
@@ -108,6 +112,50 @@ docker compose exec robot /entrypoint.sh ros2 run offmission_robot drive_row --t
 It uses the lamp as well, green while it drives. After that the lamp shows again if a mission can
 start.
 
+## No network in the field
+
+The robot has a network only at the depot. It is lost 1.2 m from the dock, always at the same place
+of the route, and comes back when the robot is in its dock. The mission does not need it, and Medkit goes on
+with its work on the robot: a fault in the field gets its time and its recording there.
+
+Try it during a mission. `docker compose exec` still works in the field, like a cable to the robot:
+
+```bash
+API=http://localhost:8080/api/v1
+curl -m 3 $API/health                                         # no answer, a timeout after 3 s
+docker compose exec -T robot curl -s http://localhost:8080/api/v1/health | jq .status   # "healthy"
+docker compose exec robot /entrypoint.sh ros2 service call /fault_manager/report_fault \
+  ros2_medkit_msgs/srv/ReportFault \
+  "{fault_code: FIELD_TEST, event_type: 0, severity: 2, description: only a test, source_id: /inspection}"
+```
+
+When the robot is back, the fault is there with the time at which it happened, and its recording can
+be downloaded:
+
+```bash
+curl -s $API/apps/inspection/faults | jq '.items[] | {fault_code, at: (.first_occurred | todate)}'
+ID=$(curl -s $API/apps/inspection/bulk-data/rosbags | jq -r '.items[0].id')
+curl -s -O -J $API/apps/inspection/bulk-data/rosbags/$ID
+curl -s -X DELETE $API/apps/inspection/faults/FIELD_TEST      # the robot is not ready with an open fault
+```
+
+A robot that was stopped in the field stays without a network. Send it home from its own computer:
+
+```bash
+docker compose exec robot /entrypoint.sh ros2 service call /commands/start_mission \
+  offmission_interfaces/srv/StartRoute "{route: home}"
+```
+
+To keep the network everywhere, run `export NETWORK=everywhere` before you start the example. Stay in this
+terminal: a later `docker compose up` or `run` without this setting starts the robot again with the default.
+The same is true for `RECORDING` and `MEDKIT_PORT`.
+
+The program `uplink` in the container of the robot knows from Gazebo where the robot is, and drops all
+packets on its network with the outside. They are dropped and not refused, so a client waits until its
+timeout, as with a real robot. The signals of the simulated devices have their own Docker network,
+`wiring`, and go on. If `uplink` cannot do its work, the robot stops with a message. The robot also needs the
+simulator to start: after `the simulator is not running`, start both again.
+
 ## The camera on its own cable
 
 The inspection camera is a device with its own network cable, like an industrial camera. It gets
@@ -145,12 +193,15 @@ An agent can connect the robot to selfpatch Platform (app.selfpatch.ai). It is o
 the platform open Fleet > Add robot > "Through the selfpatch agent", copy the pairing code and run:
 
 ```bash
-docker compose run --rm agent pair --medkit-url http://robot:8080
+docker compose run --rm agent pair --medkit-url http://localhost:8080
 docker compose --profile platform up --detach agent
 ```
 
-The pairing is kept in the volume `agent-data`. The platform can start the services of the robot,
-so the check is there as `preflight` of the app `commands`, and the mission as `start_mission` and `stop_mission`.
+The agent runs on the robot, so the platform does not reach the robot in the field either. The pairing
+is kept in the volume `agent-data`. When a command recreates only the robot, run the second command
+again with the same settings, because the agent is still in the network of the old container. The
+platform can start the services of the robot, so the check is there as `preflight` of the app
+`commands`, and the mission as `start_mission` and `stop_mission`.
 
 ## What is in it
 
@@ -162,7 +213,7 @@ so the check is there as `preflight` of the app `commands`, and the mission as `
 | `src/offmission_drive` | ros2_control hardware component: one motor controller for each side |
 | `src/offmission_interfaces` | Messages of the mission, the inspection and the camera |
 | `src/offmission_robot` | Robot description, controllers, navigation, inspection, mission, preflight, Medkit config, `drive_row` |
-| `src/offmission_sim` | Gazebo side: grip of the tyres, watchdog of the drive, status light |
+| `src/offmission_sim` | Gazebo side: grip of the tyres, watchdog of the drive, status light, network loss |
 
 Gazebo never gets a speed for the robot. The motor controllers work out a current from the
 requested and the measured wheel speed, and Gazebo gets the torque that this current makes.
@@ -208,7 +259,7 @@ tests/run_e2e.sh
 ```
 
 It starts the example without a window in its own Compose project. It takes about 20
-minutes. `tests/run_e2e.sh ready`, `mission` and `drive` run only one part. Do not run
+minutes. `tests/run_e2e.sh ready`, `offline`, `mission` and `drive` run only one part. Do not run
 them at the same time on one computer, the simulation has to run at real speed.
 
 `ready`, the requests of the guide [Is the robot ready?](docs/ready.md):
@@ -219,9 +270,19 @@ them at the same time on one computer, the simulation has to run at real speed.
 3. A recording of a fault has the time before and after it.
 4. A mission that is started, followed and stopped with the REST API, and a wrong request.
 
+`offline`, seen from outside of the robot, so it needs `python3` on your computer:
+
+1. The REST API gives no answer while the robot is in the field, and answers again when it is back.
+2. A fault that is reported in the field is in the list with its real time. Its recording was
+   finished in the field and can be downloaded at the depot.
+
+`python3 tests/check_offline.py --stay 360` does this on an example that already runs, and lets the robot stand
+in the field for 6 minutes after its mission.
+
 `mission`:
 
-1. A mission on the short route, with 5 % packet loss for the first half of row 17. All 12 images
+1. A mission on the short route, without a network in the field and with 5 % packet loss from the
+   camera for the first half of row 17. All 12 images
    have to arrive, and the inspection has to find the dirty panels.
 2. 20 times in a row, a new mission at the moment in which the last one ends. The same after a
    mission that was aborted.

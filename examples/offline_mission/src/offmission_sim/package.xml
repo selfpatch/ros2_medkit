@@ -3,7 +3,7 @@
 <package format="3">
   <name>offmission_sim</name>
   <version>0.1.0</version>
-  <description>Offline mission example: helpers on the side of the simulator. They use Gazebo topics only.</description>
+  <description>Offline mission example: helpers on the side of the simulator, and the network loss of the robot. They know the robot from Gazebo topics only.</description>
   <maintainer email="73216158+ahmedsleem109@users.noreply.github.com">ahmedsleem109</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,6 +13,8 @@
   <depend>gz_plugin_vendor</depend>
   <depend>gz_sim_vendor</depend>
   <depend>gz_transport_vendor</depend>
+
+  <exec_depend>iproute2</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>
