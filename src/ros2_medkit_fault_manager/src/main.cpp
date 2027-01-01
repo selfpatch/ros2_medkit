@@ -61,6 +61,11 @@ int main(int argc, char * argv[]) {
     RCLCPP_FATAL(logger, "Could not install the SIGINT and SIGTERM handlers");
   }
 
+  // Waits until the signal thread has shut the context down: it destroys the /rosout publisher, and the
+  // middleware can crash when the node is destroyed at the same time. rclcpp::shutdown() would wait too,
+  // but it removes the signal handlers, and a second signal would then kill the process mid-cleanup.
+  rclcpp::contexts::get_global_default_context()->shutdown("spin returned");
+
   // The executor goes before the node it holds.
   executor->remove_node(node);
   executor.reset();
