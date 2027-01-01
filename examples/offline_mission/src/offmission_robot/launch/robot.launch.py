@@ -96,4 +96,6 @@ def generate_launch_description():
         Node(package='offmission_robot', executable='inspection'),
         Node(package='offmission_robot', executable='mission_controller'),
         Node(package='offmission_robot', executable='commands'),
+        # Not a part of the robot, but the gateway only offers what runs beside it.
+        Node(package='offmission_sim', executable='simulator.py'),
     ])

@@ -21,6 +21,11 @@
 //
 // The cable loses packets on request, in percent:
 //   gz topic -t /robot/camera_loss -m gz.msgs.Double -p 'data: 5'
+// Its plug can lose contact. The robot sees an interface without a link, as with a real cable:
+//   gz service -s /robot/camera_cable --reqtype gz.msgs.Boolean --reptype gz.msgs.Boolean
+//     --timeout 1000 --req 'data: false'
+#include <fcntl.h>
+#include <gz/msgs/boolean.pb.h>
 #include <gz/msgs/double.pb.h>
 #include <gz/msgs/image.pb.h>
 #include <poll.h>
@@ -60,13 +65,18 @@ bool run(const std::string & command) {
   return std::system(command.c_str()) == 0;
 }
 
-// Lay the cable and return the socket of the camera, or -1. A network namespace belongs to a
+struct Link {
+  int socket = -1;
+  int network = -1;  // the network namespace of the camera
+};
+
+// Lay the cable. The socket is -1 when that fails. A network namespace belongs to a
 // thread, and a socket stays in the namespace where it was opened. So a short thread is enough.
-int connect_camera() {
+Link connect_camera() {
   const std::string robot = camera_link::kRobotInterface;
   const std::string camera = camera_link::kCameraInterface;
   const std::string mtu = " mtu " + std::to_string(camera_link::kMtu);
-  int result = -1;
+  Link result;
   std::thread([&] {
     if (unshare(CLONE_NEWNET) != 0) {
       std::perror("camera: no network namespace, are NET_ADMIN and SYS_ADMIN missing?");
@@ -86,13 +96,24 @@ int connect_camera() {
       close(s);
       return;
     }
-    result = s;
+    result.socket = s;
+    result.network = open("/proc/thread-self/ns/net", O_RDONLY | O_CLOEXEC);
   }).join();
-  if (result >= 0 && !(run("ip addr add " + std::string(camera_link::kRobotIp) + "/24 dev " + robot) &&
-                       run("ip link set " + robot + " up"))) {
-    return -1;
+  if (result.socket >= 0 && !(run("ip addr add " + std::string(camera_link::kRobotIp) + "/24 dev " + robot) &&
+                              run("ip link set " + robot + " up"))) {
+    return {};
   }
   return result;
+}
+
+// Unplug the cable at the camera, or plug it in again. Again in a short thread, see above.
+bool plug(int network, bool contact) {
+  bool done = false;
+  std::thread([&] {
+    done = setns(network, CLONE_NEWNET) == 0 &&
+           run("ip link set " + std::string(camera_link::kCameraInterface) + (contact ? " up" : " down"));
+  }).join();
+  return done;
 }
 
 class Camera {
@@ -205,12 +226,12 @@ class Camera {
 };
 
 int main() {
-  const int socket = connect_camera();
-  if (socket < 0) {
+  const Link link = connect_camera();
+  if (link.socket < 0 || link.network < 0) {
     std::cerr << "camera: cannot lay the cable" << std::endl;
     return 1;
   }
-  Camera camera(socket);
+  Camera camera(link.socket);
   gz::transport::Node node;
   std::function<void(const gz::msgs::Image &)> on_image = [&](const gz::msgs::Image & message) {
     camera.take(message);
@@ -218,7 +239,13 @@ int main() {
   std::function<void(const gz::msgs::Double &)> on_loss = [&](const gz::msgs::Double & message) {
     camera.set_loss(message.data());
   };
-  if (!node.Subscribe("/robot/inspection_camera_raw", on_image) || !node.Subscribe("/robot/camera_loss", on_loss)) {
+  std::function<bool(const gz::msgs::Boolean &, gz::msgs::Boolean &)> on_cable = [&](const gz::msgs::Boolean & contact,
+                                                                                     gz::msgs::Boolean & done) {
+    done.set_data(plug(link.network, contact.data()));
+    return true;
+  };
+  if (!node.Subscribe("/robot/inspection_camera_raw", on_image) || !node.Subscribe("/robot/camera_loss", on_loss) ||
+      !node.Advertise("/robot/camera_cable", on_cable)) {
     return 1;
   }
   camera.work();

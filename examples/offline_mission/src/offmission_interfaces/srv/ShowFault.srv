@@ -1,0 +1,5 @@
+# What is broken. The robot itself does not know it.
+---
+string fault            # empty when nothing is broken
+bool active             # it can be seen at this moment
+string last_start       # UTC, empty when it was not seen yet

@@ -28,6 +28,7 @@
   <exec_depend>offmission_camera</exec_depend>
   <exec_depend>offmission_drive</exec_depend>
   <exec_depend>offmission_interfaces</exec_depend>
+  <exec_depend>offmission_sim</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>

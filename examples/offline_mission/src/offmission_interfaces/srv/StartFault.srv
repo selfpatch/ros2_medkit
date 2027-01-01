@@ -1,0 +1,6 @@
+# Break a part of the robot. It stays broken until the reset.
+string fault            # camera-cable-loose
+string when             # mission (default): on the rough part of row 17, in each mission. Or now
+---
+bool success
+string message          # when it starts, or what is wrong with the request

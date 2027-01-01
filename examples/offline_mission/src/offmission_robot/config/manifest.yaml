@@ -23,6 +23,7 @@ components:
   - {id: mast_camera, name: Inspection camera, type: sensor, area: sensors, description: On the mast. It has its own network cable (cam0)}
   - {id: position_sensors, name: Position sensors, type: sensor, area: sensors, description: IMU and GNSS}
   - {id: main_computer, name: Main computer, type: controller, area: computer}
+  - {id: simulation, name: Simulation, type: simulation, description: Only in the example. It is not a part of the robot}
 
 apps:
   - id: wheels
@@ -88,6 +89,11 @@ apps:
     description: "Medkit: faults and recordings"
     is_located_on: main_computer
     ros_binding: {node_name: fault_manager, namespace: /}
+  - id: simulator
+    name: Simulator
+    description: "Only in the example: breaks a part of the robot, and puts the robot back into its dock"
+    is_located_on: simulation
+    ros_binding: {node_name: simulator, namespace: /}
 
 functions:
   - id: mission
