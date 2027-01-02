@@ -16,7 +16,8 @@
 # Checks that no library or executable a built image ships misses a shared
 # library. The image takes only the colcon install tree from the builder stage,
 # so a binary whose dependency is missing from the runtime stage builds, ships
-# and then fails at its first load or start. Undefined symbols are not checked.
+# and then fails at its first load or start. Undefined symbols and libraries
+# opened at run time (rosbag2 storage plugins, RMW implementations) are not checked.
 #
 # Usage: scripts/smoke_image_plugins.sh <image reference>
 
