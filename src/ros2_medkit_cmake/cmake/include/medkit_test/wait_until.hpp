@@ -25,7 +25,7 @@
 #include <thread>
 
 /// The one poll for C++ tests; Python tests use
-/// ros2_medkit_test_utils.ros_graph.wait_until. The test-wait gate
+/// ros2_medkit_test_utils.ros_graph.wait_until or medkit_test_harness.wait_until. The test-wait gate
 /// (.semgrep/test-waits.yml) fails any other sleep in test code, so a test that
 /// waits for a state calls this and asserts on the result. It scales the
 /// timeout itself: pass the unscaled budget. medkit_add_gtest and

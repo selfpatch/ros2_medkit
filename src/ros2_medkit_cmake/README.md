@@ -510,9 +510,15 @@ group up to 1 s to end on that EOF before the signal. It lives here, not in
 exits, also for a process that is not a child. It calls the syscall itself when `os.pidfd_open`
 is missing (conda-forge CPython, as in the Pixi environments).
 
+`wait_until(condition, timeout, interval=0.01)` from the same module is the Python twin of
+`medkit_test/wait_until.hpp`, with the same contract (below), for the tests of a package that
+`ros2_medkit_integration_tests` depends on and that therefore cannot import
+`ros2_medkit_test_utils.ros_graph.wait_until`.
+
 ### medkit_test/wait_until.hpp (C++)
 
-The one poll for C++ tests, the counterpart of `ros2_medkit_test_utils.ros_graph.wait_until`.
+The one poll for C++ tests, the counterpart of `ros2_medkit_test_utils.ros_graph.wait_until` and
+`medkit_test_harness.wait_until`.
 The test-wait gate (`.semgrep/test-waits.yml`) fails any other sleep in test code, so a test
 that waits for a state calls it and asserts on the result:
 

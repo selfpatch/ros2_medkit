@@ -112,11 +112,11 @@ class IgnoreCaptureHooks : public ros2_medkit_fault_manager::core::CaptureHooks 
   ros2_medkit_fault_manager::core::CaptureResult capture_now(const ros2_medkit_fault_manager::FaultId & id,
                                                              uint8_t /*severity*/) override {
     captured.push_back(id.fault_code);
-    return {ros2_medkit_fault_manager::core::CaptureEnqueue::kAccepted, {}};
+    return {ros2_medkit_fault_manager::core::CaptureEnqueue::kAccepted, {}, {}};
   }
   void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/, uint8_t /*severity*/) override {
   }
   std::vector<std::string> captured;
 };

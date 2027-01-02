@@ -452,7 +452,7 @@ TEST_F(TriggerManagerTest, LogOverflowReportsLostEventsToAReaderBehindIt) {
 
   // An id outside this run (below the first cursor, above the newest, or not
   // a number) is unknown: the stream starts at the newest event.
-  for (const std::string id : {std::to_string(cursor - 1), std::to_string(range->newest + 1), std::string("abc")}) {
+  for (const std::string & id : {std::to_string(cursor - 1), std::to_string(range->newest + 1), std::string("abc")}) {
     auto unknown = manager_->open_stream(created->id, id);
     ASSERT_TRUE(unknown.has_value()) << id;
     EXPECT_TRUE(unknown->unknown_id) << id;

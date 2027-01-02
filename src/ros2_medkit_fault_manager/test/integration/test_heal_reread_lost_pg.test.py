@@ -14,11 +14,10 @@
 # limitations under the License.
 
 """
-A heal whose read back loses the PostgreSQL connection, against a real fault_manager_node.
+A heal whose PostgreSQL connection is cut, against a real fault_manager_node.
 
-A TCP proxy owned by the test sits between the fault manager and the server. Once armed it lets
-the PASSED report's transaction commit, then cuts every connection on the next statement and
-refuses new ones until the test opens it again.
+A TCP proxy owned by the test sits between the fault manager and the server. Armed, it cuts every
+connection at one statement and refuses new ones until the test opens it again.
 
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
@@ -26,9 +25,7 @@ The test runs in its own database.
 
 import os
 import pathlib
-import socket
 import sys
-import threading
 import urllib.parse
 import uuid
 
@@ -37,112 +34,26 @@ import launch_testing
 import launch_testing.actions
 import launch_testing.util
 import psycopg2
+import rclpy
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from rosbag_fm_harness import HEAL_CLEANUP, HEALING, RetentionCase, rules  # noqa: E402
+# pg_cut_proxy and rosbag_fm_harness are importable only after the sys.path line above.
+from pg_cut_proxy import CommitCutProxy, CUT_AT_STATEMENT, CUT_NEXT_STATEMENT  # noqa: E402, I100
+from rosbag_fm_harness import (  # noqa: E402
+    EVENT_TIMEOUT_SEC, HEAL_CLEANUP, HEALING, poll, RetentionCase, rules,
+)
 
 CODE = 'LOST_READ'
-REREAD_LOST = r'get_fault lost the connection'
-STORED_UNREAD = r"ReportFault of '" + CODE + r"' is stored, its read failed"
 PASSED_UPDATE = b'UPDATE faults SET last_passed_ns'
-COMMIT = b'COMMIT'
+# Only FaultStorage reads of one fault end their column list so.
+FAULT_READ = b'confirmed_at_ns FROM faults WHERE fault_code'
+HEAL_FAILED = r"Heal cleanup of the recordings of fault '{}' failed: (.*)"
 
 
 def generate_test_description():
     return LaunchDescription([launch_testing.util.KeepAliveProc(),
                               launch_testing.actions.ReadyToTest()]), {}
-
-
-class CommitCutProxy:
-    """Forward to a server; once armed, cut every connection after the next PASSED commits."""
-
-    def __init__(self, target_host, target_port):
-        self._target = (target_host, target_port)
-        self._lock = threading.Lock()
-        self._listener = None
-        self._sockets = []
-        self._stage = None
-        self.cut = threading.Event()
-        probe = socket.socket()
-        probe.bind(('127.0.0.1', 0))
-        self.port = probe.getsockname()[1]
-        probe.close()
-
-    def arm(self):
-        with self._lock:
-            self._stage = 'update'
-            self.cut.clear()
-
-    def accept_connections(self):
-        listener = socket.socket()
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('127.0.0.1', self.port))
-        listener.listen()
-        with self._lock:
-            self._listener = listener
-        threading.Thread(target=self._accept, args=(listener,), daemon=True).start()
-
-    def refuse_connections(self):
-        with self._lock:
-            listener, self._listener = self._listener, None
-            sockets, self._sockets = self._sockets, []
-        if listener is not None:
-            try:
-                listener.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            listener.close()
-        for sock in sockets:
-            for call in (lambda s=sock: s.shutdown(socket.SHUT_RDWR), sock.close):
-                try:
-                    call()
-                except OSError:
-                    pass
-
-    def _accept(self, listener):
-        while True:
-            try:
-                client, _ = listener.accept()
-                upstream = socket.create_connection(self._target)
-            except OSError:
-                return
-            with self._lock:
-                self._sockets += [client, upstream]
-            threading.Thread(target=self._pipe, args=(client, upstream, True), daemon=True).start()
-            threading.Thread(target=self._pipe, args=(upstream, client, False),
-                             daemon=True).start()
-
-    def _client_data(self, data):
-        """Advance the armed stages on client data; True when this data must be cut."""
-        with self._lock:
-            if self._stage == 'update' and PASSED_UPDATE in data:
-                self._stage = 'commit'
-            elif self._stage == 'commit' and COMMIT in data:
-                self._stage = 'next'
-            elif self._stage == 'next':
-                self._stage = None
-                return True
-        return False
-
-    def _pipe(self, source, sink, from_client):
-        try:
-            while True:
-                data = source.recv(65536)
-                if not data:
-                    break
-                if from_client and self._client_data(data):
-                    self.refuse_connections()
-                    self.cut.set()
-                    return
-                sink.sendall(data)
-        except OSError:
-            pass
-        for sock in (source, sink):
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
 
 
 class TestHealRereadLostPostgres(RetentionCase):
@@ -187,26 +98,78 @@ class TestHealRereadLostPostgres(RetentionCase):
         answer = self.client.get_fault(CODE)
         return answer.fault.status if answer.success else None
 
-    def test_heal_deletes_after_the_read_back_lost_the_connection(self):
-        """
-        A PASSED commits HEALED, its read back fails: on_healed: delete runs when storage answers.
+    def stored_status(self):
+        """Return the status of CODE as the server holds it, read past the proxy."""
+        conn = psycopg2.connect(self.direct_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT status FROM faults WHERE fault_code = %s', (CODE,))
+                row = cur.fetchone()
+                return row[0] if row else None
+        finally:
+            conn.close()
 
-        The test sends no other report: the queued heal is announced without one.
+    def test_heal_deletes_after_the_read_in_its_transaction_lost_the_connection(self):
+        """
+        A heal loses its read in the transaction: on_healed: delete runs when storage answers.
+
+        Nothing commits while the proxy refuses connections, and the writer sends the report again.
         """
         self.proxy.accept_connections()
         with self.fm_run(**HEALING, **rules({'defaults.on_healed': 'delete'})) as fm:
             self.assert_rules_valid(fm)
             path = self.record(fm, CODE, 0.25)
             mark = fm.mark()
-            self.proxy.arm()
-            self.assertTrue(self.client.report_passed(CODE).accepted)
-            self.assertTrue(self.proxy.cut.is_set(), 'the proxy never cut a connection')
-            self.assertIsNotNone(fm.wait_line(REREAD_LOST, since=mark), fm.output()[-3000:])
-            self.assertIsNotNone(fm.wait_line(STORED_UNREAD, since=mark), fm.output()[-3000:])
+            self.proxy.arm(PASSED_UPDATE, CUT_AT_STATEMENT, at=FAULT_READ)
+            report = self.client.report_passed_async(CODE)
+            self.assertTrue(poll(self.proxy.cut.is_set),
+                            'the proxy never cut the read in the report transaction')
+            self.assertFalse(report.done(), 'a report whose transaction was cut was answered')
+            self.assertEqual(self.stored_status(), 'CONFIRMED',
+                             'the heal committed before its read')
+            self.assertEqual(self.row_paths(CODE), [path])
             self.proxy.accept_connections()
+            rclpy.spin_until_future_complete(self.client.node, report,
+                                             timeout_sec=EVENT_TIMEOUT_SEC)
+            self.assertTrue(report.done(), 'the report got no answer after the server came back')
+            self.assertTrue(report.result().accepted, 'the report written again was refused')
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format(CODE), since=mark),
                                  f'{CODE} keeps its row {self.stored_rows()}:\n'
                                  + fm.output()[-3000:])
             self.assertEqual(self.read_status(), 'HEALED')
             self.assertEqual(self.row_paths(CODE), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
+
+    def test_cut_after_the_heal_commit_keeps_until_the_next_heal(self):
+        """
+        A connection lost right after a heal commits keeps the recording until the next heal.
+
+        The heal decides with the severity its transaction read, so the call that fails is the
+        removal's read of the rows. Nothing retries the removal. A max_bags of 2 keeps the first
+        recording when the second is stored.
+        """
+        self.proxy.accept_connections()
+        heal_rules = rules({'defaults.on_healed': 'delete', f'fault_codes.{CODE}.max_bags': 2})
+        with self.fm_run(**HEALING, **heal_rules) as fm:
+            self.assert_rules_valid(fm)
+            first = self.record(fm, CODE, 0.25)
+            mark = fm.mark()
+            self.proxy.arm(PASSED_UPDATE, CUT_NEXT_STATEMENT)
+            self.assertTrue(self.client.report_passed(CODE).accepted)
+            failed = fm.wait_line(HEAL_FAILED.format(CODE), since=mark)
+            self.assertIsNotNone(failed, fm.output()[-3000:])
+            self.assertIn('get_rosbag_files', failed.group(1))
+            self.proxy.accept_connections()
+            self.assertTrue(poll(lambda: self.read_status() == 'HEALED'), fm.output()[-3000:])
+            self.assertEqual(self.row_paths(CODE), [first])
+            self.assertTrue(os.path.isdir(first), f'{first} was removed')
+
+            second = self.record(fm, CODE, 0.25)
+            again = fm.mark()
+            self.assertTrue(self.client.report_passed(CODE).accepted)
+            self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format(CODE), since=again),
+                                 f'{CODE} keeps its rows {self.stored_rows()}:\n'
+                                 + fm.output()[-3000:])
+            self.assertEqual(self.row_paths(CODE), [])
+            for path in (first, second):
+                self.assertFalse(os.path.exists(path), f'{path} is still on disk')
