@@ -70,7 +70,7 @@ Parameters
        first key in this list that the message carries supplies the fault code
        as its value, so a publisher can name its own code instead of relying on
        a mapping. Checked after ``name_to_code`` and before auto-generation.
-       Empty strings in the list are ignored.
+       Empty strings in the list are ignored. See `Healing`_.
 
 Custom Fault Code Mappings
 --------------------------
@@ -184,6 +184,31 @@ Or use a combined launch file:
                name='diagnostic_bridge',
            ),
        ])
+
+Healing
+-------
+
+When a diagnostic reports ``OK``, the bridge sends a ``PASSED`` event to the
+FaultManager. Healing requires ``healing_enabled: true`` in the FaultManager
+configuration; see :doc:`fault-manager`.
+
+With ``keyvalue_codes``, an ``OK`` message typically omits the key-value code
+that was present when the diagnostic failed. To let those faults heal, the
+bridge remembers the codes each diagnostic (``hardware_id`` and ``name``)
+reported as ``FAILED`` and sends ``PASSED`` for them on ``OK``, in addition to
+any code the ``OK`` message maps to itself:
+
+- A remembered code that another diagnostic is still reporting as failing is
+  left out until that diagnostic recovers, because by default the FaultManager
+  keeps one shared record per code across all sources.
+- When ``keyvalue_codes`` is set, the bridge subscribes to
+  ``/fault_manager/events`` and removes a remembered code once a
+  ``fault_cleared`` event arrives for its source (whether the fault healed or
+  was cleared with ``ClearFault``), keeping entries whose diagnostic is still
+  reporting that code. Later ``OK`` messages then stop sending ``PASSED`` for
+  ended faults.
+- Up to 1024 codes are kept in memory (oldest dropped first with a warning).
+  After a bridge restart, an ``OK`` passes only the code it maps to.
 
 Migration Strategy
 ------------------

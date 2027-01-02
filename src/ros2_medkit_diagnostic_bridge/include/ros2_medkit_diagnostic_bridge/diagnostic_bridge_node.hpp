@@ -26,6 +26,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "ros2_medkit_fault_reporter/fault_reporter.hpp"
+#include "ros2_medkit_msgs/msg/fault_event.hpp"
 
 namespace ros2_medkit_diagnostic_bridge {
 
@@ -78,6 +79,24 @@ class DiagnosticBridgeNode : public rclcpp::Node {
   /// Number of currently tracked source reporters.
   size_t tracked_reporter_count();
 
+  /// Most codes remembered by remember_failed_code().
+  static constexpr size_t kMaxFailedCodes = 1024;
+
+  /// Remember a code reported as FAILED, so that an OK of the same diagnostic (hardware_id and name)
+  /// can pass it. Does nothing without keyvalue_codes: the code then depends on the name alone.
+  void remember_failed_code(const diagnostic_msgs::msg::DiagnosticStatus & status, const std::string & fault_code);
+
+  /// Codes an OK status passes: the one it maps to, if any, and those its diagnostic reported as FAILED
+  /// whose fault has not ended yet. A remembered code that another diagnostic still reports is left out,
+  /// whatever its source: by default the FaultManager keeps one record per code for all sources.
+  std::vector<std::string> codes_to_pass(const diagnostic_msgs::msg::DiagnosticStatus & status,
+                                         const std::string & fault_code);
+
+  /// Remove remembered codes whose fault ended on /fault_manager/events.
+  /// Removes entries matching the cleared code and one of event.fault.reporting_sources,
+  /// keeping entries whose diagnostic is still reporting that code.
+  void handle_fault_event(const ros2_medkit_msgs::msg::FaultEvent & event);
+
  private:
   /// Callback for /diagnostics messages
   void diagnostics_callback(const diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr & msg);
@@ -94,6 +113,7 @@ class DiagnosticBridgeNode : public rclcpp::Node {
 
   // ROS2 components
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_sub_;
+  rclcpp::Subscription<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr fault_events_sub_;
   // One FaultReporter per source_id, bounded with LRU eviction.
   struct ReporterEntry {
     std::string source_id;
@@ -102,6 +122,17 @@ class DiagnosticBridgeNode : public rclcpp::Node {
   std::list<ReporterEntry> reporters_lru_;
   std::unordered_map<std::string, std::list<ReporterEntry>::iterator> reporters_;
   std::mutex reporters_mutex_;
+
+  // Least recently reported first. Accessed from /diagnostics and /fault_manager/events callbacks.
+  struct FailedCode {
+    std::string hardware_id;
+    std::string name;
+    std::string source_id;
+    std::string fault_code;
+    bool failing;  // the last status of the diagnostic reported this code
+  };
+  std::list<FailedCode> failed_codes_;
+  std::mutex failed_codes_mutex_;
 
   // Configuration
   std::string diagnostics_topic_;
