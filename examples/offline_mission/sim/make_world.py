@@ -216,11 +216,11 @@ class World:
         yield static_model('surroundings', ''.join(parts))
 
     @staticmethod
-    def camera(name, topic, size, view, pose):
+    def camera(name, topic, size, view, pose, rate=5):
         return f"""
       <sensor name="{name}" type="camera">
         <pose>{pose}</pose><topic>{topic}</topic>
-        <gz_frame_id>{name}_optical</gz_frame_id><update_rate>5</update_rate>
+        <gz_frame_id>{name}_optical</gz_frame_id><update_rate>{rate}</update_rate>
         <always_on>1</always_on>
         <camera>
           <horizontal_fov>{view}</horizontal_fov>
@@ -253,9 +253,11 @@ class World:
     {controller}"""
 
     def sensors(self):
+        # No program needs the front camera, and drawing takes the most time on the CPU.
         size = (640, 360) if self.high else (320, 180)
         front_camera = self.camera(
-            'front_camera', '/robot/front_camera', size, 1.5, '.51 0 .30 0 0 0')
+            'front_camera', '/robot/front_camera', size, 1.5, '.51 0 .30 0 0 0',
+            rate=5 if self.high else 1)
         rate_noise = ''.join(f'<{a}>{noise(0.002)}</{a}>' for a in 'xyz')
         acceleration_noise = ''.join(f'<{a}>{noise(0.03)}</{a}>' for a in 'xyz')
         # The horizontal noise is in degrees: 1.5 cm, like a receiver with RTK corrections.

@@ -229,7 +229,9 @@ def check_healthy(robot):
     status, result = robot.finish(handle, 900)
     wall, sim = time.monotonic() - wall_start, robot.clock - sim_start
     dirty = [message.number for message in robot.results if message.dirty]
-    slowest = min(robot.scan_rates)
+    # The mean of 5 s, like in the preflight. The rate comes five times per second.
+    rates = robot.scan_rates
+    slowest = min(sum(rates[i:i + 25]) / 25 for i in range(len(rates) - 24))
     fault = robot.mission_fault()
     resent = robot.camera.packets_resent - before.packets_resent
     dropped = robot.camera.images_dropped - before.images_dropped

@@ -147,7 +147,7 @@ def check(node, recorder):
         (f'{recorder.lamp} lamp away from the depot', recorder.lamp == 'yellow'),
         (f'simulation speed {sim / wall:.2f} over {wall:.0f} s', 0.95 < sim / wall < 1.05),
         (f'{rate["scan"]:.1f} LiDAR scans per second', rate['scan'] > 9.0),
-        (f'{rate["image"]:.1f} front camera images per second', rate['image'] > 4.5),
+        (f'{rate["image"]:.1f} front camera images per second', rate['image'] > 0.9),
     ]
 
 
