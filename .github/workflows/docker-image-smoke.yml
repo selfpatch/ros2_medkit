@@ -44,7 +44,7 @@ jobs:
                   load: true
                   tags: ros2_medkit-smoke:pr
 
-            - name: Check that every shipped library loads
+            - name: Check that no shipped binary misses a shared library
               run: scripts/smoke_image_plugins.sh ros2_medkit-smoke:pr
 
             - name: Check the image's auth posture

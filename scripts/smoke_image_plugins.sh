@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Checks that every shared library a built image ships can be loaded in it. The
-# image takes only the colcon install tree from the builder stage, so a plugin
-# whose dependency is missing from the runtime stage builds, ships and then fails
-# at its first load.
+# Checks that no library or executable a built image ships misses a shared
+# library. The image takes only the colcon install tree from the builder stage,
+# so a binary whose dependency is missing from the runtime stage builds, ships
+# and then fails at its first load or start. Undefined symbols are not checked.
 #
 # Usage: scripts/smoke_image_plugins.sh <image reference>
 
@@ -28,17 +28,29 @@ IMAGE="${1:?usage: $0 <image reference>}"
 cid=$(docker run -d --entrypoint bash "$IMAGE" -c '
   source "/opt/ros/${ROS_DISTRO}/setup.bash"
   source "${COLCON_WS}/install/setup.bash"
-  libs=0 bad=0
-  while IFS= read -r so; do
-    libs=$((libs + 1))
-    if missing=$(ldd "$so" | grep "not found"); then
+  libs=0 exes=0 bad=0
+  while IFS= read -r file; do
+    case "$file" in
+      *.so | *.so.*) libs=$((libs + 1)) ;;
+      *)
+        # An executable file without the ELF magic is a script.
+        head -c 4 "$file" | grep -qa "^.ELF" || continue
+        exes=$((exes + 1))
+        ;;
+    esac
+    name=${file#"${COLCON_WS}/install/"}
+    if ! out=$(ldd "$file" 2>&1); then
       bad=$((bad + 1))
-      echo "error: ${so#"${COLCON_WS}/install/"} cannot be loaded:"
+      echo "error: ldd cannot read $name:"
+      echo "$out"
+    elif missing=$(grep "not found" <<< "$out"); then
+      bad=$((bad + 1))
+      echo "error: $name misses a shared library:"
       echo "$missing"
     fi
-  done < <(find "${COLCON_WS}/install" -type f -name "*.so")
-  echo "$libs libraries checked, $bad cannot be loaded"
-  [ "$libs" -gt 0 ] && [ "$bad" -eq 0 ]
+  done < <(find "${COLCON_WS}/install" -type f \( -name "*.so" -o -name "*.so.*" -o -perm /111 \))
+  echo "$libs libraries and $exes executables checked, $bad failed"
+  [ "$libs" -gt 0 ] && [ "$exes" -gt 0 ] && [ "$bad" -eq 0 ]
 ')
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 

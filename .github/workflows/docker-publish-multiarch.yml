@@ -120,7 +120,7 @@ jobs:
 
             # A plugin whose dependency is missing from the runtime stage builds
             # and ships, and fails at its first load.
-            - name: Check that every shipped library loads
+            - name: Check that no shipped binary misses a shared library
               run: |
                   set -euo pipefail
                   img=${{ env.REGISTRY }}/${{ github.repository_owner }}/ros2_medkit-${{ matrix.ros_distro }}@${{ steps.build.outputs.digest }}
