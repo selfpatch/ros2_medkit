@@ -154,7 +154,8 @@ ENV COLCON_WS=/home/medkit/ws
 # husarion-ugv-msgs is loaded by the Husarion plugin. It is not released for
 # lyrical, where the plugin builds nothing.
 # scripts/smoke_image_plugins.sh checks that no shipped binary misses a shared
-# library.
+# library it links. It does not see the rosbag2 storage plugins and the RMW,
+# which are opened at run time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     $([ "${ROS_DISTRO}" = lyrical ] || echo "ros-${ROS_DISTRO}-husarion-ugv-msgs") \
     ros-${ROS_DISTRO}-yaml-cpp-vendor \
