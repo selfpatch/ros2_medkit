@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -180,6 +181,97 @@ class RosbagCapture {
   /// failed in the storage or the free space could not be read.
   bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns);
 
+  /// Topic of the raw fault reports in every recording: one std_msgs/msg/String per
+  /// FAILED/PASSED report, JSON {fault_code, event, severity, description, source_id,
+  /// stamp_ns}. The fault manager stores only state transitions, so this is the only
+  /// place a debounce pattern (a loose connector's FAILED/PASSED/FAILED before a
+  /// steady fault) survives, and it sits on the same timeline as the sensor data.
+  static constexpr const char * kFaultEventsTopic = "/medkit/fault_events";
+
+  /// Topic of the confirmation record in every recording: one std_msgs/msg/String per
+  /// confirmation the recording serves (its own fault and each fault attached to it),
+  /// JSON {fault_code, stamp_ns, fault: {...} | null, freeze_frame: {topic: value} |
+  /// null, freeze_frame_captured_at_ns}. Read from the fault store at confirm time, so a
+  /// bag copied off the robot carries the fault's state without the store. Written again
+  /// when the snapshot capture finishes while the bag is open (see SnapshotRun).
+  static constexpr const char * kFreezeFrameTopic = "/medkit/freeze_frame";
+
+  /// Topic of the ROS graph snapshot in every recording: one std_msgs/msg/String
+  /// beside each confirmation record (phase "confirm") and one when the post-fault
+  /// window closes (phase "window_end"), JSON {fault_code, phase, stamp_ns, nodes:
+  /// [{name, publishers, subscribers, services}] | null, topics: {name: [types]} | null}, null
+  /// for a listing that could not be read, the three lists of a node included. Taken
+  /// from the fault manager's own graph view, so a bag read offline shows which
+  /// nodes were up, and which went away during the window.
+  static constexpr const char * kTopologyTopic = "/medkit/topology";
+
+  /// Topic of the capture's settings in every recording: one std_msgs/msg/String
+  /// written when the bag opens, JSON {fault_code, stamp_ns, node, versions:
+  /// {ros2_medkit_fault_manager, ros_distro, rmw}, rosbag: {the effective capture
+  /// settings}, parameters: {name: value} of the fault manager node}. A bag read
+  /// offline then says how it was recorded (window, topic scope, format) and by what.
+  static constexpr const char * kConfigTopic = "/medkit/config";
+
+  /// Every record topic. The names are reserved: a topic of another node with one of them is
+  /// not captured.
+  static constexpr std::array<const char *, 4> kRecordTopics = {kFaultEventsTopic, kFreezeFrameTopic, kTopologyTopic,
+                                                                kConfigTopic};
+
+  /// Most reports kept per fault code in the pre-fault window, so one flapping
+  /// detector cannot push the other codes' reports out.
+  static constexpr size_t kMaxReportsPerCode = 64;
+
+  /// Upper bound on how many extra faults one recording is registered for.
+  static constexpr size_t kMaxAttachedFaults = 32;
+
+  /// Most fault codes held in the pre-fault report window. A report for a new code
+  /// past it replaces the code whose last report is oldest, among the codes that hold only PASSED
+  /// reports if there are any (one warning per process). When every code holds a FAILED report, a
+  /// PASSED report of a new code is not held. Together with
+  /// kMaxReportsPerCode, kMaxReportDescriptionBytes and kMaxReportSourceIdBytes it
+  /// bounds the report rings, which live outside max_buffer_mb. A report serialises
+  /// to under 1.7 KiB (1024 + 256 bytes of escaped text, a fault code of at most
+  /// 256 plain bytes, the other fields), so about 128 x 64 x 1.7 KiB = 14 MiB at worst.
+  static constexpr size_t kMaxReportCodes = 128;
+
+  /// A report's description is cut so its JSON-escaped form fits in this many bytes.
+  static constexpr size_t kMaxReportDescriptionBytes = 1024;
+
+  /// A report's source_id is cut so its JSON-escaped form fits in this many bytes.
+  static constexpr size_t kMaxReportSourceIdBytes = 256;
+
+  /// Record one raw report. Called for every report the node receives, before the
+  /// fault manager acts on it, so the report that confirms a fault is already held
+  /// when the capture flushes. Kept apart from the topic ring buffer: that buffer
+  /// drops its oldest messages under max_buffer_mb and is empty until a lazy
+  /// capture starts, and neither may cost the reports. Inside a post-fault window
+  /// the report is written straight to the open bag. No-op when disabled.
+  void record_fault_report(const std::string & fault_code, bool failed, uint8_t severity,
+                           const std::string & description, const std::string & source_id);
+
+  /// While alive, a snapshot capture of @p fault_code is running. It runs beside the recording, so
+  /// the confirmation record may lack its freeze frame. The end writes the record again, with the
+  /// frame, for every fault of that code the recording serves, unless the bag has that frame. With
+  /// wait_for_snapshot, a recording whose window ends first stays open for it, apart from the
+  /// capture state: the next fault opens its own bag meanwhile. By code: one capture can serve several sources.
+  class SnapshotRun {
+   public:
+    SnapshotRun(RosbagCapture & capture, const std::string & fault_code);
+    ~SnapshotRun();
+    SnapshotRun(const SnapshotRun &) = delete;
+    SnapshotRun & operator=(const SnapshotRun &) = delete;
+    SnapshotRun(SnapshotRun &&) = delete;
+    SnapshotRun & operator=(SnapshotRun &&) = delete;
+
+   private:
+    RosbagCapture & capture_;
+    uint64_t run_{0};
+  };
+
+  /// Most recordings that wait for a snapshot at once. Each holds an open writer; one more closes
+  /// the oldest without its frame.
+  static constexpr size_t kMaxWaitingRecordings = 8;
+
   /// Get current configuration
   const RosbagConfig & config() const {
     return config_;
@@ -295,8 +387,8 @@ class RosbagCapture {
   /// message goes either there or straight to the bag; the caller then holds post_fault_timer_mutex_.
   void write_arrived_messages(bool then_write_directly);
 
-  /// While alive, the ring buffer drops nothing for its age: a flush slower than duration_sec would
-  /// otherwise lose what arrived as it started. The RAM cap still applies.
+  /// While alive, the ring buffer and the held reports drop nothing for their age: a flush slower than duration_sec
+  /// would otherwise lose what arrived as it started. The RAM cap still applies.
   class KeepArrivals {
    public:
     explicit KeepArrivals(RosbagCapture & capture);
@@ -426,6 +518,37 @@ class RosbagCapture {
 
   /// Hand @p recording to the store worker, starting it the first time.
   void enqueue_closed_recording(ClosedRecording recording);
+
+  /// A recording that ended, with its writer still open.
+  struct EndedRecording {
+    std::unique_ptr<rosbag2_cpp::Writer> writer;
+    ClosedRecording recording;
+    /// As recorded_frames_, for this recording.
+    std::map<FaultId, int64_t> frames;
+    /// Keys of snapshot_runs_ it waits for.
+    std::set<uint64_t> snapshots;
+  };
+
+  /// Keep @p ended open if wait_for_snapshot is set and a snapshot of one of its faults is running. Returns the
+  /// recording to close now: @p ended itself, the oldest waiting one past kMaxWaitingRecordings, or none. The caller
+  /// holds post_fault_timer_mutex_ and closes it after releasing that.
+  std::optional<EndedRecording> hold_for_snapshots_locked(EndedRecording ended);
+
+  /// Keys of the running snapshots of the codes in @p frames, none without wait_for_snapshot. The caller holds
+  /// post_fault_timer_mutex_.
+  std::set<uint64_t> snapshots_running_for_locked(const std::map<FaultId, int64_t> & frames) const;
+
+  /// Write @p record to a recording that waits. The caller holds post_fault_timer_mutex_. Never throws.
+  void write_to_ended(EndedRecording & ended, const BufferedMessage & record);
+
+  /// Close the writer and queue the recording for the store. The caller holds no lock of this class.
+  void close_ended_recording(EndedRecording ended);
+
+  /// Close every waiting recording without its frame (stop()).
+  void close_waiting_recordings();
+
+  /// Write the frames of snapshot @p run and close the recordings that waited for it only.
+  void finish_snapshot(uint64_t run);
 
   /// The store worker: runs store_closed_recording() for each queued recording,
   /// until the destructor asks it to stop and the queue is empty.
@@ -578,6 +701,67 @@ class RosbagCapture {
   static constexpr size_t kMaxLatchedSamplesPerTopic = 100;
   static constexpr size_t kMaxLatchedBytesPerTopic = 1024UL * 1024UL;
 
+  /// Raw fault reports of the last duration_sec, per fault code, at most
+  /// kMaxReportsPerCode each (see record_fault_report). reports_mutex_ is a leaf
+  /// lock like buffer_mutex_: never held across another lock.
+  mutable std::mutex reports_mutex_;
+  struct ReportRing {
+    std::deque<BufferedMessage> reports;
+    /// Steady-clock receipt time of the newest FAILED report, also after it left @c reports.
+    int64_t last_failed_steady_ns{0};
+
+    /// Whether @c reports, never empty here, still holds a FAILED report.
+    bool holds_failed() const {
+      return last_failed_steady_ns >= reports.front().steady_ns;
+    }
+  };
+  std::map<std::string, ReportRing> report_rings_;
+  /// Set once a code's reports were dropped because of kMaxReportCodes (one warning).
+  std::atomic<bool> report_codes_capped_{false};
+  /// Set once a configured topic was left out for its reserved name (one warning).
+  mutable std::atomic<bool> reserved_topic_warned_{false};
+
+  /// Hold @p report in its code's ring. Takes reports_mutex_.
+  /// @return False when a post-fault window is open: the report belongs in its bag.
+  bool hold_report(const std::string & fault_code, bool failed, const BufferedMessage & report);
+
+  /// Drop the held reports received more than duration_sec ago. Caller holds reports_mutex_.
+  void drop_aged_reports_locked();
+
+  /// Move every held report out, oldest first across all codes. Takes reports_mutex_.
+  std::deque<BufferedMessage> take_reports();
+
+  struct FreezeFrameRecord {
+    BufferedMessage message;
+    /// When the frame in @c message was captured, 0 when it holds none.
+    int64_t captured_at_ns{0};
+  };
+
+  /// Build the kFreezeFrameTopic message for @p id from the fault store,
+  /// stamped now. Reads the store, so call it before taking any lock. A store
+  /// failure leaves the failing part null rather than dropping the message.
+  FreezeFrameRecord make_freeze_frame_record(const FaultId & id) const;
+
+  /// Whether the running post-fault recording already serves @p id, as its
+  /// own fault or an attached one. Takes post_fault_timer_mutex_.
+  bool is_in_current_recording(const FaultId & id) const;
+
+  /// Write one /medkit/ record to the open bag. Takes writer_mutex_. A failed write is logged.
+  /// @return False when no writer is open (the window closed since the caller's check).
+  bool write_record(const BufferedMessage & record);
+
+  /// write_record() for a caller that already holds writer_mutex_.
+  bool write_record_locked(const BufferedMessage & record);
+
+  /// Build the kTopologyTopic message for @p fault_code, stamped now. Enumerates
+  /// the ROS graph, so call it before taking any lock. A node that leaves while it
+  /// is read is listed with what could be read of it, and a listing that failed is null.
+  BufferedMessage make_topology_message(const std::string & fault_code, const char * phase) const;
+
+  /// Build the kConfigTopic message for the recording of @p fault_code, stamped now.
+  /// Reads the node's parameters, so call it before taking any lock.
+  BufferedMessage make_config_message(const std::string & fault_code) const;
+
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).
   mutable std::mutex capture_topics_mutex_;
@@ -589,9 +773,6 @@ class RosbagCapture {
   /// Running state
   std::atomic<bool> running_{false};
 
-  /// Upper bound on how many extra faults one recording is registered for.
-  static constexpr size_t kMaxAttachedFaults = 32;
-
   /// Post-fault recording state
   FaultId current_fault_id_;
   std::string current_bag_path_;
@@ -599,9 +780,18 @@ class RosbagCapture {
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
   std::set<FaultId> attached_fault_ids_;
+  /// Every fault whose confirmation record is in the recording, with the capture time of the
+  /// freeze frame in it (0 = none), so a repeat adds nothing. Includes the faults past
+  /// kMaxAttachedFaults, which get no row. Same lock and lifetime as attached_fault_ids_.
+  std::map<FaultId, int64_t> recorded_frames_;
   /// Per code of the in-flight recording, primary and attached, the delete generation it read at
   /// its latest confirmation. Guarded by post_fault_timer_mutex_.
   core::DeleteGenerations recording_generations_;
+  /// Snapshot captures in progress (see SnapshotRun): key to fault code. Guarded by
+  /// post_fault_timer_mutex_, as is waiting_recordings_, oldest first.
+  std::map<uint64_t, std::string> snapshot_runs_;
+  uint64_t last_snapshot_run_{0};
+  std::deque<EndedRecording> waiting_recordings_;
   /// Protects post_fault_timer_, the recording_post_fault_ transitions and the
   /// state above against concurrent access from on_fault_confirmed() (capture-pool
   /// thread) and post_fault_timer_callback() / stop() (executor thread). The
@@ -611,6 +801,7 @@ class RosbagCapture {
   /// Lock order (no cycle; every edge below is one-directional):
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> capture_topics_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> writer_mutex_
+  ///   node rosbag mutex -> post_fault_timer_mutex_ -> pending_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> node_ops_mutex_
   ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota and
   ///   floor checks)
@@ -622,7 +813,8 @@ class RosbagCapture {
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
   /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
   /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
-  /// No other lock is taken under buffer_mutex_; write_arrived_messages() takes it under writer_mutex_.
+  /// No other lock is taken under buffer_mutex_ or reports_mutex_; write_arrived_messages() takes the
+  /// one, then the other, under writer_mutex_.
   /// The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no

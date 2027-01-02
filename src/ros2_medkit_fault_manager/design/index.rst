@@ -699,6 +699,60 @@ Messages arriving in that interval take the buffering path rather than the new b
 post-fault-only recording can miss its first few milliseconds. They are not lost; they
 stay in the ring buffer and serve the next fault as pre-history.
 
+The ``/medkit/*`` channels
+""""""""""""""""""""""""""
+
+A recording copied off the robot has to explain itself without the fault store, so the
+fault manager writes its own context into the bag next to the captured topics, as
+``std_msgs/msg/String`` messages with a JSON payload (decodable by any MCAP or rosbag2
+reader without medkit's message packages):
+
+- ``/medkit/config``: once per recording (parameters whose name marks a credential,
+  ``database_url`` among them, written as ``***``), written inside
+  ``open_bag_writer()`` under ``writer_mutex_`` right after the writer is published, so
+  every path that opens a bag gets exactly one. Built before the plugin lock (it reads the
+  node's parameters).
+- ``/medkit/fault_events``: raw reports. ``record_fault_report()`` is called from
+  ``handle_report_fault`` before ``core_->report()``, for a report that passes
+  ``core::validate_report()`` (the core's own checks), so the confirming report is held
+  when the capture flushes. They live in their own per-code ring (``kMaxReportsPerCode``,
+  aged to ``duration_sec`` on the steady clock, at most ``kMaxReportCodes`` codes,
+  descriptions cut to ``kMaxReportDescriptionBytes``), not the topic buffer: that buffer drops oldest first under
+  ``max_buffer_mb`` and is empty until a lazy capture starts. Inside a window they are
+  written straight to the bag. A new code past the cap replaces the code whose last report is
+  oldest, codes with only PASSED reports first: a source that sends PASSED for every healthy
+  code must not push out the report that confirms a fault, whichever came first. When every
+  code holds a FAILED report, a PASSED report of a new code is not held. Reports alone are not history: an empty topic buffer is
+  still ``kEmptyBuffer``, and reports do not move a recording's history start. They are
+  taken once the bag is open, so a failed open keeps them, and again by
+  ``write_arrived_messages()`` as the window opens, so a report received during the flush is
+  in the bag too. ``KeepArrivals`` stops their ageing meanwhile, as it does for the buffer.
+- ``/medkit/freeze_frame`` and ``/medkit/topology`` (phase ``confirm``): one each per
+  confirmation the recording serves, the owner's and each attached fault's, built from
+  the store and the graph before any lock. A repeat confirmation of a fault the running
+  recording already serves adds neither; that includes a fault past
+  ``kMaxAttachedFaults``, tracked in ``recorded_frames_`` for exactly this. The snapshot runs
+  beside the recording, tracked by a ``SnapshotRun``. When that ends, the freeze-frame record
+  is written again for every served fault of its code whose stored frame differs from the one
+  in the bag, with ``post_fault_timer_mutex_`` held, or the record could land in the bag of a
+  later recording. With ``wait_for_snapshot``, a recording that ends while such a run is in progress moves to
+  ``waiting_recordings_`` with its open writer, in the critical section that ends it. The
+  capture state is free from then on, so the next fault opens its own bag. The last run it
+  waits for closes it and queues it for the store. Its row carries the time and the duration
+  of the window, not of the wait, because retention orders recordings by that time.
+  ``stop()`` closes the waiting ones at once, and ``kMaxWaitingRecordings`` bounds the open
+  writers.
+- ``/medkit/topology`` (phase ``window_end``): built in
+  ``finalize_post_fault_recording()`` before the locks and written under
+  ``writer_mutex_`` just before the writer changes hands. Written only if
+  ``current_bag_path_`` is still the bag it was built for: ``stop()`` and the timer can
+  both reach the finalise, and the loser may find the next recording in place. A listing the
+  graph could not give (the context is shut down) is ``null``, not empty.
+
+The four names are reserved (``kRecordTopics``): ``resolve_topics()`` never subscribes to them,
+or a played back recording would mix its records into the new one. These channels bypass the entity topic filter: they are the fault's own context. Readers
+that reason about the captured topics only (the boundary launch tests) skip them.
+
 Rosbag storage primitive
 """"""""""""""""""""""""
 

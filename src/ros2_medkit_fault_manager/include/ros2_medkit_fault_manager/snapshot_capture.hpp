@@ -99,6 +99,10 @@ struct RosbagConfig {
 
   /// If true, delete bag file when fault is cleared
   bool auto_cleanup{true};
+
+  /// If true, a bag stays open after its window until the fault's snapshot is done, so that it
+  /// holds the freeze frame. Its row is stored only then.
+  bool wait_for_snapshot{false};
 };
 
 /// Configuration for snapshot capture

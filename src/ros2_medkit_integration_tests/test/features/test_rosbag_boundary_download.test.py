@@ -201,15 +201,16 @@ class TestRosbagBoundaryDownload(GatewayTestCase):
             'the burst below would attach to it instead of exercising the '
             'window boundary')
 
-        # That recording is a zero-message post-fault-only bag: nothing has ever
-        # been published on the only captured topic. The config docs promise such
-        # a bag is still listed and downloadable, so pin it over HTTP rather than
+        # That recording is a post-fault-only bag with no message of the captured
+        # topic (nothing has ever been published on it), only the /medkit/*
+        # records. The config docs promise such a bag is still listed and
+        # downloadable, so pin it over HTTP rather than
         # only at the fault manager's service. Addressed by fault code, which
         # since #620 resolves through the compatibility path.
         empty_bag = self.get_raw(
             f'{APP_ENDPOINT}/bulk-data/rosbags/{LIDAR_OWN_FAULT}', timeout=10)
         self.assertEqual(empty_bag.content[:5], b'\x89MCAP',
-                         'a zero-message bag must still download as a valid mcap')
+                         'a bag with no captured message must still download as a valid mcap')
 
         # Fill the ring buffer, then go silent BEFORE reporting so no message
         # can slip into the buffer between A's finalize and B's flush.
@@ -279,14 +280,33 @@ class TestRosbagBoundaryDownload(GatewayTestCase):
         self.assertIn('application/x-mcap',
                       response.headers.get('Content-Type', ''))
         self.assertEqual(response.content[:5], b'\x89MCAP')
-        # A non-empty payload proves nothing on its own - the zero-message bag
-        # downloaded at the top of this test is non-empty too (header + footer).
-        # B recorded a full second of a 20 Hz topic, so it must be the larger of
-        # the two by a wide margin.
+        # Neither a non-empty payload nor its size proves the window was
+        # recorded: every recording carries the /medkit/* records (config,
+        # reports, freeze frame, topology) even with no captured message. B
+        # recorded a full second of the 20 Hz probe topic, so read its messages.
         self.assertGreater(
-            len(response.content), len(empty_bag.content),
-            "the boundary fault's bag is no bigger than a bag with no messages "
-            'in it, so its post-fault window was not recorded')
+            self._probe_messages(response.content), 0,
+            "the boundary fault's downloaded bag holds no message of "
+            f'{PROBE_TOPIC}, so its post-fault window was not recorded')
+
+    @staticmethod
+    def _probe_messages(mcap_bytes):
+        """Count the PROBE_TOPIC messages in a downloaded MCAP bag."""
+        import rosbag2_py
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'download.mcap')
+            with open(path, 'wb') as f:
+                f.write(mcap_bytes)
+            reader = rosbag2_py.SequentialReader()
+            reader.open(
+                rosbag2_py.StorageOptions(uri=path, storage_id='mcap'),
+                rosbag2_py.ConverterOptions('', ''))
+            count = 0
+            while reader.has_next():
+                topic, _, _ = reader.read_next()
+                count += topic == PROBE_TOPIC
+            del reader
+            return count
 
 
 @launch_testing.post_shutdown_test()

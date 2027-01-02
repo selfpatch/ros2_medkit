@@ -714,6 +714,10 @@ Rosbag Configuration Options
        it. Nothing reconstructs this name - the path is recorded in the
        database when the bag is written - so the shortening is not something
        callers need to reproduce.
+   * - ``snapshots.rosbag.wait_for_snapshot``
+     - ``false``
+     - Keep a bag open after its window until the fault's snapshot is done, so that
+       the bag holds the freeze frame. The recording is listed only then.
    * - ``snapshots.rosbag.auto_cleanup``
      - ``true``
      - Automatically delete a fault's bag when it is cleared. A recording
@@ -808,9 +812,10 @@ Two consequences worth knowing:
   an empty buffer gets no bag at all - there is neither history to write nor a
   window to record into. If bursts matter to you, keep a non-zero post-fault
   window.
-- **A post-fault-only bag may contain zero messages** if nothing publishes during
-  the window (a quiet system, or a narrow ``topics`` filter). It still finalises
-  and downloads normally on both storage formats; only the payload is empty.
+- **A post-fault-only bag may contain no captured topic** if nothing publishes during
+  the window (a quiet system, or a narrow ``topics`` filter). It then holds only the
+  fault manager's own :ref:`/medkit/ records <rosbag-medkit-channels>`, and still
+  finalises and downloads normally on both storage formats.
 
 The stored ``duration_sec`` is the span the recording was open, not the configured
 windows, so the two kinds of bag are easy to tell apart:
