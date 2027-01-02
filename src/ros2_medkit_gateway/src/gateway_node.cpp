@@ -154,6 +154,14 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("server.executor_threads", 2);
   declare_parameter("server.http_thread_pool_size", 6);
 
+  // Workers that fetch an action goal's result as soon as the status stream
+  // reports a terminal state, before the action server drops it (rcl keeps
+  // it for about 10 s). Each worker blocks in GetResult for up to
+  // service_call_timeout_sec on a dead server, so the pool bounds how many
+  // hung servers can delay other goals' fetches. Clamped to [1, 16] on read
+  // (see clamp_thread_count), like the server pools above.
+  declare_parameter("operations.result_fetch_workers", 4);
+
   // cpp-httplib keep-alive idle timeout (seconds). The library default (5s)
   // parks a request-pool worker on an idle keep-alive connection for that long;
   // with the small bounded pool above, a burst of short-lived client connections
@@ -948,6 +956,19 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                 clamped_service_call_timeout);
   }
   const auto service_call_timeout_sec = static_cast<int>(clamped_service_call_timeout);
+
+  // Declared at construction-time alongside the server thread pools; resolve
+  // and clamp it here, where the manager is built, and report the coercion
+  // like the sibling timeout above.
+  static constexpr int64_t kMinResultFetchWorkers = 1;
+  static constexpr int64_t kMaxResultFetchWorkers = 16;
+  const auto raw_result_fetch_workers = get_parameter("operations.result_fetch_workers").as_int();
+  const auto clamped_result_fetch_workers = static_cast<int64_t>(ros2_medkit_gateway::clamp_thread_count(
+      raw_result_fetch_workers, kMinResultFetchWorkers, kMaxResultFetchWorkers));
+  if (clamped_result_fetch_workers != raw_result_fetch_workers) {
+    RCLCPP_WARN(get_logger(), "operations.result_fetch_workers %" PRId64 " clamped to %" PRId64,
+                raw_result_fetch_workers, clamped_result_fetch_workers);
+  }
   auto operation_log_sink = [this](int level, std::string_view msg) {
     if (level >= OperationManager::kLogLevelError) {
       RCLCPP_ERROR(get_logger(), "%.*s", static_cast<int>(msg.size()), msg.data());
@@ -956,7 +977,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     }
   };
   operation_mgr_ = std::make_unique<OperationManager>(service_transport_, action_transport_, discovery_mgr_.get(),
-                                                      service_call_timeout_sec, std::move(operation_log_sink));
+                                                      service_call_timeout_sec, std::move(operation_log_sink),
+                                                      static_cast<std::size_t>(clamped_result_fetch_workers));
 
   // Parameter-service tuning parameters were declared at construction-time
   // alongside the rest of the gateway parameters; resolve them here.

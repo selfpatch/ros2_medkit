@@ -346,6 +346,7 @@ if(BUILD_TESTING)
       GTest::gtest
       GTest::gtest_main
   )
+  medkit_test_use_helpers(test_operation_manager_routing)
   add_test(
     NAME operation_manager_routing
     COMMAND $<TARGET_FILE:test_operation_manager_routing>

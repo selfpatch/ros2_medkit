@@ -170,7 +170,7 @@ inline constexpr std::string_view dto_name<OperationDetail> = "OperationDetail";
 //   id          - execution / goal UUID (optional; set on 202 responses)
 //   status      - execution status enum (required)
 //   capability  - control capability in context (optional; "execute" on GET)
-//   parameters  - dynamic ROS payload (optional; last_feedback on GET)
+//   parameters  - dynamic ROS payload (optional; last_feedback while running, result on completion)
 //   x-medkit    - vendor extension (optional; goal tracking data on GET)
 // =============================================================================
 struct OperationExecution {

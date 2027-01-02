@@ -1368,7 +1368,8 @@ Execute Operations
 
    ``status`` carries the SOVD execution status and is one of ``pending``,
    ``running``, ``completed``, ``failed``. ``parameters`` carries the action's
-   most recent feedback.
+   most recent feedback while running, and the action's result once finished
+   (falling back to the last feedback if the result is empty or unavailable).
 
    .. note::
 

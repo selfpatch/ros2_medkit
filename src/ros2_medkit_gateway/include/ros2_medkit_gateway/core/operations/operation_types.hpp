@@ -67,6 +67,12 @@ enum class ActionGoalStatus : int8_t {
 /// Convert status enum to lowercase string ("succeeded", "canceled", etc.).
 std::string action_status_to_string(ActionGoalStatus status);
 
+/// Return true when @p status is terminal in the ROS 2 action protocol.
+inline bool is_terminal_status(ActionGoalStatus status) {
+  return status == ActionGoalStatus::SUCCEEDED || status == ActionGoalStatus::CANCELED ||
+         status == ActionGoalStatus::ABORTED;
+}
+
 /// Result of sending an action goal.
 struct ActionSendGoalResult {
   bool success;
@@ -132,6 +138,8 @@ struct ActionGoalInfo {
   std::string owner_id;
   ActionGoalStatus status;
   json last_feedback;
+  json result;
+  bool result_fetched{false};
   std::chrono::system_clock::time_point created_at;
   std::chrono::system_clock::time_point last_update;
 };

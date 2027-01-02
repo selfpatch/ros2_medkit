@@ -27,7 +27,8 @@ happens next differs by parameter, in one of three ways.
 range and the gateway logs both values. This applies to the thread and pool knobs
 (``server.executor_threads``, ``server.http_thread_pool_size``,
 ``server.keep_alive_timeout_sec``, ``sse.max_clients``,
-``service_call_timeout_sec``, ``logs.buffer_size``, ``entity_cache.capacity``,
+``service_call_timeout_sec``, ``operations.result_fetch_workers``,
+``logs.buffer_size``, ``entity_cache.capacity``,
 ``aggregation.max_discovered_peers``, ``aggregation.max_discovered_peer_slots``,
 ``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``,
 ``triggers.topic_retry_interval_ms``, ``triggers.topic_resolve_timeout_sec``) and to
@@ -365,6 +366,16 @@ Data Access Settings
        minimum of 1 s does not make an undiscovered cancel or get-result
        answer in under 2 s - size client timeouts off the "worst case in
        total" column, not off the parameter alone.
+   * - ``operations.result_fetch_workers``
+     - int
+     - ``4``
+     - Worker threads that fetch an action goal's result as soon as the
+       status stream reports a terminal state, before the action server
+       drops it (about 10 s for rcl). Each worker blocks in GetResult for
+       up to ``service_call_timeout_sec`` on a dead server, so raise this
+       when many goals finish at once against slow servers. Also settable
+       at launch with ``result_fetch_workers:=8``. Range: 1-16, clamped
+       with a warning at startup.
 
 .. note::
 

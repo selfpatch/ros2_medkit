@@ -125,6 +125,8 @@ Ros2ActionTransport::~Ros2ActionTransport() {
     status_subscriptions_.clear();
     status_callbacks_.clear();
     last_status_.clear();
+    feedback_subscriptions_.clear();
+    feedback_callbacks_.clear();
   }
 
   // Drop cached service clients to release outstanding promise references
@@ -581,6 +583,110 @@ void Ros2ActionTransport::on_status_msg(const std::string & action_path,
     std::string goal_id = uuid_bytes_to_hex(status.goal_info.goal_id.uuid);
     callback(action_path, goal_id, from_status_byte(status.status));
   }
+}
+
+void Ros2ActionTransport::subscribe_feedback(const std::string & action_path, const std::string & action_type,
+                                             FeedbackCallback callback) {
+  std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+
+  if (feedback_subscriptions_.count(action_path) > 0) {
+    return;
+  }
+
+  const std::string feedback_topic = action_path + "/_action/feedback";
+  const std::string feedback_msg_type =
+      ros2_medkit_serialization::ServiceActionTypes::get_action_feedback_message_type(action_type);
+
+  auto cb = [this, action_path, feedback_msg_type](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
+    if (shutdown_requested_.load(std::memory_order_acquire)) {
+      return;
+    }
+    on_feedback_msg(action_path, feedback_msg_type, msg);
+  };
+
+  rclcpp::SubscriptionOptions sub_options;
+  sub_options.callback_group = status_group_;
+
+  try {
+    // Match rcl_action's default feedback publisher QoS (rmw_qos_profile_default).
+    auto subscription = node_->create_generic_subscription(
+        feedback_topic, feedback_msg_type, rclcpp::QoS(rclcpp::KeepLast(10)).reliable(), cb, sub_options);
+    feedback_callbacks_[action_path] = std::move(callback);
+    feedback_subscriptions_[action_path] = std::move(subscription);
+    RCLCPP_INFO(node_->get_logger(), "Subscribed to action feedback: %s (%s)", feedback_topic.c_str(),
+                feedback_msg_type.c_str());
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Failed to subscribe to action feedback '%s' (%s): %s", feedback_topic.c_str(),
+                feedback_msg_type.c_str(), e.what());
+  }
+}
+
+void Ros2ActionTransport::unsubscribe_feedback(const std::string & action_path) {
+  std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+
+  auto it = feedback_subscriptions_.find(action_path);
+  if (it != feedback_subscriptions_.end()) {
+    feedback_subscriptions_.erase(it);
+    feedback_callbacks_.erase(action_path);
+    RCLCPP_INFO(node_->get_logger(), "Unsubscribed from action feedback: %s/_action/feedback", action_path.c_str());
+  }
+}
+
+void Ros2ActionTransport::on_feedback_msg(const std::string & action_path, const std::string & feedback_msg_type,
+                                          const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
+  if (!msg) {
+    return;
+  }
+
+  FeedbackCallback callback;
+  {
+    std::lock_guard<std::mutex> lock(subscriptions_mutex_);
+    auto it = feedback_callbacks_.find(action_path);
+    if (it == feedback_callbacks_.end()) {
+      return;
+    }
+    callback = it->second;
+  }
+  if (!callback) {
+    return;
+  }
+
+  json decoded;
+  try {
+    decoded = serializer_->deserialize(feedback_msg_type, *msg);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                         "Failed to deserialize action feedback for '%s' (%s): %s", action_path.c_str(),
+                         feedback_msg_type.c_str(), e.what());
+    return;
+  }
+
+  if (!decoded.is_object() || !decoded.contains("goal_id") || !decoded["goal_id"].is_object() ||
+      !decoded["goal_id"].contains("uuid") || !decoded["goal_id"]["uuid"].is_array()) {
+    return;
+  }
+  const auto & uuid_arr = decoded["goal_id"]["uuid"];
+  if (uuid_arr.size() != 16) {
+    return;
+  }
+
+  std::array<uint8_t, 16> uuid_bytes{};
+  for (size_t i = 0; i < 16; ++i) {
+    if (!uuid_arr[i].is_number_integer()) {
+      return;
+    }
+    const int val = uuid_arr[i].get<int>();
+    if (val < 0 || val > 255) {
+      return;
+    }
+    uuid_bytes[i] = static_cast<uint8_t>(val);
+  }
+
+  if (!decoded.contains("feedback")) {
+    return;
+  }
+
+  callback(action_path, uuid_bytes_to_hex(uuid_bytes), decoded["feedback"]);
 }
 
 }  // namespace ros2_medkit_gateway::ros2

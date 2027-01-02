@@ -30,6 +30,11 @@ class ActionTransport {
   using StatusCallback =
       std::function<void(const std::string & action_path, const std::string & goal_id, ActionGoalStatus status)>;
 
+  /// Feedback update from a feedback-topic subscription. The action_path,
+  /// goal_id (32 lowercase hex chars) and deserialized feedback JSON.
+  using FeedbackCallback =
+      std::function<void(const std::string & action_path, const std::string & goal_id, const json & feedback)>;
+
   ActionTransport() = default;
   ActionTransport(const ActionTransport &) = delete;
   ActionTransport & operator=(const ActionTransport &) = delete;
@@ -60,6 +65,16 @@ class ActionTransport {
   /// running for a long time from one whose server crashed or restarted.
   /// False when no status for the goal was received.
   virtual bool is_goal_served(const std::string & action_path, const std::string & goal_id) const = 0;
+
+  /// Subscribe to feedback updates for an action path. The callback fires when
+  /// a tracked goal publishes feedback. Subsequent calls for the same path
+  /// are no-ops (idempotent).
+  virtual void subscribe_feedback(const std::string & /*action_path*/, const std::string & /*action_type*/,
+                                  FeedbackCallback /*callback*/) {
+  }
+
+  virtual void unsubscribe_feedback(const std::string & /*action_path*/) {
+  }
 };
 
 }  // namespace ros2_medkit_gateway

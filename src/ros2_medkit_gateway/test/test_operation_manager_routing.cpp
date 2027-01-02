@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/discovery/service_action_resolver.hpp"
 #include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/core/operations/operation_types.hpp"
@@ -107,6 +109,10 @@ class MockActionTransport : public ActionTransport {
 
   ActionGetResultResult get_result(const std::string & action_path, const std::string & action_type,
                                    const std::string & goal_id, std::chrono::duration<double> timeout) override {
+    // The manager's result-fetch workers call this off the test thread, so
+    // the knobs and counters are guarded. Tests that may race a worker read
+    // them through get_calls() and set them through set_get_result().
+    std::lock_guard<std::mutex> lock(get_mutex_);
     last_get_path_ = action_path;
     last_get_type_ = action_type;
     last_get_goal_id_ = goal_id;
@@ -118,6 +124,18 @@ class MockActionTransport : public ActionTransport {
     r.result = get_payload_;
     r.error_message = get_error_;
     return r;
+  }
+
+  int get_calls() const {
+    std::lock_guard<std::mutex> lock(get_mutex_);
+    return get_calls_;
+  }
+
+  void set_get_result(bool success, ActionGoalStatus status, json payload) {
+    std::lock_guard<std::mutex> lock(get_mutex_);
+    get_success_ = success;
+    get_status_ = status;
+    get_payload_ = std::move(payload);
   }
 
   void subscribe_status(const std::string & action_path, StatusCallback callback) override {
@@ -152,6 +170,20 @@ class MockActionTransport : public ActionTransport {
   /// Goals whose action server is still there. None by default.
   std::set<std::string> served_goals_;
 
+  void subscribe_feedback(const std::string & action_path, const std::string & /*action_type*/,
+                          FeedbackCallback callback) override {
+    feedback_subscribed_paths_.push_back(action_path);
+    if (feedback_callbacks_.count(action_path) > 0) {
+      return;
+    }
+    feedback_callbacks_[action_path] = std::move(callback);
+  }
+
+  void unsubscribe_feedback(const std::string & action_path) override {
+    feedback_unsubscribed_paths_.push_back(action_path);
+    feedback_callbacks_.erase(action_path);
+  }
+
   /// Runs once, inside the next unsubscribe_status call, before it erases.
   std::function<void()> reentry_;
 
@@ -160,6 +192,14 @@ class MockActionTransport : public ActionTransport {
     auto it = callbacks_.find(action_path);
     if (it != callbacks_.end() && it->second) {
       it->second(action_path, goal_id, status);
+    }
+  }
+
+  /// Test helper to fire a feedback update on a previously subscribed path.
+  void fire_feedback(const std::string & action_path, const std::string & goal_id, const json & feedback) {
+    auto it = feedback_callbacks_.find(action_path);
+    if (it != feedback_callbacks_.end() && it->second) {
+      it->second(action_path, goal_id, feedback);
     }
   }
 
@@ -184,6 +224,7 @@ class MockActionTransport : public ActionTransport {
   double last_cancel_timeout_ = 0.0;
 
   // Get-result knobs.
+  mutable std::mutex get_mutex_;
   bool get_success_ = true;
   ActionGoalStatus get_status_ = ActionGoalStatus::SUCCEEDED;
   json get_payload_ = json{{"value", 42}};
@@ -197,6 +238,9 @@ class MockActionTransport : public ActionTransport {
   std::vector<std::string> subscribed_paths_;
   std::vector<std::string> unsubscribed_paths_;
   std::map<std::string, StatusCallback> callbacks_;
+  std::vector<std::string> feedback_subscribed_paths_;
+  std::vector<std::string> feedback_unsubscribed_paths_;
+  std::map<std::string, FeedbackCallback> feedback_callbacks_;
 };
 
 class MockResolver : public ServiceActionResolver {
@@ -275,9 +319,105 @@ TEST(OperationManagerRoutingTest, SendActionGoalRoutesAndTracksGoal) {
   EXPECT_EQ(tracked->entity_id, "engine");
   EXPECT_EQ(tracked->status, ActionGoalStatus::EXECUTING);
 
-  // And subscribed to status updates on that path.
+  // And subscribed to status and feedback updates on that path.
   ASSERT_EQ(act->subscribed_paths_.size(), 1u);
   EXPECT_EQ(act->subscribed_paths_[0], "/path/act");
+  ASSERT_EQ(act->feedback_subscribed_paths_.size(), 1u);
+  EXPECT_EQ(act->feedback_subscribed_paths_[0], "/path/act");
+}
+
+TEST(OperationManagerRoutingTest, FeedbackCallbackUpdatesTrackedGoalAndIgnoresTerminal) {
+  auto svc = std::make_shared<MockServiceTransport>();
+  auto act = std::make_shared<MockActionTransport>();
+  OperationManager mgr(svc, act, nullptr, /*timeout=*/4);
+  auto out = mgr.send_action_goal("/p/a", "example_interfaces/action/Fibonacci", json{}, "engine");
+  ASSERT_TRUE(out.success);
+
+  act->fire_feedback("/p/a", out.goal_id, json{{"sequence", {0, 1, 1}}});
+  auto running = mgr.get_tracked_goal(out.goal_id);
+  ASSERT_TRUE(running.has_value());
+  EXPECT_EQ(running->last_feedback["sequence"], json({0, 1, 1}));
+
+  act->fire_status("/p/a", out.goal_id, ActionGoalStatus::SUCCEEDED);
+  act->fire_feedback("/p/a", out.goal_id, json{{"sequence", {99}}});
+  auto finished = mgr.get_tracked_goal(out.goal_id);
+  ASSERT_TRUE(finished.has_value());
+  EXPECT_EQ(finished->last_feedback["sequence"], json({0, 1, 1}));
+}
+
+TEST(OperationManagerRoutingTest, EagerFetchAndRetry) {
+  auto svc = std::make_shared<MockServiceTransport>();
+  auto act = std::make_shared<MockActionTransport>();
+  OperationManager mgr(svc, act, nullptr, /*timeout=*/4);
+  auto sent = mgr.send_action_goal("/p/a", "example_interfaces/action/Fibonacci", json{}, "engine");
+  ASSERT_TRUE(sent.success);
+
+  // Non-terminal goal must not query GetResult.
+  auto while_running = mgr.fetch_goal_result_if_needed(sent.goal_id);
+  ASSERT_TRUE(while_running.has_value());
+  EXPECT_EQ(act->get_calls(), 0);
+
+  // The terminal status transition fetches the result on a worker, with no
+  // reader asking for it: the server may drop it before the first GET.
+  act->set_get_result(true, ActionGoalStatus::ABORTED, json{{"reason", "obstacle"}});
+  act->fire_status("/p/a", sent.goal_id, ActionGoalStatus::ABORTED);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        auto tracked = mgr.get_tracked_goal(sent.goal_id);
+        return tracked.has_value() && tracked->result_fetched;
+      },
+      std::chrono::seconds(5)));
+  auto first_done = mgr.get_tracked_goal(sent.goal_id);
+  ASSERT_TRUE(first_done.has_value());
+  EXPECT_EQ(first_done->result["reason"], "obstacle");
+  EXPECT_EQ(act->get_calls(), 1);
+
+  // A reader after the eager fetch is served from the cache.
+  auto second_done = mgr.fetch_goal_result_if_needed(sent.goal_id);
+  ASSERT_TRUE(second_done.has_value());
+  EXPECT_TRUE(second_done->result_fetched);
+  EXPECT_EQ(act->get_calls(), 1);
+
+  // A failed eager fetch must not latch result_fetched: the next reader
+  // retries, waiting for the eager RPC first if it is still in flight.
+  act->send_goal_id_ = "11111111111111111111111111111111";
+  auto sent2 = mgr.send_action_goal("/p/a", "example_interfaces/action/Fibonacci", json{}, "engine");
+  ASSERT_TRUE(sent2.success);
+  act->set_get_result(false, ActionGoalStatus::SUCCEEDED, json::object());
+  act->fire_status("/p/a", sent2.goal_id, ActionGoalStatus::SUCCEEDED);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        return act->get_calls() >= 2;
+      },
+      std::chrono::seconds(5)));
+  auto retry = mgr.fetch_goal_result_if_needed(sent2.goal_id);
+  ASSERT_TRUE(retry.has_value());
+  EXPECT_FALSE(retry->result_fetched);
+  EXPECT_EQ(act->get_calls(), 3);
+
+  // An UNKNOWN answer is not cached as the goal's result either.
+  act->set_get_result(true, ActionGoalStatus::UNKNOWN, json::object());
+  auto unknown = mgr.fetch_goal_result_if_needed(sent2.goal_id);
+  ASSERT_TRUE(unknown.has_value());
+  EXPECT_FALSE(unknown->result_fetched);
+  EXPECT_EQ(act->get_calls(), 4);
+
+  // Once the server answers properly, the retry recovers the result.
+  act->set_get_result(true, ActionGoalStatus::SUCCEEDED, json{{"value", 7}});
+  auto recovered = mgr.fetch_goal_result_if_needed(sent2.goal_id);
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_TRUE(recovered->result_fetched);
+  EXPECT_EQ(recovered->result["value"], 7);
+  EXPECT_EQ(act->get_calls(), 5);
+}
+
+TEST(OperationManagerRoutingTest, ResultFetchWorkersClampedToRange) {
+  auto svc = std::make_shared<MockServiceTransport>();
+  auto act = std::make_shared<MockActionTransport>();
+  OperationManager none(svc, act, nullptr, /*timeout=*/1, nullptr, /*result_fetch_workers=*/0);
+  EXPECT_EQ(none.result_fetch_workers(), 1u);
+  OperationManager many(svc, act, nullptr, /*timeout=*/1, nullptr, /*result_fetch_workers=*/100);
+  EXPECT_EQ(many.result_fetch_workers(), 16u);
 }
 
 TEST(OperationManagerRoutingTest, StatusCallbackUpdatesTrackedGoal) {
@@ -366,6 +506,8 @@ TEST(OperationManagerRoutingTest, CleanupOldGoalsRemovesCompletedAndUnsubscribes
   EXPECT_TRUE(mgr.list_tracked_goals().empty());
   ASSERT_EQ(act->unsubscribed_paths_.size(), 1u);
   EXPECT_EQ(act->unsubscribed_paths_[0], "/p/a");
+  ASSERT_EQ(act->feedback_unsubscribed_paths_.size(), 1u);
+  EXPECT_EQ(act->feedback_unsubscribed_paths_[0], "/p/a");
 }
 
 // An action server says nothing while a goal keeps executing, so silence alone
@@ -405,8 +547,9 @@ TEST(OperationManagerRoutingTest, ShutdownClearsTrackedGoals) {
 
   mgr.shutdown();
   EXPECT_TRUE(mgr.list_tracked_goals().empty());
-  // Shutdown asks the transport to drop the subscription.
+  // Shutdown asks the transport to drop both status and feedback subscriptions.
   EXPECT_FALSE(act->unsubscribed_paths_.empty());
+  EXPECT_FALSE(act->feedback_unsubscribed_paths_.empty());
   // Idempotency: a second shutdown is a no-op.
   EXPECT_NO_THROW(mgr.shutdown());
 }

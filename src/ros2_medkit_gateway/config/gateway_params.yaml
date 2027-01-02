@@ -645,6 +645,17 @@ ros2_medkit_gateway:
           lock_required_scopes: [""]      # empty = no lock required by default
           breakable: true
 
+    # Operations (action executions)
+    operations:
+      # Worker threads that fetch an action goal's result as soon as it
+      # finishes, before the action server drops it (about 10 s for rcl).
+      # Raise it when many goals finish at once against slow or dead action
+      # servers; each worker can block for up to service_call_timeout_sec.
+      # Also settable at launch: result_fetch_workers:=8
+      # Clamped to [1, 16].
+      # Default: 4
+      result_fetch_workers: 4
+
     # Aggregation Configuration
     # Federation of multiple gateway instances via peer discovery and entity merging.
     # When enabled, this gateway merges entities from peer gateways into its cache
