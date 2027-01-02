@@ -8,7 +8,7 @@ robot is back.
 
 ![The robot on the path beside row 17, behind it the depot with two charging stations](docs/field.jpg)
 
-This is a part of the example. Faults on purpose and the guides for them follow, see
+This is a part of the example. More faults on purpose and the guides for them follow, see
 [#1043](https://github.com/selfpatch/ros2_medkit/issues/1043) to
 [#1045](https://github.com/selfpatch/ros2_medkit/issues/1045).
 
@@ -156,6 +156,44 @@ timeout, as with a real robot. The signals of the simulated devices have their o
 `wiring`, and go on. If `uplink` cannot do its work, the robot stops with a message. The robot also needs the
 simulator to start: after `the simulator is not running`, start both again.
 
+## A loose camera cable
+
+The app `simulator` breaks a part of the robot. It is not a part of the robot, and the robot never gets to
+know the name of the fault. Loosen the cable of the inspection camera and start a mission:
+
+```bash
+API=http://localhost:8080/api/v1
+curl -s -X POST $API/apps/simulator/operations/start_fault/executions \
+  -H 'Content-Type: application/json' -d '{"parameters": {"fault": "camera-cable-loose"}}'
+curl -s -X POST $API/apps/commands/operations/start_mission/executions \
+  -H 'Content-Type: application/json' -d '{"parameters": {"route": "short"}}'
+```
+
+On the rough part of row 17 the plug loses contact, and the cable has no link any more. The inspection
+reports the fault `NO_IMAGES`, the mission is given up, and the robot drives home. After about three minutes
+it is back. At the depot the plug sits still and the images are back, so the fault is over and the robot is
+ready again. That is why you ask for all faults after a mission, also for those that are over:
+
+```bash
+curl -s "$API/apps/inspection/faults?status=all" | jq '.items[] | {fault_code, status, at: (.last_occurred | todate)}'
+curl -s $API/apps/inspection/faults/NO_IMAGES | jq '.environment_data.snapshots[]
+  | select(."x-medkit".topic == "/inspection_camera/status") | .data'      # connected: false
+```
+
+The fault says only that there were no images. The state of the camera driver at that moment says why:
+`connected` is false, so it is the cable. The recording of the fault shows the same.
+
+The cable stays loose, and each mission ends like this until the reset:
+
+| Operation of `simulator` | What it does |
+|---|---|
+| `start_fault` | Breaks a part. With `"when": "now"` it starts at once, and at the depot it is over after 15 s |
+| `show_fault` | Says what is broken, and since when |
+| `reset_robot` | Repairs everything, stops the mission, puts the robot into its dock and clears the open faults. Old faults and recordings stay |
+
+The lamp keeps the colour of the last mission after a reset. In the field the REST API has no network, so
+start the reset there with `docker compose exec robot curl`.
+
 ## The camera on its own cable
 
 The inspection camera is a device with its own network cable, like an industrial camera. It gets
@@ -184,8 +222,11 @@ curl -s http://localhost:8080/api/v1/apps/inspection/data/%2Finspection%2Fstatus
 
 A fault gets a recording of all topics, from 10 s before it until 10 s after it. Left out are the
 images, the clock, the log messages and the inside of ros2_control. A fault during
-a recording becomes a part of it, and right after one there is less time before the fault. Nothing
-on the robot reports faults yet.
+a recording becomes a part of it, and right after one there is less time before the fault.
+
+The inspection reports `NO_IMAGES` when no image arrived for 2 s, and says that it is over when images
+arrive again. Before the first image of the camera there is no fault, only the check says that the images are
+missing. The other reasons of an abort are not reported as faults yet.
 
 ### selfpatch Platform
 
@@ -213,7 +254,7 @@ platform can start the services of the robot, so the check is there as `prefligh
 | `src/offmission_drive` | ros2_control hardware component: one motor controller for each side |
 | `src/offmission_interfaces` | Messages of the mission, the inspection and the camera |
 | `src/offmission_robot` | Robot description, controllers, navigation, inspection, mission, preflight, Medkit config, `drive_row` |
-| `src/offmission_sim` | Gazebo side: grip of the tyres, watchdog of the drive, status light, network loss |
+| `src/offmission_sim` | Gazebo side: grip of the tyres, watchdog of the drive, status light, network loss, the app `simulator` |
 
 Gazebo never gets a speed for the robot. The motor controllers work out a current from the
 requested and the measured wheel speed, and Gazebo gets the torque that this current makes.
@@ -232,6 +273,7 @@ no brakes yet, so on the slope it then rolls back.
 | `/inspection/status`, `/inspection/result` | Age of the images and rate of the scans, dirt in each image |
 | `/inspection_camera/image`, `/inspection_camera/status` | Images from the driver, and its counters |
 | `/commands/preflight`, `/commands/start_mission`, `/commands/stop_mission` | Services: the check before a mission, its start and its stop |
+| `/simulator/start_fault`, `/simulator/show_fault`, `/simulator/reset_robot` | Services: break a part, show what is broken, start again |
 | `/camera_pan` | Requested angle of the inspection camera. It is not in TF |
 | `/odometry/global` | Position on the map, from the wheels, the IMU and GNSS |
 
@@ -258,8 +300,8 @@ of the panels or rows. A new row also needs its sign from there.
 tests/run_e2e.sh
 ```
 
-It starts the example without a window in its own Compose project. It takes about 20
-minutes. `tests/run_e2e.sh ready`, `offline`, `mission` and `drive` run only one part. Do not run
+It starts the example without a window in its own Compose project. It takes about 25
+minutes. `tests/run_e2e.sh ready`, `offline`, `fault`, `mission` and `drive` run only one part. Do not run
 them at the same time on one computer, the simulation has to run at real speed.
 
 `ready`, the requests of the guide [Is the robot ready?](docs/ready.md):
@@ -278,6 +320,16 @@ them at the same time on one computer, the simulation has to run at real speed.
 
 `python3 tests/check_offline.py --stay 360` does this on an example that already runs, and lets the robot stand
 in the field for 6 minutes after its mission.
+
+`fault`, with the app `simulator`:
+
+1. With a loose cable the robot is ready and starts. The cable loses its link on the rough part of row 17.
+   `NO_IMAGES` has to be reported and recorded, the robot has to come back without a link, and the fault has
+   to be over at the depot.
+2. After a reset the robot passes the same place and takes all images on the way. A second reset puts it back
+   into its dock from the middle of this mission, and clears a fault that is open.
+3. The same fault at the depot: the robot is not ready until the plug has contact again. When it
+   happens again, the fault gets a new recording. Wrong requests.
 
 `mission`:
 

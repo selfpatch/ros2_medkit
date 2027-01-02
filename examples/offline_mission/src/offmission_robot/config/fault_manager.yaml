@@ -1,6 +1,12 @@
 # What differs from the defaults of the fault manager. The paths are in medkit.launch.py.
 fault_manager:
   ros__parameters:
+    # A fault is over when the app that reported it says so, with one report. It stays in the list
+    # of all faults, with its recording.
+    healing_enabled: true
+    healing_threshold: 0
+    # A fault that comes back gets new values and a new recording, also soon after the last time.
+    snapshots.recapture_cooldown_sec: 0.0
     # The values at the moment of a fault come from the last messages, not from the next ones.
     snapshots.background_capture: true
     snapshots.default_topics:

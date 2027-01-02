@@ -28,6 +28,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/Problem.msg
   srv/Inspect.srv
   srv/Preflight.srv
+  srv/ShowFault.srv
+  srv/StartFault.srv
   srv/StartRoute.srv
   DEPENDENCIES std_msgs
 )

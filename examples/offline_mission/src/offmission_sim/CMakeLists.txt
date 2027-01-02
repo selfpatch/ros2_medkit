@@ -41,5 +41,6 @@ foreach(plugin drive_watchdog tyre_grip)
 endforeach()
 
 install(TARGETS drive_watchdog status_light tyre_grip uplink DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS src/simulator.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

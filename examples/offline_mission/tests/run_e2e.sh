@@ -16,6 +16,7 @@
 # Starts the example without a window and checks it.
 #   run_e2e.sh ready      the check before a mission, and a start from the REST API
 #   run_e2e.sh offline    the network loss in the field, and a fault from there
+#   run_e2e.sh fault      a mission with a loose camera cable, and the reset
 #   run_e2e.sh mission    a mission on the short route, without a network
 #   run_e2e.sh drive      a drive up row 17, then missions that have to stop
 #   run_e2e.sh            all, one after the other
@@ -25,8 +26,8 @@ set -e
 cd "$(dirname "$0")/.."
 part=${1:-all}
 case $part in
-  ready | offline | mission | drive | all) ;;
-  *) echo "usage: run_e2e.sh [ready|offline|mission|drive]" >&2; exit 2 ;;
+  ready | offline | fault | mission | drive | all) ;;
+  *) echo "usage: run_e2e.sh [ready|offline|fault|mission|drive]" >&2; exit 2 ;;
 esac
 export COMPOSE_PROJECT_NAME=offline-mission-e2e-$part
 export COMPOSE_FILE=${COMPOSE_FILE:-compose.yaml}:tests/small_disk.yaml
@@ -64,6 +65,9 @@ fi
 if [ "$part" = offline ] || [ "$part" = all ]; then
   echo "== check_offline.py"
   python3 tests/check_offline.py
+fi
+if [ "$part" = fault ] || [ "$part" = all ]; then
+  check check_fault.py
 fi
 if [ "$part" = mission ] || [ "$part" = all ]; then
   check check_mission.py restarts
