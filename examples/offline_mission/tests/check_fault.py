@@ -12,21 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Break the camera cable with the app "simulator", and look at what the robot makes of it.
+"""Break the camera cable with the app "simulator", and find out why the mission failed.
 
-Everything goes over HTTP like in README.md. Runs inside of the robot container, started by
-run_e2e.sh.
+Everything goes over HTTP like in README.md and docs/stopped.md. Runs inside of the robot
+container, started by run_e2e.sh.
 """
 
 from datetime import datetime, timezone
 import json
 import math
+import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 
+from rclpy.serialization import deserialize_message
+import rosbag2_py
+from rosidl_runtime_py.utilities import get_message
 import yaml
 
 API = 'http://127.0.0.1:8080/api/v1'
@@ -38,6 +43,9 @@ CAMERA = '/apps/inspection_camera/data/%2Finspection_camera%2Fstatus'
 POSITION = '/apps/ekf_map/data/%2Fodometry%2Fglobal'
 FAULT = '/apps/inspection/faults/NO_IMAGES'
 RECORDINGS = '/apps/inspection/bulk-data/rosbags'
+MISSION = '/apps/mission_controller/operations/start_mission/executions'
+MISSION_FAULT = '/apps/mission_controller/faults/MISSION_ABORTED'
+MISSION_RECORDINGS = '/apps/mission_controller/bulk-data/rosbags'
 OTHER = '/apps/inspection/faults/CHECK_FAULT_TEST'
 DOCK = (-2.0, -2.75)
 PAST_ROUGH_PART = 19.7
@@ -90,16 +98,16 @@ def from_dock():
     return math.dist(position(), DOCK)
 
 
-def fault():
-    """Return NO_IMAGES, or None when it was never reported. Fail when nobody can say that."""
-    status, answer = call('GET', FAULT)
+def fault(path=FAULT):
+    """Return the fault, or None when it was never reported. Fail when nobody can say that."""
+    status, answer = call('GET', path)
     if status not in (200, 404):
         raise RuntimeError(f'answer {status} for the fault: {answer}')
     return answer if status == 200 else None
 
 
-def fault_status():
-    item = fault()
+def fault_status(path=FAULT):
+    item = fault(path)
     return item['item']['status']['aggregatedStatus'] if item else None
 
 
@@ -128,11 +136,36 @@ def cable_in_fault():
     return None
 
 
-def recordings():
-    """Return the recordings of the fault, the newest one last."""
-    items = call('GET', RECORDINGS)[1].get('items', [])
-    mine = [i for i in items if 'NO_IMAGES' in i['x-medkit']['fault_codes']]
+def recordings(path=RECORDINGS, code='NO_IMAGES'):
+    """Return the recordings of a fault, the newest one last."""
+    items = call('GET', path)[1].get('items', [])
+    mine = [i for i in items if code in i['x-medkit']['fault_codes']]
     return sorted(mine, key=lambda i: i['creation_date'])
+
+
+def read_recording(path):
+    """Return the changes of the cable and of the mission in a recording, in their order."""
+    with tempfile.NamedTemporaryFile(suffix='.mcap') as file:
+        with urllib.request.urlopen(API + path, timeout=40) as response:
+            file.write(response.read())
+        file.flush()
+        reader = rosbag2_py.SequentialReader()
+        reader.open(
+            rosbag2_py.StorageOptions(uri=file.name, storage_id='mcap'),
+            rosbag2_py.ConverterOptions('cdr', 'cdr'))
+        types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+        changes = []
+        while reader.has_next():
+            topic, content, _ = reader.read_next()
+            if topic == '/inspection_camera/status':
+                connected = deserialize_message(content, get_message(types[topic])).connected
+                changes.append('link' if connected else 'no link')
+            elif topic == '/mission_controller/state':
+                state = deserialize_message(content, get_message(types[topic]))
+                if state.abort_reason:
+                    changes.append(f'aborted: {state.abort_reason}')
+    # Each text only where it is new. The two topics do not mix up their own changes.
+    return list(dict.fromkeys(changes))
 
 
 def report_other_fault():
@@ -155,7 +188,9 @@ def check_mission():
     yield 'cable loosened for the next mission', operation(
         f'{SIMULATOR}/start_fault', **CABLE).get('success')
     yield 'the robot does not notice it at the depot', connected() and not problems()
-    yield 'mission started', start_mission().get('success')
+    status, answer = call('POST', MISSION, {'parameters': {'route': 'short'}})
+    mission = f'{MISSION}/{answer.get("id")}'
+    yield 'mission started', status == 202
     # The plug moves twice. After the second time it stays without contact.
     lost = wait_for(lambda: connected() is False and position()[0] > 15.5, 150)
     yield f'the cable lost its link at x = {position()[0]:.1f} m', lost and position()[0] < 19.5
@@ -163,6 +198,8 @@ def check_mission():
     yield 'the fault has the state of the cable, without a link', cable_in_fault() is False
     yield 'mission given up, "NO_IMAGES"', wait_for(
         lambda: data(STATE).get('abort_reason') == 'NO_IMAGES', 10)
+    yield 'fault MISSION_ABORTED in the field', wait_for(
+        lambda: fault_status(MISSION_FAULT) == 'active', 5) and from_dock() > 10
     yield 'no link on the way home', wait_for(
         lambda: data(STATE).get('phase') == 'returning' and from_dock() < 10, 90) and (
             connected() is False and fault_status() == 'active')
@@ -174,6 +211,36 @@ def check_mission():
     yield f'it is in the list, from {age:.0f} s ago', age > 30
     seconds = recordings()[-1]['x-medkit']['duration_sec']
     yield f'recording of {seconds:.0f} s', seconds > 18
+    yield from check_why(mission)
+
+
+def check_why(mission):
+    """Do what docs/stopped.md says."""
+    answer = call('GET', mission)[1]
+    yield f'the mission is "{answer.get("status")}"', answer.get('status') == 'failed'
+    text = problems()
+    yield f'not ready, "{text}"', re.fullmatch(
+        r'the fault MISSION_ABORTED is open: '
+        r'mission \w{8} aborted in row 17: NO_IMAGES, \d+ of 12 images', text)
+    answer = start_mission()
+    yield 'the next mission is refused', (
+        answer.get('success') is False and 'MISSION_ABORTED' in answer['message'])
+    yield 'the fault is still open', fault_status(MISSION_FAULT) == 'active'
+    both = call('GET', '/faults?status=all')[1].get('items', [])
+    times = {i['fault_code']: i['last_occurred'] for i in both}
+    between = times['MISSION_ABORTED'] - times['NO_IMAGES']
+    yield f'{between:.2f} s between the two faults', abs(between) < 5
+    recording = recordings(MISSION_RECORDINGS, 'MISSION_ABORTED')[-1]['id']
+    yield 'one recording for both faults', recording == recordings()[-1]['id']
+    changes = read_recording(f'{MISSION_RECORDINGS}/{recording}')
+    yield f'recorded: {", ".join(changes)}', changes == [
+        'link', 'no link', 'aborted: NO_IMAGES']
+    wrong = '/apps/inspection/faults/MISSION_ABORTED'
+    yield 'the fault is not in another app', call('GET', wrong)[0] == 404
+    yield 'not cleared there', call('DELETE', wrong)[0] == 404 and 'MISSION_ABORTED' in problems()
+    yield 'fault cleared', call('DELETE', MISSION_FAULT)[0] == 204
+    yield 'ready, and the cable is still loose', not problems() and operation(
+        f'{SIMULATOR}/show_fault').get('fault') == CABLE['fault']
 
 
 def check_reset():

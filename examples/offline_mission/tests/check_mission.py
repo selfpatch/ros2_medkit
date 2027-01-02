@@ -36,6 +36,7 @@ from offmission_interfaces.msg import (
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
+from ros2_medkit_msgs.srv import ListFaults
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Bool
 
@@ -74,6 +75,7 @@ class Robot:
             InspectionStatus, '/inspection/status',
             lambda message: self.scan_rates.append(message.scans_per_second), 10)
         self.missions = ActionClient(node, StartMission, '/mission_controller/start_mission')
+        self.faults = node.create_client(ListFaults, '/fault_manager/list_faults')
 
     def on_truth(self, message):
         position = message.pose.pose.position
@@ -123,6 +125,23 @@ class Robot:
             return None, StartMission.Result()
         self.spin_until(lambda: False, 1)
         return future.result().status, future.result().result
+
+    def mission_fault(self):
+        """Return the text of the open fault MISSION_ABORTED, or None without an answer."""
+        # A request that is sent before the two have found each other is lost.
+        if not self.faults.wait_for_service(5.0):
+            return None
+        future = self.faults.call_async(ListFaults.Request())
+        if not self.spin_until(future.done, 5):
+            return None
+        return next((fault.description for fault in future.result().faults
+                     if fault.fault_code == 'MISSION_ABORTED'), '')
+
+    def check_fault(self, end):
+        """Return the check that the last mission is in the fault, with this end of its text."""
+        text = f'mission {self.state.run_id} aborted {end}'
+        good = self.spin_until(lambda: self.mission_fault() == text, 5)
+        return f'fault "{self.mission_fault()}"', good
 
     def from_dock(self):
         return math.hypot(self.truth[0] - DOCK[0], self.truth[1] - DOCK[1])
@@ -205,11 +224,13 @@ def check_healthy(robot):
     # The driver counts since its start, and an earlier check can have unplugged the camera.
     robot.spin_until(lambda: robot.camera.images_delivered, 10)
     before = robot.camera
+    before_fault = robot.mission_fault()
     wall_start, sim_start = time.monotonic(), robot.clock
     status, result = robot.finish(handle, 900)
     wall, sim = time.monotonic() - wall_start, robot.clock - sim_start
     dirty = [message.number for message in robot.results if message.dirty]
     slowest = min(robot.scan_rates)
+    fault = robot.mission_fault()
     resent = robot.camera.packets_resent - before.packets_resent
     dropped = robot.camera.images_dropped - before.images_dropped
     changes = robot.network_changes
@@ -220,6 +241,8 @@ def check_healthy(robot):
         (f'{result.images_done} of {result.images_planned} images',
          result.images_done == result.images_planned == 12),
         (f'missing rows {list(result.missing_rows)}', not result.missing_rows),
+        (f'no fault of this mission, "{before_fault}" before and "{fault}" after',
+         before_fault is not None and fault == before_fault),
         (f'dirty panels in the images {dirty}', dirty == DIRTY_IMAGES),
         (f'{resent} lost packets sent again', resent > 0),
         (f'{dropped} images dropped', dropped == 0),
@@ -260,6 +283,8 @@ def check_way_home(robot):
     signal_motors('STOP')
     try:
         status, result = robot.finish(handle, 40) if handle else (None, None)
+        fault = robot.check_fault(
+            'on the way home: NO_PROGRESS. The robot cannot drive home: NO_PROGRESS')
     finally:
         signal_motors('CONT')
     handle = robot.start('home', 30)
@@ -272,6 +297,7 @@ def check_way_home(robot):
         ('refused a mission away from the depot', refused_away),
         (f'dead motors, reason "{result.reason if result else "not started"}"',
          flat and status == GoalStatus.STATUS_ABORTED and result.reason == 'NO_PROGRESS'),
+        fault,
         (f'drove home, {robot.from_dock() * 100:.0f} cm beside the dock',
          home_status == GoalStatus.STATUS_SUCCEEDED and robot.from_dock() < 0.15),
     ]
@@ -286,6 +312,7 @@ def check_stops(robot):
     run('ip', 'link', 'set', 'cam0', 'down')
     aborted = robot.spin_until(lambda: robot.state.abort_reason, 10)
     status, result = robot.finish(handle, 240)
+    camera_fault = robot.check_fault(f'in row 17: NO_IMAGES, {result.images_done} of 12 images')
     delivered = robot.camera.images_delivered
     run('ip', 'link', 'set', 'cam0', 'up')
     back = robot.spin_until(lambda: robot.camera.images_delivered > delivered, 10)
@@ -294,6 +321,9 @@ def check_stops(robot):
     driving = handle and robot.spin_until(lambda: robot.truth[0] > 0.0, 60)
     run('pkill', '-KILL', '-f', 'bt_navigator')
     crash = robot.finish(handle, 60) if handle else (None, StartMission.Result())
+    crash_fault = robot.check_fault(
+        f'in row 17: NAVIGATION, {crash[1].images_done} of 12 images. '
+        'The robot cannot drive home: NAVIGATION')
     x, y = robot.truth
     robot.spin_until(lambda: False, 3)
     coasted = math.hypot(robot.truth[0] - x, robot.truth[1] - y)
@@ -302,6 +332,7 @@ def check_stops(robot):
         ('gave up within 10 s after the camera was unplugged', pulled and aborted),
         (f'mission aborted, reason "{result.reason}"',
          status == GoalStatus.STATUS_ABORTED and result.reason == 'NO_IMAGES'),
+        camera_fault,
         (f'{result.images_done} of {result.images_planned} images, '
          f'missing rows {list(result.missing_rows)}',
          2 <= result.images_done < 12 and list(result.missing_rows) == [17, 16, 18]),
@@ -309,6 +340,7 @@ def check_stops(robot):
         ('images come again with the cable', back),
         (f'Nav2 crashed, reason "{crash[1].reason}"',
          driving and crash[0] == GoalStatus.STATUS_ABORTED and crash[1].reason == 'NAVIGATION'),
+        crash_fault,
         (f'moved {coasted * 100:.1f} cm in 3 s after that', coasted < 0.01),
     ]
 

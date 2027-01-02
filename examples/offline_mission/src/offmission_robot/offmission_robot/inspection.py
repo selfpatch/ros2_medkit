@@ -27,12 +27,11 @@ import time
 import numpy as np
 from offmission_interfaces.msg import InspectionResult, InspectionStatus
 from offmission_interfaces.srv import Inspect
+from offmission_robot.fault_reports import FaultReports
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
-from ros2_medkit_msgs.msg import Fault
-from ros2_medkit_msgs.srv import ReportFault
 from sensor_msgs.msg import Image, LaserScan
 
 SCAN_WINDOW = 2.0
@@ -70,16 +69,13 @@ class Inspection(Node):
         self.scan_stamp = None
         self.scan_times = deque()
         self.images_ok = None  # what the fault manager was told last
-        self.reports = deque()
-        self.answer = None
-        self.sent = 0.0
         newest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(Image, '/inspection_camera/image', self.on_image, newest)
         self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
         self.status = self.create_publisher(InspectionStatus, '~/status', 10)
         self.result = self.create_publisher(InspectionResult, '~/result', 10)
         self.create_service(Inspect, '~/inspect', self.on_inspect)
-        self.fault_manager = self.create_client(ReportFault, '/fault_manager/report_fault')
+        self.faults = FaultReports(self)
         self.create_timer(0.2, self.publish_status)
 
     def on_image(self, message):
@@ -122,27 +118,8 @@ class Inspection(Node):
         # fault can be open from before a restart of this node.
         if self.image is not None and message.images_ok != self.images_ok:
             self.images_ok = message.images_ok
-            self.reports.append(ReportFault.Request(
-                fault_code='NO_IMAGES', source_id=self.get_fully_qualified_name(),
-                event_type=ReportFault.Request.EVENT_PASSED if message.images_ok
-                else ReportFault.Request.EVENT_FAILED,
-                severity=Fault.SEVERITY_ERROR,
-                description=f'no image from the inspection camera for {age:.1f} s'))
-        self.send_report()
-
-    def send_report(self):
-        """Send one report after the other. One without an answer is sent again."""
-        if self.answer is not None:
-            if self.answer.done():
-                self.reports.popleft()
-            elif time.monotonic() - self.sent < 3.0:
-                return
-            else:
-                self.fault_manager.remove_pending_request(self.answer)
-            self.answer = None
-        if self.reports and self.fault_manager.service_is_ready():
-            self.answer = self.fault_manager.call_async(self.reports[0])
-            self.sent = time.monotonic()
+            report = self.faults.passed if message.images_ok else self.faults.failed
+            report('NO_IMAGES', f'no image from the inspection camera for {age:.1f} s')
 
 
 def main():
