@@ -1,4 +1,4 @@
-<!-- The logo, header and diagram live in the selfpatch/.github repository (profile/design/ros2_medkit.html), so this repository carries no image binaries. Change them there, and keep each image's alt text here in step with its words. -->
+<!-- The logo, header, diagram and platform screenshot live in the selfpatch/.github repository (the first three are drawn from profile/design/ros2_medkit.html), so this repository carries no image binaries. Change them there, and keep each image's alt text here in step with its words. -->
 
 <a href="https://selfpatch.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-dark.png"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/logo-light.png" alt="selfpatch.ai" height="30"></picture></a>
 
@@ -46,11 +46,23 @@ No changes to your code.
 > [!TIP]
 > That's it. ros2_medkit is now watching your robot, and every new failure shows up as a fault.
 
-**See it in the browser.** Connect the robot to the [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
-to see its faults, replay the rosbag around each one and find the cause, without SSH or a VPN.
+**See it in the browser.** The [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
+is the free web app for ros2_medkit: your robot's faults, the rosbag around each one and the
+cause, without SSH or a VPN.
 
-**No robot at hand?** The sensor demo runs on any laptop and lets you break things on purpose
-(it needs `curl` and `jq`):
+<a href="https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit"><img src="https://raw.githubusercontent.com/selfpatch/.github/main/profile/assets/ros2_medkit/platform.webp" alt="A robot's page in the selfpatch platform: a live 3D view of its lidar, plots of its joint angles, and its readings grouped into balance, perception and power." width="100%"></a>
+
+1. [Create a free account](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
+   with your e-mail, Google or Microsoft.
+2. Click **Add robot**. It gives you a pairing code and the commands to run.
+3. Run them on the robot's computer. The robot shows up a few seconds later.
+
+The robot opens the connection itself, so it needs no open ports.
+
+**No robot at hand?** A new platform account starts with a demo warehouse - an AMR, a forklift
+and an arm - where you can set off an incident and follow the fault to its fix. To try the API
+itself, the sensor demo runs on any laptop and lets you break things on purpose (it needs `curl`
+and `jq`):
 
 ```bash
 git clone https://github.com/selfpatch/selfpatch_demos.git
@@ -103,7 +115,7 @@ curl -N localhost:8080/api/v1/faults/stream
 
 <br>
 
-ros2_medkit is on its way into the official ROS packages. Once it reaches your distro:
+ros2_medkit is in the official ROS packages for Humble, Jazzy and Lyrical:
 
 ```bash
 sudo apt install ros-jazzy-ros2-medkit-gateway   # or ros-humble- / ros-lyrical-
