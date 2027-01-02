@@ -44,8 +44,9 @@ a volume, `down --volumes` deletes them.
 The port is published on this computer only, because the example has no login. `export MEDKIT_PORT=8081`
 changes it.
 
-The lamp on the mast is green when the robot is ready or on its mission, yellow when it is not
-ready, and red after an aborted mission.
+The lamp on the mast is green when the robot can drive or is on its mission, yellow when it cannot, and
+red after an aborted mission until the next one. It does not know about open faults, LiDAR scans or disk space.
+Only the check says if the robot is ready.
 
 ### Detail
 
@@ -95,8 +96,11 @@ images, the rows that are missing and the reason when the mission was aborted:
 
 A crash in Nav2 is noticed after about 15 s, until then the robot can drive on.
 
-After an abort the robot drives back to the depot, if it can, and the action ends as aborted. A
-cancel stops the robot where it is.
+After an abort the robot drives back to the depot, if it can, and the action ends as aborted. The app
+`mission_controller` reports the fault `MISSION_ABORTED` at once, with the row, the reason and the number of
+images. It stays open until somebody clears it, and until then `commands/start_mission` refuses the next one. The
+guide [Why did it stop?](docs/stopped.md) goes from this fault to the part that is broken. A
+cancel stops the robot where it is, and is not a fault.
 
 A mission is refused while another one runs, while the robot is not ready, and when it is not at
 the depot. The reason is in the output of the robot, and in the REST API in the log of the app
@@ -170,20 +174,22 @@ curl -s -X POST $API/apps/commands/operations/start_mission/executions \
 ```
 
 On the rough part of row 17 the plug loses contact, and the cable has no link any more. The inspection
-reports the fault `NO_IMAGES`, the mission is given up, and the robot drives home. After about three minutes
-it is back. At the depot the plug sits still and the images are back, so the fault is over and the robot is
-ready again. That is why you ask for all faults after a mission, also for those that are over:
+reports the fault `NO_IMAGES`, the mission is given up with the fault `MISSION_ABORTED`, and the robot drives home.
+After about three minutes it is back. At the depot the plug sits still and the images are back, so `NO_IMAGES` is
+over. That is why you ask for all faults after a mission, also for those that are over:
 
 ```bash
-curl -s "$API/apps/inspection/faults?status=all" | jq '.items[] | {fault_code, status, at: (.last_occurred | todate)}'
+curl -s "$API/faults?status=all" | jq '.items[] | {fault_code, status, at: (.last_occurred | todate)}'
 curl -s $API/apps/inspection/faults/NO_IMAGES | jq '.environment_data.snapshots[]
   | select(."x-medkit".topic == "/inspection_camera/status") | .data'      # connected: false
 ```
 
 The fault says only that there were no images. The state of the camera driver at that moment says why:
-`connected` is false, so it is the cable. The recording of the fault shows the same.
+`connected` is false, so it is the cable. The recording of the fault shows the same. The guide
+[Why did it stop?](docs/stopped.md) does this step by step.
 
-The cable stays loose, and each mission ends like this until the reset:
+The robot is ready again when `MISSION_ABORTED` is cleared. But the cable stays loose, and each mission ends like
+this until the reset:
 
 | Operation of `simulator` | What it does |
 |---|---|
@@ -226,7 +232,8 @@ a recording becomes a part of it, and right after one there is less time before 
 
 The inspection reports `NO_IMAGES` when no image arrived for 2 s, and says that it is over when images
 arrive again. Before the first image of the camera there is no fault, only the check says that the images are
-missing. The other reasons of an abort are not reported as faults yet.
+missing. The mission controller reports `MISSION_ABORTED`, for each reason of an abort. No node says that this one
+is over.
 
 ### selfpatch Platform
 
@@ -315,20 +322,23 @@ them at the same time on one computer, the simulation has to run at real speed.
 `offline`, seen from outside of the robot, so it needs `python3` on your computer:
 
 1. The REST API gives no answer while the robot is in the field, and answers again when it is back.
-2. A fault that is reported in the field is in the list with its real time. Its recording was
-   finished in the field and can be downloaded at the depot.
+2. The camera is unplugged in the field, so the mission fails there. At the depot the fault
+   `MISSION_ABORTED` has the reason and its real time. Its recording was finished in the field and can be
+   downloaded.
 
 `python3 tests/check_offline.py --stay 360` does this on an example that already runs, and lets the robot stand
-in the field for 6 minutes after its mission.
+in the field for 6 minutes after its failed mission.
 
 `fault`, with the app `simulator`:
 
 1. With a loose cable the robot is ready and starts. The cable loses its link on the rough part of row 17.
    `NO_IMAGES` has to be reported and recorded, the robot has to come back without a link, and the fault has
    to be over at the depot.
-2. After a reset the robot passes the same place and takes all images on the way. A second reset puts it back
+2. The requests of the guide [Why did it stop?](docs/stopped.md): the robot is not ready until `MISSION_ABORTED` is
+   cleared, and the recording shows the cable first and then the abort.
+3. After a reset the robot passes the same place and takes all images on the way. A second reset puts it back
    into its dock from the middle of this mission, and clears a fault that is open.
-3. The same fault at the depot: the robot is not ready until the plug has contact again. When it
+4. The same fault at the depot: the robot is not ready until the plug has contact again. When it
    happens again, the fault gets a new recording. Wrong requests.
 
 `mission`:
@@ -347,6 +357,7 @@ in the field for 6 minutes after its mission.
 3. A mission in which the camera is unplugged. It has to end as aborted with `NO_IMAGES`, and the
    robot has to come back.
 4. A mission in which a part of Nav2 crashes. It has to end as aborted with `NAVIGATION`.
+5. After each of these aborts, the fault `MISSION_ABORTED` has the place and the reason.
 
 The drive is compared with the exact position from the simulator. The test also checks the speed
 of the simulation and the rate of the sensors.

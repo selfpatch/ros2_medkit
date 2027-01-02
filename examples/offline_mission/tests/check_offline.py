@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lose the network in the field, and find a fault from there when the robot is back.
+"""Let a mission fail where the robot has no network, and find out why when it is back.
 
     check_offline.py [--stay SECONDS]   how long the robot stands in the field after its mission
+
+The camera is unplugged right after the network is gone, so the mission is aborted there.
 
 Runs on the computer outside of the robot, started by run_e2e.sh. "Outside" is the published port
 of the REST API. "On the robot" is a command in the container, like a cable to the robot.
 """
 
 import argparse
+from datetime import datetime
 import json
 import math
 import subprocess
@@ -31,13 +34,13 @@ import urllib.error
 import urllib.request
 
 DOCK = (-2.0, -2.75)
-FAULT = 'CHECK_OFFLINE_TEST'
+FAULT = 'MISSION_ABORTED'
 PREFLIGHT = '/apps/commands/operations/preflight/executions'
 START = '/apps/commands/operations/start_mission/executions'
 STOP = '/apps/commands/operations/stop_mission/executions'
 POSITION = '/apps/ekf_map/data/%2Fodometry%2Fglobal'
 STATE = '/apps/mission_controller/data/%2Fmission_controller%2Fstate'
-RECORDINGS = '/apps/inspection/bulk-data/rosbags'
+RECORDINGS = '/apps/mission_controller/bulk-data/rosbags'
 # The first and the last bytes of an MCAP file. The last ones are missing in a damaged file.
 MCAP = b'\x89MCAP0\r\n'
 
@@ -123,27 +126,39 @@ def phase():
     return on_robot('GET', STATE).get('data', {}).get('phase')
 
 
-def recording_of_fault(items):
-    return next((i for i in items if FAULT in i['x-medkit']['fault_codes']), None)
+def recording_of_fault(items, since):
+    """Return the recording of this mission. An earlier one can have failed, too."""
+    for item in items:
+        # Python 3.10 does not know the "Z" at the end.
+        created = datetime.fromisoformat(item['creation_date'].replace('Z', '+00:00'))
+        if FAULT in item['x-medkit']['fault_codes'] and created.timestamp() > since:
+            return item
+    return None
 
 
-def report_fault():
-    """Report a fault on the robot. Return the time before and after that."""
+def fault_on_robot():
+    faults = on_robot('GET', '/apps/mission_controller/faults').get('items', [])
+    return next((fault for fault in faults if fault['fault_code'] == FAULT), None)
+
+
+def unplug_camera():
+    """Let the mission fail. Return the time before and after that, or None."""
     before = time.time()
-    compose(
-        'exec', '-T', 'robot', '/entrypoint.sh', 'ros2', 'service', 'call',
-        '/fault_manager/report_fault', 'ros2_medkit_msgs/srv/ReportFault',
-        f'{{fault_code: {FAULT}, event_type: 0, severity: 2, '
-        'description: only a test, source_id: /inspection}')
-    return before, time.time()
+    compose('exec', '-T', 'robot', 'ip', 'link', 'set', 'cam0', 'down')
+    try:
+        failed = wait_for(fault_on_robot, 20)
+        return (before, time.time()) if failed else None
+    finally:
+        compose('exec', '-T', 'robot', 'ip', 'link', 'set', 'cam0', 'up')
 
 
-def check_field(stay):
+def check_field(stay, since):
     """Look at the robot while nobody outside reaches it, then send it home."""
-    yield 'the recording is finished in the field', wait_for(
-        lambda: recording_of_fault(on_robot('GET', RECORDINGS).get('items', [])), 40)
+    # The robot is on its way home already.
     stopped = on_robot('POST', STOP, {}).get('parameters', {}).get('success')
-    yield 'mission stopped on the robot', stopped and wait_for(lambda: phase() == 'canceled', 15)
+    yield 'stopped on the robot', stopped and wait_for(lambda: phase() == 'canceled', 15)
+    yield 'the recording is finished in the field', wait_for(
+        lambda: recording_of_fault(on_robot('GET', RECORDINGS).get('items', []), since), 40)
     if stay:
         # nosemgrep: medkit-test-sleep -- the robot has to be away for this long
         time.sleep(stay)
@@ -154,21 +169,24 @@ def check_field(stay):
 
 def check_fault(outside, reported, back):
     """Look for the fault from outside when the robot is back."""
-    faults = outside.json('GET', '/apps/inspection/faults').get('items', [])
+    faults = outside.json('GET', '/apps/mission_controller/faults').get('items', [])
     fault = next((f for f in faults if f['fault_code'] == FAULT), {})
     occurred = fault.get('first_occurred', 0.0)
     yield (f'the fault is from {back - occurred:.0f} s before the network came back',
            reported[0] <= occurred <= reported[1])
+    text = fault.get('description', '')
+    yield f'it says why, "{text}"', 'aborted' in text and 'NO_IMAGES, 0 of 12 images' in text
     problems = outside.json('POST', PREFLIGHT, {}).get('parameters', {}).get('problems', [])
     yield 'the preflight names the fault', any(FAULT in p['text'] for p in problems)
-    item = recording_of_fault(outside.json('GET', RECORDINGS).get('items', [])) or {}
+    item = recording_of_fault(
+        outside.json('GET', RECORDINGS).get('items', []), reported[0]) or {}
     seconds = item.get('x-medkit', {}).get('duration_sec', 0.0)
     status, content = outside.call('GET', f'{RECORDINGS}/{item.get("id")}', timeout=60)
     yield (f'downloaded a recording of {seconds:.0f} s, {len(content) / 1e6:.1f} MB',
            status == 200 and seconds > 18 and len(content) == item.get('size')
            and content.startswith(MCAP) and content.endswith(MCAP))
     yield 'fault cleared from outside', outside.call(
-        'DELETE', f'/apps/inspection/faults/{FAULT}')[0] == 204
+        'DELETE', f'/apps/mission_controller/faults/{FAULT}')[0] == 204
 
 
 def check(stay):
@@ -186,8 +204,11 @@ def check(stay):
     yield f'the robot drives on, {from_dock():.1f} m from the dock', phase() in (
         'driving', 'inspecting')
 
-    reported = report_fault()
-    yield from check_field(stay)
+    reported = unplug_camera()
+    yield 'the mission fails without its camera', reported
+    if not reported:
+        return
+    yield from check_field(stay, reported[0])
     returned = wait_for(outside.answers_now, 240)
     back = time.time()
     yield f'answers again after {back - lost:.0f} s', returned

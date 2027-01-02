@@ -18,6 +18,9 @@ The action ~/start_mission runs a mission. It is aborted when no images arrive (
 the robot does not move although it should (NO_PROGRESS) or when it cannot follow its path
 (NAVIGATION). After that the robot drives back to the depot. After a cancel it stops where it
 is, the route "home" brings it back.
+
+An aborted mission is the fault MISSION_ABORTED. No other node and no later mission ends it: a
+person has to look at the reason and clear it.
 """
 
 import math
@@ -33,6 +36,7 @@ from nav_msgs.msg import Odometry
 from offmission_interfaces.action import StartMission
 from offmission_interfaces.msg import InspectionStatus, MissionState, Problem
 from offmission_interfaces.srv import Inspect
+from offmission_robot.fault_reports import FaultReports
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -133,6 +137,8 @@ class MissionController(Node):
         self.server = ActionServer(
             self, StartMission, '~/start_mission', self.run, goal_callback=self.on_goal,
             cancel_callback=lambda _: CancelResponse.ACCEPT, callback_group=group)
+        self.faults = FaultReports(self)
+        self.abort_text = ''  # what the fault says about this mission
         self.create_timer(0.2, self.publish_state, callback_group=group)
         self.create_timer(1.0, self.watch, callback_group=group)
 
@@ -420,6 +426,7 @@ class MissionController(Node):
                 # An error in this program. The action server logs it and aborts the action.
                 self.send(0.0, 0.0)
                 self.light = RED
+                self.report_abort('an error in the mission controller, see its log')
                 self.finish('aborted')
 
     def finish(self, phase, end=lambda: None):
@@ -440,6 +447,7 @@ class MissionController(Node):
         self.state = state = MissionState(
             run_id=uuid.uuid4().hex[:8], route=route,
             images_planned=len(self.plan['images']['x']) if order else 0)
+        self.abort_text = ''
         self.progress_since = time.monotonic()
         self.light = GREEN
         self.get_logger().info(f'mission {state.run_id}: {route} route, rows {order}')
@@ -464,16 +472,38 @@ class MissionController(Node):
             images_planned=state.images_planned,
             missing_rows=[n for n in dict.fromkeys(order) if n not in state.rows_done])
 
+    def report_abort(self, reason):
+        """Report the mission as a fault, with all that a person needs to know first.
+
+        The gateway forgets a finished action after 5 minutes, and never has its result. A second
+        reason makes the text of the same fault longer: then somebody has to get the robot.
+        """
+        state = self.state
+        if self.abort_text:
+            self.abort_text += f'. The robot cannot drive home: {reason}'
+        else:
+            if state.row:
+                place = f'in row {state.row}'
+            else:
+                place = 'on the way home' if state.phase == 'returning' else 'on the way to a row'
+            self.abort_text = f'mission {state.run_id} aborted {place}: {reason}'
+            if state.images_planned:
+                self.abort_text += f', {state.images_done} of {state.images_planned} images'
+        self.get_logger().error(self.abort_text)
+        self.faults.failed('MISSION_ABORTED', self.abort_text)
+
     def give_up(self, goal, reason):
         self.state.abort_reason = reason
         self.light = RED
-        self.get_logger().error(f'mission aborted in row {self.state.row or "-"}: {reason}')
+        # The way home sets the row to 0. So the recording has the row and the reason together.
+        self.publish_state()
+        self.report_abort(reason)
         self.progress_since = time.monotonic()
         try:
             self.drive_home(goal)
         except Abort as abort:
             self.send(0.0, 0.0)
-            self.get_logger().error(f'the robot cannot drive home: {abort}')
+            self.report_abort(str(abort))
         except Canceled:
             self.stop_here(goal)
             return
