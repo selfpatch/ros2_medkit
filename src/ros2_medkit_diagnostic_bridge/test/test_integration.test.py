@@ -26,7 +26,7 @@ import launch_testing.markers
 import rclpy
 from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
-from ros2_medkit_msgs.srv import ListFaults
+from ros2_medkit_msgs.srv import ListFaults, ReportFault
 
 
 def generate_test_description():
@@ -88,14 +88,19 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         # Create publisher for diagnostics
         cls.diag_pub = cls.node.create_publisher(DiagnosticArray, '/diagnostics', 10)
 
-        # Create client for ListFaults service
+        # Create clients for FaultManager services
         cls.list_faults_client = cls.node.create_client(
             ListFaults, '/fault_manager/list_faults'
+        )
+        cls.report_fault_client = cls.node.create_client(
+            ReportFault, '/fault_manager/report_fault'
         )
 
         # Wait for services
         assert cls.list_faults_client.wait_for_service(timeout_sec=10.0), \
             'ListFaults service not available'
+        assert cls.report_fault_client.wait_for_service(timeout_sec=10.0), \
+            'ReportFault service not available'
 
         # Wait for the bridge's /diagnostics subscription to match this
         # publisher before any test publishes. The bridge subscribes with
@@ -138,6 +143,22 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
         result = future.result()
         return result.faults if result is not None else []
+
+    def report_fault(self, fault_code, event_type, *, severity=Fault.SEVERITY_ERROR,
+                     description='Direct fault report', source_id='/other_node'):
+        """Report a fault directly to FaultManager as another node."""
+        request = ReportFault.Request()
+        request.fault_code = fault_code
+        request.event_type = event_type
+        request.severity = severity
+        request.description = description
+        request.source_id = source_id
+
+        future = self.report_fault_client.call_async(request)
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
+        result = future.result()
+        self.assertIsNotNone(result, f'ReportFault for {fault_code} timed out')
+        self.assertTrue(result.accepted, f'ReportFault for {fault_code} was rejected')
 
     def publish_diagnostic(self, name, level, message='Test message', hardware_id='test_hw',
                            values=None):
@@ -301,6 +322,59 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
                 predicate=lambda f: f.status == Fault.STATUS_HEALED,
                 statuses=[Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED],
             )
+
+    def test_09_healed_keyvalue_code_does_not_block_other_node(self):
+        """Test that OKs after a keyvalue fault heals do not block another node's fault."""
+        code = 'E44'
+        self.publish_until(
+            'motor_shared', DiagnosticStatus.ERROR, code,
+            hardware_id='/motor_node',
+            values={'fault_code': code},
+        )
+        self.publish_until(
+            'motor_shared', DiagnosticStatus.OK, code,
+            hardware_id='/motor_node',
+            predicate=lambda f: f.status == Fault.STATUS_HEALED,
+            statuses=[Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED],
+        )
+
+        # Keep publishing healthy OKs from the motor while another node reports the same
+        # code directly. After fault_cleared removes the code from the bridge, the motor's
+        # OKs stop sending PASSED for it and the other node's fault confirms.
+        deadline = time.monotonic() + 15.0
+        next_report = time.monotonic()
+        last = None
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if now >= next_report:
+                self.report_fault(
+                    code, ReportFault.Request.EVENT_FAILED,
+                    severity=Fault.SEVERITY_ERROR,
+                    description='Other node fault',
+                    source_id='/other_node',
+                )
+                next_report = now + 0.5
+
+            self.publish_diagnostic(
+                'motor_shared', DiagnosticStatus.OK, hardware_id='/motor_node',
+            )
+            fault = next(
+                (f for f in self.list_faults(
+                    statuses=[Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED]
+                ) if f.fault_code == code),
+                None,
+            )
+            if fault is not None:
+                last = fault
+                if (fault.status == Fault.STATUS_CONFIRMED
+                        and '/other_node' in fault.reporting_sources):
+                    return
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+
+        self.fail(
+            f'Fault {code} from /other_node not confirmed within 15.0s '
+            f'(last seen: {last})'
+        )
 
 
 @launch_testing.post_shutdown_test()

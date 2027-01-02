@@ -114,8 +114,10 @@ allowing the fault to heal in FaultManager.
 
 With `keyvalue_codes`, the OK does not have to carry the code: it also passes every code that the
 same diagnostic (`hardware_id` and `name`) reported before. A code that another diagnostic still
-reports is left out until that one recovers. The bridge remembers up to 1024 of these codes, in
-memory, so an OK that arrives after a restart passes only the code it maps to.
+reports is left out until that one recovers. The bridge subscribes to `/fault_manager/events` and
+removes a remembered code when a `fault_cleared` event arrives for its source (healed or cleared),
+unless that diagnostic is still reporting it, so later OKs stop passing ended faults. Up to 1024
+codes are kept in memory, so an OK that arrives after a restart passes only the code it maps to.
 
 ## Building
 

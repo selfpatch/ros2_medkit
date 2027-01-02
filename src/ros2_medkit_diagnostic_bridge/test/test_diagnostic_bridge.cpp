@@ -13,16 +13,20 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
 #include "ros2_medkit_diagnostic_bridge/diagnostic_bridge_node.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
+#include "ros2_medkit_msgs/msg/fault_event.hpp"
 
 using DiagStatus = diagnostic_msgs::msg::DiagnosticStatus;
 using Fault = ros2_medkit_msgs::msg::Fault;
+using FaultEvent = ros2_medkit_msgs::msg::FaultEvent;
 using ros2_medkit_diagnostic_bridge::DiagnosticBridgeNode;
 
 class DiagnosticBridgeTest : public ::testing::Test {
@@ -57,6 +61,16 @@ std::shared_ptr<DiagnosticBridgeNode> make_node_with_keyvalue_codes(std::vector<
   rclcpp::NodeOptions options;
   options.append_parameter_override("keyvalue_codes", keyvalue_codes);
   return std::make_shared<DiagnosticBridgeNode>(options);
+}
+
+FaultEvent fault_event(const std::string & event_type, const std::string & fault_code,
+                       std::vector<std::string> reporting_sources, const std::string & status = Fault::STATUS_HEALED) {
+  FaultEvent event;
+  event.event_type = event_type;
+  event.fault.fault_code = fault_code;
+  event.fault.status = status;
+  event.fault.reporting_sources = std::move(reporting_sources);
+  return event;
 }
 }  // namespace
 
@@ -303,6 +317,116 @@ TEST_F(DiagnosticBridgeTest, CodesToPass_WithoutKeyValueCodesPassesOnlyTheMapped
 
   EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
   EXPECT_TRUE(node->codes_to_pass(status, "").empty());
+}
+
+TEST_F(DiagnosticBridgeTest, HandleFaultEvent_RemovesClearedCodeForMatchingSource) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  const auto status = diagnostic_status("/motor");
+  node->remember_failed_code(status, "E42");
+  node->remember_failed_code(status, "E43");
+
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR", "E42", "E43"}));
+
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {"/diagnostic_bridge"}, Fault::STATUS_HEALED));
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR", "E43"}));
+
+  node->handle_fault_event(
+      fault_event(FaultEvent::EVENT_CLEARED, "E43", {"/diagnostic_bridge"}, Fault::STATUS_CLEARED));
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+  EXPECT_TRUE(node->codes_to_pass(status, "").empty());
+
+  // Re-reporting a previously removed code remembers it again.
+  node->remember_failed_code(status, "E42");
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR", "E42"}));
+}
+
+TEST_F(DiagnosticBridgeTest, HandleFaultEvent_KeepsEntriesStillFailing) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  const auto status = diagnostic_status("/motor");
+  node->remember_failed_code(status, "E42");
+  node->remember_failed_code(status, "E43");
+  // E42 is no longer the active code (failing=false); E43 is still failing (failing=true).
+
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {"/diagnostic_bridge"}));
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E43", {"/diagnostic_bridge"}));
+
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR", "E43"}));
+}
+
+TEST_F(DiagnosticBridgeTest, HandleFaultEvent_RemovesOnlyMatchingSources) {
+  rclcpp::NodeOptions options;
+  options.append_parameter_override("keyvalue_codes", std::vector<std::string>{"code"});
+  options.append_parameter_override("use_hardware_id_as_source_id", true);
+  auto node = std::make_shared<DiagnosticBridgeNode>(options);
+
+  auto left = diagnostic_status("/motor");
+  left.hardware_id = "/left_node";
+  auto right = diagnostic_status("/motor");
+  right.hardware_id = "/right_node";
+  node->remember_failed_code(left, "E42");
+  node->remember_failed_code(right, "E42");
+  // Both recover so neither entry has failing set.
+  EXPECT_EQ(node->codes_to_pass(left, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+  EXPECT_EQ(node->codes_to_pass(right, "MOTOR"), (std::vector<std::string>{"MOTOR", "E42"}));
+
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {"/left_node"}));
+  EXPECT_EQ(node->codes_to_pass(left, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+  EXPECT_EQ(node->codes_to_pass(right, "MOTOR"), (std::vector<std::string>{"MOTOR", "E42"}));
+
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {"/right_node"}));
+  EXPECT_EQ(node->codes_to_pass(right, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+}
+
+TEST_F(DiagnosticBridgeTest, HandleFaultEvent_IgnoresNonClearedAndUnmatchedEvents) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  const auto status = diagnostic_status("/motor");
+  node->remember_failed_code(status, "E42");
+  EXPECT_EQ(node->codes_to_pass(status, ""), (std::vector<std::string>{"E42"}));
+
+  node->handle_fault_event(
+      fault_event(FaultEvent::EVENT_CONFIRMED, "E42", {"/diagnostic_bridge"}, Fault::STATUS_CONFIRMED));
+  node->handle_fault_event(
+      fault_event(FaultEvent::EVENT_UPDATED, "E42", {"/diagnostic_bridge"}, Fault::STATUS_CONFIRMED));
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "", {"/diagnostic_bridge"}));
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {}));
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E99", {"/diagnostic_bridge"}));
+  node->handle_fault_event(fault_event(FaultEvent::EVENT_CLEARED, "E42", {"/other_node"}));
+
+  EXPECT_EQ(node->codes_to_pass(status, ""), (std::vector<std::string>{"E42"}));
+}
+
+TEST_F(DiagnosticBridgeTest, FaultEventsSubscription_RemovesClearedCodeOverTopic) {
+  auto node_without_kv = std::make_shared<DiagnosticBridgeNode>();
+  EXPECT_EQ(node_without_kv->count_subscribers("/fault_manager/events"), 0u);
+  node_without_kv.reset();
+
+  auto node = make_node_with_keyvalue_codes({"code"});
+  auto pub_node = std::make_shared<rclcpp::Node>("test_fault_event_publisher");
+  auto pub = pub_node->create_publisher<FaultEvent>("/fault_manager/events", rclcpp::QoS(100).reliable());
+
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  executor.add_node(pub_node);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor.spin_some();
+        return pub->get_subscription_count() >= 1u;
+      },
+      std::chrono::seconds{5}));
+
+  const auto status = diagnostic_status("/motor");
+  node->remember_failed_code(status, "E_TOPIC_42");
+  ASSERT_EQ(node->codes_to_pass(status, ""), (std::vector<std::string>{"E_TOPIC_42"}));
+
+  pub->publish(fault_event(FaultEvent::EVENT_CLEARED, "E_TOPIC_42", {"/diagnostic_bridge"}));
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor.spin_some();
+        return node->codes_to_pass(status, "").empty();
+      },
+      std::chrono::seconds{5}));
 }
 
 int main(int argc, char ** argv) {

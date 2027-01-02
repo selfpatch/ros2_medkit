@@ -26,6 +26,14 @@ namespace ros2_medkit_diagnostic_bridge {
 DiagnosticBridgeNode::DiagnosticBridgeNode(const rclcpp::NodeOptions & options) : Node("diagnostic_bridge", options) {
   load_parameters();
 
+  if (!keyvalue_codes_.empty()) {
+    fault_events_sub_ = create_subscription<ros2_medkit_msgs::msg::FaultEvent>(
+        "/fault_manager/events", rclcpp::QoS(100).reliable(),
+        [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg) {
+          handle_fault_event(*msg);
+        });
+  }
+
   // Subscribe to diagnostics - reporter created lazily on first callback
   diagnostics_sub_ = create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
       diagnostics_topic_, rclcpp::QoS(10), [this](const diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr & msg) {
@@ -129,10 +137,12 @@ std::string DiagnosticBridgeNode::source_id_for(const diagnostic_msgs::msg::Diag
 
 void DiagnosticBridgeNode::remember_failed_code(const diagnostic_msgs::msg::DiagnosticStatus & status,
                                                 const std::string & fault_code) {
-  if (keyvalue_codes_.empty()) {
+  if (keyvalue_codes_.empty() || fault_code.empty()) {
     return;
   }
 
+  const std::string source_id = source_id_for(status);
+  std::lock_guard<std::mutex> lock(failed_codes_mutex_);
   auto known = failed_codes_.end();
   for (auto it = failed_codes_.begin(); it != failed_codes_.end(); ++it) {
     if (it->hardware_id == status.hardware_id && it->name == status.name) {
@@ -147,7 +157,7 @@ void DiagnosticBridgeNode::remember_failed_code(const diagnostic_msgs::msg::Diag
     return;
   }
 
-  failed_codes_.push_back(FailedCode{status.hardware_id, status.name, fault_code, true});
+  failed_codes_.push_back(FailedCode{status.hardware_id, status.name, source_id, fault_code, true});
   if (failed_codes_.size() > kMaxFailedCodes) {
     RCLCPP_WARN_ONCE(get_logger(), "%zu fault codes remembered; an OK no longer passes the least recently reported",
                      kMaxFailedCodes);
@@ -162,7 +172,9 @@ std::vector<std::string> DiagnosticBridgeNode::codes_to_pass(const diagnostic_ms
     codes.push_back(fault_code);
   }
 
-  // The codes stay remembered: the reporter and the FaultManager can need several PASSED events to heal.
+  std::lock_guard<std::mutex> lock(failed_codes_mutex_);
+  // The codes stay remembered until fault_cleared arrives: the reporter and the FaultManager can need
+  // several PASSED events to heal.
   for (auto & entry : failed_codes_) {
     if (entry.hardware_id != status.hardware_id || entry.name != status.name) {
       continue;
@@ -177,6 +189,24 @@ std::vector<std::string> DiagnosticBridgeNode::codes_to_pass(const diagnostic_ms
     }
   }
   return codes;
+}
+
+void DiagnosticBridgeNode::handle_fault_event(const ros2_medkit_msgs::msg::FaultEvent & event) {
+  if (event.event_type != ros2_medkit_msgs::msg::FaultEvent::EVENT_CLEARED) {
+    return;
+  }
+
+  const auto & fault_code = event.fault.fault_code;
+  const auto & sources = event.fault.reporting_sources;
+  if (fault_code.empty() || sources.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(failed_codes_mutex_);
+  failed_codes_.remove_if([&fault_code, &sources](const FailedCode & entry) {
+    return !entry.failing && entry.fault_code == fault_code &&
+           std::find(sources.begin(), sources.end(), entry.source_id) != sources.end();
+  });
 }
 
 void DiagnosticBridgeNode::process_diagnostic(const diagnostic_msgs::msg::DiagnosticStatus & status) {
