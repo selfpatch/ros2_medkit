@@ -274,6 +274,7 @@ void apply_field_group_merge(Entity & target, const Entity & source, FieldGroup 
         merge_scalar(target.translation_id, source.translation_id, res.scalar);
         merge_scalar(target.description, source.description, res.scalar);
         merge_collection(target.tags, source.tags, res.collection);
+        merge_optional(target.data_groups, source.data_groups, res.scalar);
         // Asset identity has its own per-field precedence (config-driven, decoupled
         // from the structural MergePolicy) and records provenance per field. Authority
         // is ranked on the contributing entity's canonical `source` tag (e.g.
@@ -319,6 +320,7 @@ void apply_field_group_merge(Entity & target, const Entity & source, FieldGroup 
         merge_scalar(target.translation_id, source.translation_id, res.scalar);
         merge_scalar(target.description, source.description, res.scalar);
         merge_collection(target.tags, source.tags, res.collection);
+        merge_optional(target.data_groups, source.data_groups, res.scalar);
         break;
       case FieldGroup::HIERARCHY:
         merge_scalar(target.component_id, source.component_id, res.scalar);

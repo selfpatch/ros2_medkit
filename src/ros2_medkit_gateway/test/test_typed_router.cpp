@@ -17,8 +17,10 @@
 #include <regex>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/dto/data.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
@@ -181,6 +183,23 @@ TEST(TypedRouter_TypedRequest, TypedQueryLeavesAbsentParamsAtDefault) {
   EXPECT_FALSE(q.status.has_value());
   EXPECT_FALSE(q.include_muted);
   EXPECT_FALSE(q.include_clusters);
+}
+
+TEST(TypedRouter_TypedRequest, TypedQueryPreservesRepeatedValues) {
+  httplib::Request req;
+  req.params.emplace("groups", "unknown");
+  req.params.emplace("groups", "engine");
+  req.params.emplace("categories", "storedData");
+  req.params.emplace("category", "currentData");
+  TypedRequest wrapper(req);
+
+  const auto q = wrapper.query<ros2_medkit_gateway::dto::DataListQuery>();
+  EXPECT_EQ(q.groups, (std::vector<std::string>{"unknown", "engine"}));
+  EXPECT_EQ(q.categories, (std::vector<std::string>{"storedData"}));
+  EXPECT_TRUE(q.tags.empty());
+  const auto group_query = wrapper.query<ros2_medkit_gateway::dto::DataGroupListQuery>();
+  ASSERT_TRUE(group_query.category);
+  EXPECT_EQ(*group_query.category, "currentData");
 }
 
 TEST(TypedRouter_TypedRequest, TypedQueryParsesBooleanSpellings) {

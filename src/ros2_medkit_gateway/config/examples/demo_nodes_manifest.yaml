@@ -171,6 +171,10 @@ apps:
     category: "sensor"
     is_located_on: temp-sensor-hw
     description: "Publishes engine temperature readings"
+    data_groups:
+      - id: environment
+        name: Environment
+        data_ids: [/powertrain/engine/temperature]
     ros_binding:
       node_name: temp_sensor
       namespace: /powertrain/engine

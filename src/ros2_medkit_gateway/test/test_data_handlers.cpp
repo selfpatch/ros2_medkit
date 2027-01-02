@@ -34,8 +34,7 @@ namespace http = ros2_medkit_gateway::http;
 // path_param("1") / path_param("2") short-circuit at the top of each typed
 // handler. Default-constructed TypedRequest carries no captures, so the
 // handler returns ERR_INVALID_REQUEST (400) before touching the cache.
-// data_categories / data_groups always render 501 because they ignore the
-// request entirely.
+// data_categories still renders 501 because it ignores the request entirely.
 
 class DataHandlersTest : public ::testing::Test {
  protected:
@@ -88,44 +87,16 @@ TEST_F(DataHandlersTest, DataCategoriesErrorBodyContainsFeatureParameter) {
 }
 
 // ============================================================================
-// data_groups - always returns 501 Not Implemented (ISO 17978-3 §7.9)
+// data_groups - invalid requests fail before accessing the cache
 // ============================================================================
 
 // @verifies REQ_INTEROP_017
-TEST_F(DataHandlersTest, DataGroupsReturns501) {
+TEST_F(DataHandlersTest, DataGroupsMissingEntityReturns400) {
   httplib::Request raw_req;
   http::TypedRequest req(raw_req);
   auto result = handlers_.data_groups(req);
   ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().http_status, 501);
-}
-
-// @verifies REQ_INTEROP_017
-TEST_F(DataHandlersTest, DataGroupsErrorCodeIsNotImplemented) {
-  httplib::Request raw_req;
-  http::TypedRequest req(raw_req);
-  auto result = handlers_.data_groups(req);
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_NOT_IMPLEMENTED);
-}
-
-// @verifies REQ_INTEROP_017
-TEST_F(DataHandlersTest, DataGroupsErrorBodyContainsMessage) {
-  httplib::Request raw_req;
-  http::TypedRequest req(raw_req);
-  auto result = handlers_.data_groups(req);
-  ASSERT_FALSE(result.has_value());
-  EXPECT_FALSE(result.error().message.empty());
-}
-
-// @verifies REQ_INTEROP_017
-TEST_F(DataHandlersTest, DataGroupsErrorBodyContainsFeatureParameter) {
-  httplib::Request raw_req;
-  http::TypedRequest req(raw_req);
-  auto result = handlers_.data_groups(req);
-  ASSERT_FALSE(result.has_value());
-  ASSERT_TRUE(result.error().params.contains("feature"));
-  EXPECT_EQ(result.error().params["feature"], "data-groups");
+  EXPECT_EQ(result.error().http_status, 400);
 }
 
 // ============================================================================

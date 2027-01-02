@@ -332,6 +332,13 @@ class TestScenarioDiscoveryManifest(GatewayTestCase):
     # Functions
     # =========================================================================
 
+    def test_manifest_data_groups(self):
+        """Declared groups are listed even before a topic becomes available."""
+        app = '/apps/engine-temp-sensor'
+        self.assertEqual(self.get_json(f'{app}/data-groups')['items'],
+                         [{'id': 'environment', 'name': 'Environment'}])
+        self.assertEqual(self.get_json(f'{app}/data?groups=unknown')['items'], [])
+
     def test_19_list_functions(self):
         """GET /functions returns all manifest-defined functions.
 

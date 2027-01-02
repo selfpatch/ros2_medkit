@@ -114,17 +114,67 @@ inline constexpr std::string_view dto_name<XMedkitDataItem> = "XMedkitDataItem";
 struct DataItem {
   std::string id;
   std::string name;
-  std::string category;                     // always "currentData"
-  std::optional<XMedkitDataItem> x_medkit;  // wire key: "x-medkit"
+  std::string category;                            // always "currentData"
+  std::optional<XMedkitDataItem> x_medkit;         // wire key: "x-medkit"
+  std::optional<std::vector<std::string>> groups;  // groups containing this data item
+  std::optional<std::vector<std::string>> tags;
 };
 
 template <>
 inline constexpr auto dto_fields<DataItem> =
     std::make_tuple(field("id", &DataItem::id), field("name", &DataItem::name), field("category", &DataItem::category),
+                    field("groups", &DataItem::groups), field("tags", &DataItem::tags),
                     field("x-medkit", &DataItem::x_medkit));
 
 template <>
 inline constexpr std::string_view dto_name<DataItem> = "DataItem";
+
+// Query descriptors are shared by the handlers and the OpenAPI routes.
+struct DataListQuery {
+  std::vector<std::string> groups;
+  std::vector<std::string> categories;
+  std::vector<std::string> tags;
+};
+
+template <>
+inline constexpr auto dto_fields<DataListQuery> =
+    std::make_tuple(field("groups", &DataListQuery::groups, Presence::kOptional, "Any group (overrides categories)"),
+                    field("categories", &DataListQuery::categories, Presence::kOptional, "Match any listed category"),
+                    field("tags", &DataListQuery::tags, Presence::kOptional, "Also match any listed data-item tag"));
+
+struct DataGroupListQuery {
+  std::optional<std::string> category;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupListQuery> =
+    std::make_tuple(field("category", &DataGroupListQuery::category, "Only groups containing data in this category"));
+
+struct DataGroupReference {
+  std::string id;
+  std::string name;
+  std::optional<std::string> translation_id;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupReference> =
+    std::make_tuple(field("id", &DataGroupReference::id), field("name", &DataGroupReference::name),
+                    field("translation_id", &DataGroupReference::translation_id));
+
+template <>
+inline constexpr std::string_view dto_name<DataGroupReference> = "DataGroupReference";
+
+struct DataGroupList {
+  std::vector<DataGroupReference> items;
+  std::optional<nlohmann::json> x_medkit;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupList> =
+    std::make_tuple(field("items", &DataGroupList::items), field("x-medkit", &DataGroupList::x_medkit));
+
+template <>
+inline constexpr std::string_view dto_name<DataGroupList> = "DataGroupList";
 
 // =============================================================================
 // DataListXMedkit - x-medkit vendor extension on the data collection list

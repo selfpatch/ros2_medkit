@@ -71,7 +71,7 @@ class CapabilityBuilder {
   enum class Capability {
     DATA,                  ///< Entity has data endpoints
     DATA_CATEGORIES,       ///< Entity has a data-categories endpoint (answers 501)
-    DATA_GROUPS,           ///< Entity has a data-groups endpoint (answers 501)
+    DATA_GROUPS,           ///< Entity has a data-groups endpoint
     OPERATIONS,            ///< Entity has operations (services/actions)
     CONFIGURATIONS,        ///< Entity has configurations (parameters)
     FAULTS,                ///< Entity has fault management

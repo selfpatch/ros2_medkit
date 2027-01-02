@@ -1277,3 +1277,24 @@ Each finding is logged with its rule ID and the path to the invalid field:
 
    - :doc:`/tutorials/manifest-discovery` - User guide for manifest-based discovery
    - :doc:`/tutorials/migration-to-manifest` - Migration guide
+
+
+Data group declarations
+-----------------------
+
+Apps and Components may include a ``data_groups`` sequence. For example:
+
+.. code-block:: yaml
+
+   apps:
+     - id: sensor
+       is_located_on: controller
+       data_groups:
+         - id: environment
+           name: Environmental Sensors
+           data_ids: [/robot/temperature, /robot/pressure]
+
+Each group has a unique nonempty ``id``, optional ``name`` (defaulting to its
+ID), optional ``translation_id``, and a required ``data_ids`` sequence of
+data item IDs. One item may belong to more than one group. An empty
+``data_groups`` list disables namespace-derived groups for that entity.

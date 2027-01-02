@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <system_error>
 #include <unordered_set>
 
@@ -35,6 +36,35 @@ namespace {
 // A top-level block counts as present only when it carries a value. yaml-cpp
 // reports a key with no value as defined-but-null, and treating that as
 // present makes an empty `config:` outrank a populated `discovery:`.
+std::optional<std::vector<DataGroupDefinition>> parse_data_groups(const YAML::Node & node) {
+  const auto groups = node["data_groups"];
+  if (!groups) {
+    return std::nullopt;
+  }
+  if (!groups.IsSequence()) {
+    throw std::runtime_error("data_groups must be a sequence");
+  }
+  std::vector<DataGroupDefinition> result;
+  std::unordered_set<std::string> ids;
+  for (const auto & group : groups) {
+    if (!group.IsMap() || !group["id"] || !group["data_ids"] || !group["data_ids"].IsSequence()) {
+      throw std::runtime_error("Each data group requires an id and a data_ids sequence");
+    }
+    DataGroupDefinition definition;
+    definition.id = group["id"].as<std::string>();
+    if (definition.id.empty() || !ids.insert(definition.id).second) {
+      throw std::runtime_error("Data group ids must be nonempty and unique per entity");
+    }
+    definition.name = group["name"].as<std::string>(definition.id);
+    definition.translation_id = group["translation_id"].as<std::string>("");
+    for (const auto & item : group["data_ids"]) {
+      definition.data_ids.push_back(item.as<std::string>());
+    }
+    result.push_back(std::move(definition));
+  }
+  return result;
+}
+
 bool is_present_block(const YAML::Node & node) {
   return static_cast<bool>(node) && !node.IsNull();
 }
@@ -436,6 +466,7 @@ Component ManifestParser::parse_component(const YAML::Node & node) const {
   comp.description = get_string(node, "description");
   comp.variant = get_string(node, "variant");
   comp.tags = get_string_vector(node, "tags");
+  comp.data_groups = parse_data_groups(node);
   comp.parent_component_id = get_string(node, "parent_component_id");
   comp.depends_on = get_string_vector(node, "depends_on");
   comp.source = "manifest";
@@ -579,6 +610,7 @@ App ManifestParser::parse_app(const YAML::Node & node) const {
   app.component_id = get_string(node, "is_located_on");
   app.depends_on = get_string_vector(node, "depends_on");
   app.tags = get_string_vector(node, "tags");
+  app.data_groups = parse_data_groups(node);
   // Preserve the omitted-vs-explicit distinction: an absent `external:` key
   // leaves nullopt (the manifest does not classify), so the hybrid merge cannot
   // let a stub's default erase a plugin's introspected classification (#517).

@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/dto/query.hpp"
@@ -124,7 +125,13 @@ class TypedRequest {
   T query() const {
     T out{};
     dto::for_each_field<T>([&](const auto & f) {
-      if (auto raw = query_param(f.key)) {
+      using MemberT = std::decay_t<decltype(out.*(f.ptr))>;
+      if constexpr (dto::is_query_list_v<MemberT>) {
+        const auto range = req_.params.equal_range(std::string(f.key));
+        for (auto it = range.first; it != range.second; ++it) {
+          (out.*(f.ptr)).push_back(it->second);
+        }
+      } else if (auto raw = query_param(f.key)) {
         dto::assign_query_field(out.*(f.ptr), *raw);
       }
     });

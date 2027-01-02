@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -75,6 +76,104 @@ tl::expected<std::string, ErrorInfo> read_topic_id(const http::TypedRequest & re
     return *raw;
   }
   return tl::make_unexpected(make_error(400, ERR_INVALID_REQUEST, "Invalid request"));
+}
+
+using GroupDefinitions = std::optional<std::vector<DataGroupDefinition>>;
+
+GroupDefinitions data_group_definitions(const ThreadSafeEntityCache & cache, SovdEntityType type,
+                                        const std::string & id) {
+  if (type == SovdEntityType::APP) {
+    if (auto app = cache.get_app(id)) {
+      return app->data_groups;
+    }
+  } else if (type == SovdEntityType::COMPONENT) {
+    if (auto component = cache.get_component(id)) {
+      return component->data_groups;
+    }
+  }
+  return std::nullopt;
+}
+
+bool has_any(const json & values, const std::vector<std::string> & requested) {
+  return values.is_array() && std::any_of(requested.begin(), requested.end(), [&](const auto & value) {
+           return std::find(values.begin(), values.end(), json(value)) != values.end();
+         });
+}
+
+void assign_groups(json & item, const GroupDefinitions & definitions) {
+  if (!item.is_object() || !item.contains("id") || !item["id"].is_string()) {
+    return;
+  }
+  const auto id = item["id"].get<std::string>();
+  if (definitions) {
+    json groups = json::array();
+    for (const auto & definition : *definitions) {
+      if (std::find(definition.data_ids.begin(), definition.data_ids.end(), id) != definition.data_ids.end()) {
+        groups.push_back(definition.id);
+      }
+    }
+    item["groups"] = std::move(groups);
+    return;
+  }
+  // Explicit provider metadata wins over namespace inference.
+  if (item.contains("groups")) {
+    return;
+  }
+  auto topic = id;
+  if (item.contains("x-medkit") && item["x-medkit"].is_object()) {
+    const auto & extension = item["x-medkit"];
+    if (extension.contains("ros2") && extension["ros2"].is_object() && extension["ros2"].contains("topic") &&
+        extension["ros2"]["topic"].is_string()) {
+      topic = extension["ros2"]["topic"].get<std::string>();
+    }
+  }
+  const auto slash = topic.rfind('/');
+  if (!topic.empty() && topic.front() == '/' && slash != std::string::npos && slash > 0) {
+    const auto parent = topic.rfind('/', slash - 1);
+    item["groups"] = json::array({topic.substr(parent + 1, slash - parent - 1)});
+  }
+}
+
+void apply_data_groups(json & response, const GroupDefinitions & definitions, const http::TypedRequest & req,
+                       bool listing_groups) {
+  if (!response.contains("items") || !response["items"].is_array()) {
+    return;
+  }
+  auto & items = response["items"];
+  for (auto & item : items) {
+    assign_groups(item, definitions);
+  }
+  if (!listing_groups) {
+    const auto query = req.query<dto::DataListQuery>();
+    const auto & groups = query.groups;
+    const auto & categories = query.categories;
+    const auto & tags = query.tags;
+    if (!groups.empty() || !categories.empty() || !tags.empty()) {
+      items.erase(
+          std::remove_if(items.begin(), items.end(),
+                         [&](const auto & item) {
+                           if (!item.is_object()) {
+                             return true;
+                           }
+                           if (!groups.empty()) {
+                             if (!item.contains("groups") || !has_any(item["groups"], groups)) {
+                               return true;
+                             }
+                           } else if (!categories.empty() &&
+                                      (!item.contains("category") || !item["category"].is_string() ||
+                                       std::find(categories.begin(), categories.end(),
+                                                 item["category"].template get<std::string>()) == categories.end())) {
+                             return true;
+                           }
+                           return !tags.empty() && (!item.contains("tags") || !has_any(item["tags"], tags));
+                         }),
+          items.end());
+    }
+  }
+  if (response.contains("x-medkit") && response["x-medkit"].is_object() &&
+      response["x-medkit"].contains("total_count")) {
+    response["x-medkit"]["total_count"] = items.size();
+  }
 }
 
 /// What one addressed data item resolves to: the ROS topic to act on, the id to
@@ -376,6 +475,10 @@ dto::DataValue build_write_response(const std::string & item_id, const std::stri
 // =============================================================================
 
 http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedRequest & req) {
+  return list_data_impl(req, false);
+}
+
+http::Result<dto::DataListResult> DataHandlers::list_data_impl(const http::TypedRequest & req, bool listing_groups) {
   auto id_result = read_entity_id(req);
   if (!id_result) {
     return tl::make_unexpected(id_result.error());
@@ -387,6 +490,12 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     return tl::make_unexpected(flatten_validator_error(entity_result.error()));
   }
   const auto entity_info = *entity_result;
+
+  const auto definitions = data_group_definitions(ctx_.services().entity_cache(), entity_info.sovd_type(), entity_id);
+  auto finish = [&](json content) {
+    apply_data_groups(content, definitions, req, listing_groups);
+    return dto::DataListResult{std::move(content)};
+  };
 
   // Delegate to plugin DataProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
@@ -416,7 +525,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
             }
           }
         }
-        return dto::DataListResult{std::move(*via_route)};
+        return finish(std::move(*via_route));
       }
       return tl::make_unexpected(
           make_error(404, ERR_RESOURCE_NOT_FOUND, "No data provider for plugin entity '" + entity_id + "'"));
@@ -432,7 +541,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
       // `Collection<DataItem>` would silently drop every field outside
       // {id,name,category} (JsonReader is lenient). The opaque envelope is the
       // contract for exactly this case.
-      return std::move(*result);
+      return finish(std::move(result->content));
     } catch (const std::exception & e) {
       MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin DataProvider threw for entity '%s': %s", entity_id.c_str(),
                        e.what());
@@ -502,7 +611,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // directly.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    const auto & raw_req = req.raw_for_framework();
+    auto raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
     // Two different reasons a peer's copy can be missing, and they are not the
     // same answer. The caller asking for no fan-out means the peers were never
@@ -510,6 +619,15 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // bidirectionally peered pair into a bounce. A fan-out that ran and came
     // back without them means the peer is not answering, and the tree still
     // knows what it declared.
+    if (listing_groups) {
+      const auto suffix = raw_req.path.rfind("/data-groups");
+      if (suffix != std::string::npos) {
+        raw_req.path.replace(suffix, std::string("/data-groups").size(), "/data");
+      }
+    }
+    for (const auto * param : {"groups", "categories", "tags", "category"}) {
+      raw_req.params.erase(param);
+    }
     const bool fan_out_suppressed = raw_req.has_header("X-Medkit-No-Fan-Out");
     auto * agg = ctx_.aggregation_manager();
     auto fan_out = fan_out_collection<dto::DataItem>(agg, raw_req, &entity_info.peer_targets);
@@ -621,7 +739,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // shape ({items:[...], x-medkit:{...}}) is byte-identical to the previous
     // typed return; only the published OpenAPI schema for this route is now the
     // opaque DataListResult (consistent with the fault list route).
-    return dto::DataListResult{dto::JsonWriter<dto::Collection<dto::DataItem, dto::DataListXMedkit>>::write(response)};
+    return finish(dto::JsonWriter<dto::Collection<dto::DataItem, dto::DataListXMedkit>>::write(response));
   } catch (const std::exception & e) {
     MEDKIT_LOG_ERROR(HandlerContext::logger(), "Error in list_data for entity '%s': %s", entity_id.c_str(), e.what());
     return tl::make_unexpected(make_error(500, ERR_INTERNAL_ERROR, "Failed to retrieve entity data",
@@ -874,12 +992,65 @@ http::Result<dto::DataValue> DataHandlers::data_categories(const http::TypedRequ
 }
 
 // =============================================================================
-// GET /{entity}/data-groups - 501 Not Implemented
+// GET /{entity}/data-groups - list logical collections
 // =============================================================================
 
-http::Result<dto::DataValue> DataHandlers::data_groups(const http::TypedRequest & /*req*/) {
-  return tl::make_unexpected(make_error(501, ERR_NOT_IMPLEMENTED, "Data groups are not implemented for ROS 2",
-                                        json{{"feature", "data-groups"}}));
+http::Result<dto::DataGroupList> DataHandlers::data_groups(const http::TypedRequest & req) {
+  auto id = read_entity_id(req);
+  if (!id) {
+    return tl::make_unexpected(id.error());
+  }
+  auto entity = ctx_.validate_entity_for_route(req, *id);
+  if (!entity) {
+    return tl::make_unexpected(flatten_validator_error(entity.error()));
+  }
+  const auto definitions = data_group_definitions(ctx_.services().entity_cache(), entity->sovd_type(), *id);
+  auto data = list_data_impl(req, true);
+  if (!data) {
+    return tl::make_unexpected(data.error());
+  }
+
+  const auto category = req.query<dto::DataGroupListQuery>().category;
+  std::map<std::string, dto::DataGroupReference> groups;
+  if (definitions) {
+    for (const auto & definition : *definitions) {
+      dto::DataGroupReference group{definition.id, definition.name, std::nullopt};
+      if (!definition.translation_id.empty()) {
+        group.translation_id = definition.translation_id;
+      }
+      groups.emplace(definition.id, std::move(group));
+    }
+  }
+  std::unordered_set<std::string> matching;
+  for (const auto & item : data->content.value("items", json::array())) {
+    if (!item.is_object() || !item.contains("groups") || !item["groups"].is_array()) {
+      continue;
+    }
+    for (const auto & value : item["groups"]) {
+      if (!value.is_string()) {
+        continue;
+      }
+      const auto group_id = value.get<std::string>();
+      groups.try_emplace(group_id, dto::DataGroupReference{group_id, group_id, std::nullopt});
+      if (!category || (item.contains("category") && item["category"] == *category)) {
+        matching.insert(group_id);
+      }
+    }
+  }
+  dto::DataGroupList response;
+  for (const auto & [group_id, group] : groups) {
+    if (!category || matching.count(group_id)) {
+      response.items.push_back(group);
+    }
+  }
+  if (data->content.contains("x-medkit") && data->content["x-medkit"].is_object()) {
+    auto extension = data->content["x-medkit"];
+    if (extension.contains("total_count")) {
+      extension["total_count"] = response.items.size();
+    }
+    response.x_medkit = std::move(extension);
+  }
+  return response;
 }
 
 }  // namespace handlers

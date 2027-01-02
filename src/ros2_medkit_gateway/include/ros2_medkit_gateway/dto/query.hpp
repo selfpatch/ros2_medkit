@@ -18,7 +18,7 @@
 //
 // A "query DTO" is a plain struct with a `dto_fields<T>` specialization whose
 // members are query-parameter scalars (string / bool, optionally wrapped in
-// std::optional). The same descriptor drives two sides so they cannot drift:
+// std::optional) or repeatable string lists. The same descriptor drives two sides so they cannot drift:
 //
 //   * QueryParamWriter<T> - emits the OpenAPI `parameters` array (all
 //     `in: query`) for the route, mirroring SchemaWriter.
@@ -35,8 +35,8 @@
 // parameter's VALUE. The emitted `schema` (enum membership, type/format) is
 // advisory metadata; enforcing it (e.g. rejecting `?status=bogus`) is the
 // handler's job, where the richer 400 payload lives. To keep the two type
-// universes aligned, query fields are constrained at compile time to the scalar
-// shapes the parser supports (string / bool, optionally std::optional), and a
+// universes aligned, query fields are constrained at compile time to the
+// shapes the parser supports (scalars and repeatable string lists), and a
 // query parameter can never be `required` (the parser always tolerates absence,
 // leaving the member at its default).
 
@@ -47,6 +47,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/schema_writer.hpp"
@@ -75,6 +76,10 @@ using query_value_t = typename query_value<M>::type;
 /// schema can never advertise a type the parser would reject.
 template <class U>
 inline constexpr bool is_query_scalar_v = std::is_same_v<U, std::string> || std::is_same_v<U, bool>;
+
+/// Repeatable query fields accept one string per occurrence (OpenAPI form/explode).
+template <class M>
+inline constexpr bool is_query_list_v = std::is_same_v<M, std::vector<std::string>>;
 
 /// True iff every field of the query DTO `T` is declared optional (never
 /// `Presence::kRequired`). The parser leaves absent parameters at their default
@@ -106,10 +111,8 @@ struct QueryParamWriter {
       using FieldT = std::decay_t<decltype(f)>;
       static_assert(!is_opaque_object_field_v<FieldT>, "query DTOs must not contain opaque-object fields");
       using MemberT = std::decay_t<decltype(std::declval<T>().*(f.ptr))>;
-      static_assert(is_query_scalar_v<query_value_t<MemberT>>,
-                    "query DTO fields must be std::string or bool (optionally std::optional). The reader "
-                    "(assign_query_field) parses only these, so any other type would advertise a schema the "
-                    "parser cannot honour.");
+      static_assert(is_query_scalar_v<query_value_t<MemberT>> || is_query_list_v<MemberT>,
+                    "query DTO fields must be string, bool (optionally std::optional), or std::vector<std::string>.");
 
       nlohmann::json param;
       param["name"] = std::string(f.key);
@@ -127,6 +130,10 @@ struct QueryParamWriter {
           values.push_back(std::string(f.enum_values[i]));
         }
         schema["enum"] = std::move(values);
+      }
+      if constexpr (is_query_list_v<MemberT>) {
+        param["style"] = "form";
+        param["explode"] = true;
       }
       param["schema"] = std::move(schema);
       params.push_back(std::move(param));
