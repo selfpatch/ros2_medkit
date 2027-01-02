@@ -37,7 +37,7 @@ The diagnostic bridge:
      - SEVERITY_ERROR (2)
    * - STALE
      - FAILED
-     - SEVERITY_ERROR (2)
+     - SEVERITY_CRITICAL (3)
 
 Parameters
 ----------
@@ -92,7 +92,7 @@ Or via command line:
 
 .. code-block:: bash
 
-   ros2 run ros2_medkit_diagnostic_bridge diagnostic_bridge \
+   ros2 run ros2_medkit_diagnostic_bridge diagnostic_bridge_node \
      --ros-args \
      -p "name_to_code.motor_temp:=MOTOR_OVERHEAT" \
      -p "name_to_code.battery_level:=LOW_BATTERY"
