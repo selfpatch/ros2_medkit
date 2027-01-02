@@ -24,19 +24,23 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
+#include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
 #include "ros2_medkit_gateway/core/transports/topic_subscription_transport.hpp"
+#include "ros2_medkit_gateway/core/trigger_host.hpp"
 
 namespace ros2_medkit_gateway {
 namespace {
@@ -584,6 +588,156 @@ TEST_F(TriggerManagerRoutingTest, NonDataTriggerDoesNotSubscribe) {
 
   ASSERT_TRUE(manager_->create(req).has_value());
   EXPECT_EQ(transport_->total_subscribes(), 0u) << "Non-data triggers must not register any topic subscription";
+}
+
+// ----------------------------------------------------------------------------
+// Topic resolution of a data trigger (resolve_trigger_topic)
+// ----------------------------------------------------------------------------
+
+/// An app with these topics, in the order its entity lists them.
+void put_app(ThreadSafeEntityCache & cache, const std::string & id, std::vector<std::string> publishes,
+             std::vector<std::string> subscribes = {}) {
+  App app;
+  app.id = id;
+  app.name = id;
+  app.topics.publishes = std::move(publishes);
+  app.topics.subscribes = std::move(subscribes);
+  cache.update_apps({app});
+}
+
+TEST(ResolveTriggerTopicTest, ExactNameWinsOverAnEarlierSuffixMatch) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//temperature"), "/temperature");
+}
+
+TEST(ResolveTriggerTopicTest, ExactNameWinsWhenItIsListedFirst) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/temperature"}, {"/arm/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//temperature"), "/temperature");
+}
+
+TEST(ResolveTriggerTopicTest, FirstSuffixMatchIsUsedWithoutAnExactName) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/arm/temperature", "/base/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/arm/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/pressure"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", ""), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "unknown", "apps", "/temperature"), "");
+
+  put_app(cache, "plc", {"/plc/tank_process/tank_level"});
+  EXPECT_EQ(resolve_trigger_topic(cache, "plc", "apps", "/tank_level"), "/plc/tank_process/tank_level");
+  EXPECT_EQ(resolve_trigger_topic(cache, "plc", "apps", "/tank_process/tank_level"), "/plc/tank_process/tank_level");
+}
+
+TEST(ResolveTriggerTopicTest, LeadingSlashMatchesOnlyTheExactTopic) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/arm/temperature", "/base/temperature"});
+
+  // An item carrying its own leading slash ("//...") names a full topic path
+  // and must not fall back to a suffix match while that topic is absent.
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//temperature"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//arm/temperature"), "/arm/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//other/arm/temperature"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//"), "");
+
+  put_app(cache, "plc", {"/plc/tank_process/tank_level"});
+  EXPECT_EQ(resolve_trigger_topic(cache, "plc", "apps", "//tank_level"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "plc", "apps", "//tank_process/tank_level"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "plc", "apps", "//plc/tank_process/tank_level"),
+            "/plc/tank_process/tank_level");
+}
+
+TEST_F(TriggerManagerRoutingTest, DeferredTriggerSubscribesToTheExactTopic) {
+  ThreadSafeEntityCache cache;
+  TriggerHostWiring wiring;
+  wiring.cache = &cache;
+  wiring.topic_transport = transport_;
+  auto host = make_trigger_host(TriggerHostConfig{}, notifier_, registry_, wiring);
+
+  // Created before discovery reports the topics, so the host resolves it later.
+  ASSERT_TRUE(host.manager->create(make_data_request("monitor", /*resolved_topic=*/"")).has_value());
+  ASSERT_EQ(transport_->total_subscribes(), 0u);
+
+  put_app(cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+  host.manager->retry_unresolved_triggers();
+
+  EXPECT_EQ(transport_->total_subscribes(), 1u);
+  EXPECT_EQ(transport_->last_subscribed_topic(), "/temperature");
+
+  host.manager->shutdown();
+}
+
+TEST_F(TriggerManagerRoutingTest, RestoredLeadingSlashTriggerWaitsForExactTopic) {
+  const auto db_path =
+      std::filesystem::temp_directory_path() / ("test_trigger_leading_slash_" + std::to_string(::getpid()) + ".db");
+  auto remove_db = [&]() {
+    std::error_code ec;
+    std::filesystem::remove(db_path, ec);
+    std::filesystem::remove(db_path.string() + "-wal", ec);
+    std::filesystem::remove(db_path.string() + "-shm", ec);
+  };
+  remove_db();
+
+  {
+    ThreadSafeEntityCache primary_cache;
+    put_app(primary_cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+    auto primary_transport = std::make_shared<MockTopicSubscriptionTransport>();
+
+    TriggerHostConfig primary_cfg;
+    primary_cfg.storage_path = db_path.string();
+    primary_cfg.on_restart_behavior = "reset";
+    TriggerHostWiring primary_wiring;
+    primary_wiring.cache = &primary_cache;
+    primary_wiring.topic_transport = primary_transport;
+    auto primary = make_trigger_host(primary_cfg, notifier_, registry_, primary_wiring);
+
+    auto exact_req = make_data_request("monitor", /*resolved_topic=*/"/temperature", /*resource_path=*/"//temperature");
+    exact_req.resource_uri = "/api/v1/apps/monitor/data/%2Ftemperature";
+    exact_req.persistent = true;
+    ASSERT_TRUE(primary.manager->create(exact_req).has_value());
+
+    auto short_req = make_data_request("monitor", /*resolved_topic=*/"/temperature", /*resource_path=*/"/temperature");
+    short_req.resource_uri = "/api/v1/apps/monitor/data/temperature";
+    short_req.persistent = true;
+    ASSERT_TRUE(primary.manager->create(short_req).has_value());
+
+    primary.manager->shutdown();
+  }
+
+  // Restart while only /arm/temperature is discovered: the short-name trigger
+  // falls back to the suffix match, while the leading-slash trigger waits.
+  ThreadSafeEntityCache restarted_cache;
+  put_app(restarted_cache, "monitor", {"/arm/temperature"});
+  auto restarted_transport = std::make_shared<MockTopicSubscriptionTransport>();
+
+  TriggerHostConfig restarted_cfg;
+  restarted_cfg.storage_path = db_path.string();
+  restarted_cfg.on_restart_behavior = "restore";
+  TriggerHostWiring restarted_wiring;
+  restarted_wiring.cache = &restarted_cache;
+  restarted_wiring.topic_transport = restarted_transport;
+  auto restarted = make_trigger_host(restarted_cfg, notifier_, registry_, restarted_wiring);
+  ASSERT_EQ(restarted.restored, 2u);
+
+  restarted.manager->retry_unresolved_triggers();
+  EXPECT_EQ(restarted_transport->total_subscribes(), 1u);
+  EXPECT_EQ(restarted_transport->last_subscribed_topic(), "/arm/temperature");
+
+  // Once /temperature is discovered, the waiting leading-slash trigger binds to it.
+  put_app(restarted_cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+  restarted.manager->retry_unresolved_triggers();
+  EXPECT_EQ(restarted_transport->total_subscribes(), 2u);
+  EXPECT_EQ(restarted_transport->last_subscribed_topic(), "/temperature");
+
+  restarted.manager->shutdown();
+  remove_db();
 }
 
 }  // namespace

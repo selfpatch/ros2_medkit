@@ -3327,11 +3327,18 @@ Create Trigger
           ``/api/v1/apps/{id}/faults``, ``/api/v1/areas/{id}/faults``).
           Must reference the same entity as the route. The path after the
           collection is percent-decoded as a GET path is, and
-          ``observed_resource`` echoes the URI as sent. A data trigger binds
-          to the first topic of the entity whose name equals the decoded path
-          or ends with it, so ``.../data/temperature`` binds to
-          ``/powertrain/engine/temperature``. As in GET, the item may carry
-          its own leading slash (``.../data/%2Fpowertrain%2Fengine%2Ftemperature``).
+          ``observed_resource`` echoes the URI as sent. As in GET, the item
+          after ``data/`` may carry its own leading slash
+          (``.../data/%2Ftemperature`` or
+          ``.../data/%2Fpowertrain%2Fengine%2Ftemperature``), the full topic
+          name as returned in the data list. When the item carries a leading
+          slash, a data trigger matches only the topic with that exact name and
+          waits for it rather than falling back to a suffix match. Without a
+          leading slash on the item, a data trigger binds to the topic of the
+          entity whose name equals the decoded path, or, when there is none, to
+          the first one whose name ends with the path, so
+          ``.../data/temperature`` binds to
+          ``/powertrain/engine/temperature``.
           When the data list of a plugin-owned entity can be read and is not
           empty, a name missing from it is refused with 400. A plugin item with no topic
           delivers events only on a host that polls plugin items (see the

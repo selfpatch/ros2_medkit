@@ -70,6 +70,7 @@ from ros2_medkit_test_utils.constants import (
     API_BASE_PATH,
     get_test_domain_id,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
@@ -77,6 +78,8 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_fault_manager_node,
     create_gateway_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
+from std_msgs.msg import String
 
 PORT_PRIMARY = get_test_port(0)
 PORT_RESTARTED = get_test_port(1)
@@ -97,8 +100,10 @@ SWEEP_INTERVAL_MS = 100
 
 # The give-up budget the trigger subsystem gives a single subscription
 # attempt (``triggers.topic_resolve_timeout_sec``, 60 s by default), shortened
-# so the window below can outlast it without a minute-long wait.
-RESOLVE_TIMEOUT_SEC = 5
+# so the window below can outlast it without a minute-long wait. Scaled on
+# sanitizer jobs so multi-node discovery in test_06 has the same slack as
+# CTest timeouts.
+RESOLVE_TIMEOUT_SEC = int(5 * get_time_scale())
 
 # Period of the retry that resolves pending and restored data triggers
 # (``triggers.topic_retry_interval_ms``, 5000 by default).
@@ -145,6 +150,81 @@ UNHELD_ID_FAULT = 'UNHELD_ID_FAULT'
 # The fault manager's App on the restarted gateway. Canary faults are reported
 # under it, so they fire a canary trigger and none of the restored ones.
 CANARY_APP_ID = 'fault_manager'
+
+# Function grouping two nodes in one namespace so one entity exposes both
+# ``/arm/temperature`` (suffix match) and ``/temperature`` (exact root topic).
+EXACT_TOPIC_FUNCTION = 'exact_topic_lab'
+SUFFIX_TOPIC = '/arm/temperature'
+EXACT_TOPIC = '/temperature'
+EXACT_TOPIC_RESOURCE_URI = (
+    f'/api/v1/functions/{EXACT_TOPIC_FUNCTION}/data/%2Ftemperature'
+)
+SHORT_NAME_RESOURCE_URI = (
+    f'/api/v1/functions/{EXACT_TOPIC_FUNCTION}/data/temperature'
+)
+
+
+class _TopicPublisher:
+    """Spin one rclpy node on ``domain_id`` publishing ``prefix:N`` on ``topic``."""
+
+    def __init__(self, *, domain_id, node_name, namespace, topic, prefix):
+        self._context = Context()
+        rclpy.init(context=self._context, domain_id=domain_id)
+        self._node = Node(node_name, namespace=namespace, context=self._context)
+        self._pub = self._node.create_publisher(String, topic, 10)
+        self._prefix = prefix
+        self._seq = 0
+        self._timer = self._node.create_timer(0.1, self._publish)
+        self._executor = SingleThreadedExecutor(context=self._context)
+        self._executor.add_node(self._node)
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def _publish(self):
+        self._seq += 1
+        msg = String()
+        msg.data = f'{self._prefix}:{self._seq}'
+        self._pub.publish(msg)
+
+    def _spin(self):
+        try:
+            self._executor.spin()
+        except rclpy.executors.ExternalShutdownException:
+            pass
+
+    def close(self):
+        """Stop publishing and tear down the node and its ROS context."""
+        self._timer.cancel()
+        self._executor.shutdown()
+        self._thread.join(timeout=5)
+        self._node.destroy_node()
+        if self._context.ok():
+            rclpy.shutdown(context=self._context)
+
+
+def _wait_for_function_topics(base_url, function_id, required_topics, *, timeout=60.0):
+    """Poll /functions/{id}/data until every topic in ``required_topics`` is listed."""
+    required = set(required_topics)
+
+    def listed():
+        try:
+            r = requests.get(f'{base_url}/functions/{function_id}/data', timeout=5)
+            if r.status_code != 200:
+                return None
+            ids = {item.get('id') for item in r.json().get('items', [])}
+            return ids if required.issubset(ids) else None
+        except requests.exceptions.RequestException:
+            return None
+
+    return wait_until(
+        listed,
+        timeout=timeout,
+        interval=0.1,
+        message=(
+            f'Function {function_id!r} at {base_url} did not list topics '
+            f'{sorted(required)}'
+        ),
+    )
 
 
 def _gate_process(name, path):
@@ -313,17 +393,27 @@ def _collect_trigger_events(events_url, wanted, *, timeout):
     done = threading.Event()
 
     def collect():
+        deadline = time.monotonic() + timeout
         try:
-            with requests.get(events_url, stream=True, timeout=timeout) as resp:
-                if resp.status_code != 200:
-                    return
-                for line in resp.iter_lines(decode_unicode=True):
-                    if done.is_set():
-                        return
-                    if line and line.startswith('data: '):
-                        received.append(json.loads(line[6:]))
-                        if len(received) >= wanted:
+            while not done.is_set() and time.monotonic() < deadline:
+                remaining = max(0.5, deadline - time.monotonic())
+                with requests.get(events_url, stream=True, timeout=remaining) as resp:
+                    if resp.status_code == 503:
+                        # A recently closed SSE stream can hold its slot until the
+                        # server's disconnect check releases it.
+                        if done.wait(timeout=0.1):
                             return
+                        continue
+                    if resp.status_code != 200:
+                        return
+                    for line in resp.iter_lines(decode_unicode=True):
+                        if done.is_set():
+                            return
+                        if line and line.startswith('data: '):
+                            received.append(json.loads(line[6:]))
+                            if len(received) >= wanted:
+                                return
+                    return
         except requests.exceptions.RequestException:
             pass
         finally:
@@ -411,6 +501,8 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
 
     _trigger_id: str = ''
     _data_trigger_id: str = ''
+    _exact_topic_trigger_id: str = ''
+    _short_name_trigger_id: str = ''
 
     @classmethod
     def setUpClass(cls):
@@ -420,7 +512,7 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
         _wait_for_data_items(BASE_URL_PRIMARY, APP_ID, timeout=60.0)
         cls.addClassCleanup(_remove_gates)
 
-    def _create_persistent_trigger(self, resource_uri):
+    def _create_persistent_trigger(self, resource_uri, *, entity_type='apps', entity_id=APP_ID):
         """POST a persistent multishot OnChange trigger and return its body."""
         body = {
             'resource': resource_uri,
@@ -430,7 +522,7 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
             'lifetime': 3600,
         }
         r = requests.post(
-            f'{BASE_URL_PRIMARY}/apps/{APP_ID}/triggers',
+            f'{BASE_URL_PRIMARY}/{entity_type}/{entity_id}/triggers',
             json=body,
             timeout=5,
         )
@@ -443,11 +535,14 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
 
     # @verifies REQ_INTEROP_029
     def test_01_create_persistent_triggers(self):
-        """POST both persistent triggers on the primary gateway, then restart.
+        """POST persistent triggers on the primary gateway, then restart.
 
         The faults trigger carries no subscription, so it only exercises the
         record. The data trigger needs a live topic subscription behind it,
-        which is what the later window puts under strain.
+        which is what the later window puts under strain. The function triggers
+        pair an encoded leading-slash item (``%2Ftemperature``) with a short
+        name (``temperature``) so test_06 can check that the full topic name
+        waits for ``/temperature`` instead of moving to ``/arm/temperature``.
         """
         cls = TestTriggersRestoreBeforeDiscovery
         cls._trigger_id = self._create_persistent_trigger(RESOURCE_URI)['id']
@@ -455,7 +550,59 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
             DATA_RESOURCE_URI,
         )['id']
 
-        # Both rows are in the shared store, which is the precondition the
+        # Keep both primary-domain publishers alive for the class, like
+        # primary_demo, so the primary gateway's orphan sweep does not delete
+        # the shared-store rows before the restarted gateway reads them.
+        arm_pub = _TopicPublisher(
+            domain_id=PRIMARY_DOMAIN,
+            node_name='primary_arm_temp_pub',
+            namespace=f'/{EXACT_TOPIC_FUNCTION}',
+            topic=SUFFIX_TOPIC,
+            prefix='primary_arm',
+        )
+        cls.addClassCleanup(arm_pub.close)
+        exact_pub = _TopicPublisher(
+            domain_id=PRIMARY_DOMAIN,
+            node_name='primary_exact_temp_pub',
+            namespace=f'/{EXACT_TOPIC_FUNCTION}',
+            topic=EXACT_TOPIC,
+            prefix='primary_exact',
+        )
+        cls.addClassCleanup(exact_pub.close)
+
+        _wait_for_function_topics(
+            BASE_URL_PRIMARY, EXACT_TOPIC_FUNCTION, {SUFFIX_TOPIC, EXACT_TOPIC},
+        )
+        exact_trig = self._create_persistent_trigger(
+            EXACT_TOPIC_RESOURCE_URI,
+            entity_type='functions',
+            entity_id=EXACT_TOPIC_FUNCTION,
+        )
+        cls._exact_topic_trigger_id = exact_trig['id']
+        cls._short_name_trigger_id = self._create_persistent_trigger(
+            SHORT_NAME_RESOURCE_URI,
+            entity_type='functions',
+            entity_id=EXACT_TOPIC_FUNCTION,
+        )['id']
+
+        exact_events_url = (
+            f'{BASE_URL_PRIMARY}'
+            f'{exact_trig["event_source"].removeprefix(API_BASE_PATH)}'
+        )
+        primary_events = _collect_trigger_events(
+            exact_events_url, 1, timeout=20 * get_time_scale(),
+        )
+        self.assertGreaterEqual(
+            len(primary_events), 1,
+            'Leading-slash trigger on primary gateway delivered no event',
+        )
+        self.assertTrue(
+            primary_events[0].get('payload', {}).get('data', '').startswith('primary_exact:'),
+            f'Leading-slash trigger on primary gateway watched the wrong topic: '
+            f'{primary_events}',
+        )
+
+        # All rows are in the shared store, which is the precondition the
         # restore path needs. Opening this gate starts the restarted gateway.
         _open_gate(GATE_RESTART)
 
@@ -668,6 +815,116 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
             f'The trigger restored on /apps/{APP_ID}/faults did not fire for the fault '
             f'reported under {APP_ID!r} while no entity held that id: {events}',
         )
+
+    def test_06_restored_leading_slash_trigger_waits_for_exact_topic(self):
+        """A restored trigger on ``data/%2Ftemperature`` waits for ``/temperature``.
+
+        Only the node publishing ``/arm/temperature`` runs first on the
+        restarted gateway's domain. The short-name trigger (``data/temperature``)
+        still binds to ``/arm/temperature`` by suffix, which also proves a retry
+        pass ran while ``/temperature`` was absent. The leading-slash trigger
+        must stay unresolved until ``/temperature`` returns and then deliver
+        only its values.
+        """
+        self.assertTrue(
+            self._exact_topic_trigger_id and self._short_name_trigger_id,
+            'test_01 must set the exact and short-name trigger ids before test_06 runs',
+        )
+
+        r = requests.get(
+            f'{BASE_URL_RESTARTED}/functions/{EXACT_TOPIC_FUNCTION}', timeout=5,
+        )
+        self.assertEqual(
+            r.status_code, 404,
+            f'{EXACT_TOPIC_FUNCTION!r} must not exist on the restarted gateway '
+            f'before its first node starts, got {r.status_code}',
+        )
+
+        arm_pub = _TopicPublisher(
+            domain_id=RESTARTED_DOMAIN,
+            node_name='restarted_arm_temp_pub',
+            namespace=f'/{EXACT_TOPIC_FUNCTION}',
+            topic=SUFFIX_TOPIC,
+            prefix='restarted_arm',
+        )
+        self.addCleanup(arm_pub.close)
+
+        listed_before = _wait_for_function_topics(
+            BASE_URL_RESTARTED, EXACT_TOPIC_FUNCTION, {SUFFIX_TOPIC},
+        )
+        self.assertNotIn(
+            EXACT_TOPIC, listed_before,
+            f'{EXACT_TOPIC} must still be absent while only the suffix node runs',
+        )
+
+        short_resp = requests.get(
+            f'{BASE_URL_RESTARTED}/functions/{EXACT_TOPIC_FUNCTION}'
+            f'/triggers/{self._short_name_trigger_id}',
+            timeout=5,
+        )
+        self.assertEqual(
+            short_resp.status_code, 200,
+            f'Restored short-name trigger missing: {short_resp.status_code}: {short_resp.text}',
+        )
+        short_events_url = (
+            f'{BASE_URL_RESTARTED}'
+            f'{short_resp.json()["event_source"].removeprefix(API_BASE_PATH)}'
+        )
+        short_events = _collect_trigger_events(
+            short_events_url, 1, timeout=30 * get_time_scale(),
+        )
+        self.assertGreaterEqual(
+            len(short_events), 1,
+            'Restored short-name trigger did not bind to /arm/temperature by suffix',
+        )
+        self.assertTrue(
+            short_events[0].get('payload', {}).get('data', '').startswith('restarted_arm:'),
+            f'Short-name trigger received unexpected payload: {short_events}',
+        )
+
+        # Now start the node publishing /temperature while /arm/temperature keeps running.
+        exact_pub = _TopicPublisher(
+            domain_id=RESTARTED_DOMAIN,
+            node_name='restarted_exact_temp_pub',
+            namespace=f'/{EXACT_TOPIC_FUNCTION}',
+            topic=EXACT_TOPIC,
+            prefix='restarted_exact',
+        )
+        self.addCleanup(exact_pub.close)
+
+        _wait_for_function_topics(
+            BASE_URL_RESTARTED, EXACT_TOPIC_FUNCTION, {SUFFIX_TOPIC, EXACT_TOPIC},
+        )
+
+        exact_resp = requests.get(
+            f'{BASE_URL_RESTARTED}/functions/{EXACT_TOPIC_FUNCTION}'
+            f'/triggers/{self._exact_topic_trigger_id}',
+            timeout=5,
+        )
+        self.assertEqual(
+            exact_resp.status_code, 200,
+            f'Restored leading-slash trigger missing: '
+            f'{exact_resp.status_code}: {exact_resp.text}',
+        )
+        exact_events_url = (
+            f'{BASE_URL_RESTARTED}'
+            f'{exact_resp.json()["event_source"].removeprefix(API_BASE_PATH)}'
+        )
+        exact_events = _collect_trigger_events(
+            exact_events_url, 2, timeout=30 * get_time_scale(),
+        )
+        self.assertGreaterEqual(
+            len(exact_events), 1,
+            f'Restored trigger on {EXACT_TOPIC_RESOURCE_URI} never fired after '
+            f'{EXACT_TOPIC} returned',
+        )
+        for event in exact_events:
+            value = event.get('payload', {}).get('data', '')
+            self.assertTrue(
+                value.startswith('restarted_exact:'),
+                f'Restored trigger on {EXACT_TOPIC_RESOURCE_URI} bound to the wrong '
+                f'topic instead of waiting for {EXACT_TOPIC}: {exact_events}',
+            )
 
 
 @launch_testing.post_shutdown_test()
