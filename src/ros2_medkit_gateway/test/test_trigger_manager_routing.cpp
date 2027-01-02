@@ -34,9 +34,11 @@
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
+#include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
 #include "ros2_medkit_gateway/core/transports/topic_subscription_transport.hpp"
+#include "ros2_medkit_gateway/core/trigger_host.hpp"
 
 namespace ros2_medkit_gateway {
 namespace {
@@ -584,6 +586,65 @@ TEST_F(TriggerManagerRoutingTest, NonDataTriggerDoesNotSubscribe) {
 
   ASSERT_TRUE(manager_->create(req).has_value());
   EXPECT_EQ(transport_->total_subscribes(), 0u) << "Non-data triggers must not register any topic subscription";
+}
+
+// ----------------------------------------------------------------------------
+// Topic resolution of a data trigger (resolve_trigger_topic)
+// ----------------------------------------------------------------------------
+
+/// An app with these topics, in the order its entity lists them.
+void put_app(ThreadSafeEntityCache & cache, const std::string & id, std::vector<std::string> publishes,
+             std::vector<std::string> subscribes = {}) {
+  App app;
+  app.id = id;
+  app.name = id;
+  app.topics.publishes = std::move(publishes);
+  app.topics.subscribes = std::move(subscribes);
+  cache.update_apps({app});
+}
+
+TEST(ResolveTriggerTopicTest, ExactNameWinsOverAnEarlierSuffixMatch) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "//temperature"), "/temperature");
+}
+
+TEST(ResolveTriggerTopicTest, ExactNameWinsWhenItIsListedFirst) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/temperature"}, {"/arm/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/temperature");
+}
+
+TEST(ResolveTriggerTopicTest, FirstSuffixMatchIsUsedWithoutAnExactName) {
+  ThreadSafeEntityCache cache;
+  put_app(cache, "monitor", {"/arm/temperature", "/base/temperature"});
+
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/temperature"), "/arm/temperature");
+  EXPECT_EQ(resolve_trigger_topic(cache, "monitor", "apps", "/pressure"), "");
+  EXPECT_EQ(resolve_trigger_topic(cache, "unknown", "apps", "/temperature"), "");
+}
+
+TEST_F(TriggerManagerRoutingTest, DeferredTriggerSubscribesToTheExactTopic) {
+  ThreadSafeEntityCache cache;
+  TriggerHostWiring wiring;
+  wiring.cache = &cache;
+  wiring.topic_transport = transport_;
+  auto host = make_trigger_host(TriggerHostConfig{}, notifier_, registry_, wiring);
+
+  // Created before discovery reports the topics, so the host resolves it later.
+  ASSERT_TRUE(host.manager->create(make_data_request("monitor", /*resolved_topic=*/"")).has_value());
+  ASSERT_EQ(transport_->total_subscribes(), 0u);
+
+  put_app(cache, "monitor", {"/arm/temperature"}, {"/temperature"});
+  host.manager->retry_unresolved_triggers();
+
+  EXPECT_EQ(transport_->total_subscribes(), 1u);
+  EXPECT_EQ(transport_->last_subscribed_topic(), "/temperature");
+
+  host.manager->shutdown();
 }
 
 }  // namespace

@@ -3328,8 +3328,9 @@ Create Trigger
           Must reference the same entity as the route. The path after the
           collection is percent-decoded as a GET path is, and
           ``observed_resource`` echoes the URI as sent. A data trigger binds
-          to the first topic of the entity whose name equals the decoded path
-          or ends with it, so ``.../data/temperature`` binds to
+          to the topic of the entity whose name equals the decoded path. When
+          there is none, it binds to the first one whose name ends with the
+          path, so ``.../data/temperature`` binds to
           ``/powertrain/engine/temperature``. As in GET, the item may carry
           its own leading slash (``.../data/%2Fpowertrain%2Fengine%2Ftemperature``).
           When the data list of a plugin-owned entity can be read and is not
