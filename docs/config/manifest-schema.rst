@@ -824,6 +824,11 @@ ros_binding Fields
 2. **Wildcard namespace**: Set ``namespace: "*"`` to match node in any namespace
 3. **Topic namespace**: Match nodes by their published topic prefix
 
+In ``manifest_only`` mode nothing is matched against the ROS graph. An app whose
+``ros_binding`` has a ``node_name`` and no wildcard ``namespace`` reports the node
+declared there as ``x-medkit.ros2.node``, whether or not that node runs. An app
+bound by wildcard or only by ``topic_namespace`` has no ``x-medkit.ros2``.
+
 Example
 ~~~~~~~
 
