@@ -21,7 +21,7 @@
 #   run_e2e.sh drive      a drive up row 17, then missions that have to stop
 #   run_e2e.sh            all, one after the other
 # It has its own compose project, so a running example is not touched. Set KEEP=1 to leave it
-# running.
+# running, and BUILD=false to test the image that is there already.
 set -e
 cd "$(dirname "$0")/.."
 part=${1:-all}
@@ -50,15 +50,19 @@ trap finish EXIT
 # A robot of an earlier run with KEEP=1 is not at the depot any more.
 docker compose down --volumes --timeout 5
 
+if [ "$BUILD" != false ]; then
+  docker compose build sim
+fi
+
 check() {
   echo "== $*"
   docker compose exec -T robot /entrypoint.sh python3 - "${@:2}" < "tests/$1"
 }
 if [ "$part" = ready ] || [ "$part" = all ]; then
-  RECORDING=false docker compose up --build --detach --wait sim robot
+  RECORDING=false docker compose up --detach --wait sim robot
   check check_ready.py recorder_off
 fi
-docker compose up --build --detach --wait sim robot
+docker compose up --detach --wait sim robot
 if [ "$part" = ready ] || [ "$part" = all ]; then
   check check_ready.py all
 fi

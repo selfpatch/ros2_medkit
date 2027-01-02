@@ -1,0 +1,72 @@
+name: offline-mission
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'examples/offline_mission/**'
+      - '.github/workflows/offline-mission.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'examples/offline_mission/**'
+      - '.github/workflows/offline-mission.yml'
+  # The image also contains the gateway and the fault manager of this tree. Most of their changes do
+  # not touch the example, so once a week is enough for them.
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: offline-mission-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# The example is COLCON_IGNOREd, so the colcon jobs never see it. This runs it as a user does: the
+# simulator, the robot and Medkit in containers, and every step checked through REST.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build the image
+        working-directory: examples/offline_mission
+        run: docker compose build sim
+      - name: Save the image
+        shell: bash  # with pipefail
+        run: docker save ros2-medkit-offline-mission:local | zstd -T0 -o image.tar.zst
+      - name: Hand the image to the tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-mission-image
+          path: image.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  # Each part gets a computer of its own, because the simulation has to run at real speed.
+  e2e:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ready, offline, fault, mission, drive]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Get the image
+        uses: actions/download-artifact@v4
+        with:
+          name: offline-mission-image
+      - name: Load the image
+        shell: bash
+        run: zstd -dc image.tar.zst | docker load && rm image.tar.zst
+      - name: Test ${{ matrix.part }}
+        env:
+          BUILD: 'false'
+        run: examples/offline_mission/tests/run_e2e.sh ${{ matrix.part }}

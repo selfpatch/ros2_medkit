@@ -51,7 +51,8 @@ Only the check says if the robot is ready.
 ### Detail
 
 The default is `DETAIL=low`: flat colours, no shadows, no grass, and a smaller picture of the
-front camera and the inspection camera. The physics, the robot and the LiDAR are the same. The picture above has
+front camera and the inspection camera. The front camera takes one picture per second instead of five, because no
+program needs it. The physics, the robot and the LiDAR are the same. The picture above has
 `DETAIL=high`, which needs a graphics card.
 With an NVIDIA card, `nvidia.sh` gives it to the containers, also without the NVIDIA
 container runtime:
@@ -309,7 +310,8 @@ tests/run_e2e.sh
 
 It starts the example without a window in its own Compose project. It takes about 25
 minutes. `tests/run_e2e.sh ready`, `offline`, `fault`, `mission` and `drive` run only one part. Do not run
-them at the same time on one computer, the simulation has to run at real speed.
+them at the same time on one computer, the simulation has to run at real speed. CI runs each part on a
+computer of its own after a change of the example.
 
 `ready`, the requests of the guide [Is the robot ready?](docs/ready.md):
 
