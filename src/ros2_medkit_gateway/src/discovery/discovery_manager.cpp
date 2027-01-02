@@ -23,6 +23,33 @@
 
 namespace ros2_medkit_gateway {
 
+namespace {
+
+// manifest_only mode runs no RuntimeLinker, so the declared ros_binding is the
+// only source of an app's node. Not done in the manifest parser: hybrid mode
+// reads the same apps, and there a set bound_fqn means that a node was linked.
+void bind_declared_node(App & app) {
+  // The binding of an external app is ignored (validation warning R013).
+  if (app.bound_fqn.has_value() || app.external.value_or(false)) {
+    return;
+  }
+  // Empty when the binding names no single node: a wildcard namespace, or only
+  // a topic_namespace.
+  auto fqn = app.effective_fqn();
+  if (!fqn.empty()) {
+    app.bound_fqn = std::move(fqn);
+  }
+}
+
+std::vector<App> bind_declared_nodes(std::vector<App> apps) {
+  for (auto & app : apps) {
+    bind_declared_node(app);
+  }
+  return apps;
+}
+
+}  // namespace
+
 DiscoveryManager::DiscoveryManager(rclcpp::Node * node)
   : node_(node), runtime_introspection_(std::make_unique<ros2::Ros2RuntimeIntrospection>(node)) {
 }
@@ -285,7 +312,7 @@ std::vector<Component> DiscoveryManager::discover_components() {
 
 std::vector<App> DiscoveryManager::discover_apps() {
   if (config_.mode == DiscoveryMode::MANIFEST_ONLY && manifest_manager_ && manifest_manager_->is_manifest_active()) {
-    return manifest_manager_->get_apps();
+    return bind_declared_nodes(manifest_manager_->get_apps());
   }
   if (config_.mode == DiscoveryMode::HYBRID) {
     std::lock_guard<std::mutex> lock(result_mutex_);
@@ -367,7 +394,11 @@ std::optional<Component> DiscoveryManager::get_component(const std::string & id)
 
 std::optional<App> DiscoveryManager::get_app(const std::string & id) {
   if (config_.mode == DiscoveryMode::MANIFEST_ONLY && manifest_manager_ && manifest_manager_->is_manifest_active()) {
-    return manifest_manager_->get_app(id);
+    auto app = manifest_manager_->get_app(id);
+    if (app) {
+      bind_declared_node(*app);
+    }
+    return app;
   }
   auto apps = discover_apps();
   for (const auto & app : apps) {
@@ -435,7 +466,7 @@ std::vector<Component> DiscoveryManager::get_components_for_area(const std::stri
 
 std::vector<App> DiscoveryManager::get_apps_for_component(const std::string & component_id) {
   if (config_.mode == DiscoveryMode::MANIFEST_ONLY && manifest_manager_ && manifest_manager_->is_manifest_active()) {
-    return manifest_manager_->get_apps_for_component(component_id);
+    return bind_declared_nodes(manifest_manager_->get_apps_for_component(component_id));
   }
   // HYBRID: filter from pipeline-merged output; RUNTIME: filter by component
   std::vector<App> result;
