@@ -177,6 +177,10 @@ class FakePlcDataProvider : public DataProvider {
     link_state_ = json{{"connected", connected}, {"timestamp", timestamp}};
   }
 
+  void exclude_from_freeze_frames() {
+    link_state_["freeze_frame_capture"] = false;
+  }
+
   tl::expected<ros2_medkit_gateway::dto::DataListResult, DataProviderErrorInfo>
   list_data(const std::string & entity_id) override {
     if (entity_id != entity_id_) {
@@ -1236,6 +1240,26 @@ TEST_F(FreezeFrameCapturePersistenceTest, ComponentFramesFromItsHostedAppsViaRou
   EXPECT_EQ(frames[1].entity_id, "aux_process");
   EXPECT_EQ(frames[1].source, FreezeFrameCapture::kSourceXPlcDataRoute);
   EXPECT_GT(plant.reads("plc_runtime"), 0) << "the source itself is read";
+}
+
+/// @verifies REQ_INTEROP_088
+TEST_F(FreezeFrameCapturePersistenceTest, ComponentHealthDoesNotReplaceHostedProcessFrames) {
+  FakePlcDataProvider health("plc_runtime");
+  health.exclude_from_freeze_frames();
+  FakePlcDataProvider app("load_process");
+  app.set_temperature(42.0);
+  Plant plant(0.0);
+  auto capture = make_hosted_capture(plant, {{"plc_runtime", &health}, {"load_process", &app}},
+                                     plc_runtime_hosting({"load_process"}));
+
+  events_.deliver(confirmed("PLC_COMMS_LOST", {"plc_runtime"}));
+  ASSERT_TRUE(wait_for_frames(*capture, "PLC_COMMS_LOST", "*"));
+
+  const auto frames = capture->frames_for("PLC_COMMS_LOST", "*");
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0].entity_id, "load_process");
+  EXPECT_DOUBLE_EQ(frames[0].values.value("temperature", 0.0), 42.0);
+  EXPECT_EQ(frames[0].source, FreezeFrameCapture::kSourceDataProvider);
 }
 
 /// @verifies REQ_INTEROP_088

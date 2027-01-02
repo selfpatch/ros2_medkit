@@ -31,6 +31,7 @@
 #include <ros2_medkit_gateway/core/providers/data_provider.hpp>
 #include <ros2_medkit_gateway/core/providers/fault_provider.hpp>
 #include <ros2_medkit_gateway/core/providers/introspection_provider.hpp>
+#include <ros2_medkit_gateway/core/providers/lifecycle_provider.hpp>
 #include <ros2_medkit_gateway/core/providers/operation_provider.hpp>
 #include <ros2_medkit_gateway/dto/faults.hpp>
 #include <ros2_medkit_gateway/plugins/ros_plugin_context.hpp>
@@ -60,8 +61,8 @@ namespace ros2_medkit_gateway {
 ///
 /// Implements GatewayPlugin (lifecycle, routes), IntrospectionProvider
 /// (entity discovery from OPC-UA address space), and the typed provider
-/// interfaces (DataProvider, OperationProvider, FaultProvider) so that
-/// standard SOVD endpoints (/data, /operations, /faults) work for PLC
+/// interfaces (DataProvider, OperationProvider, FaultProvider, LifecycleProvider) so that
+/// standard SOVD endpoints (/data, /operations, /faults, /status) work for PLC
 /// entities alongside the vendor x-plc-* extensions.
 ///
 /// Standard SOVD endpoints (via provider interfaces):
@@ -73,12 +74,13 @@ namespace ros2_medkit_gateway {
 ///   GET  /{type}/{id}/faults                  - FaultProvider::list_faults
 ///   GET  /{type}/{id}/faults/{code}           - FaultProvider::get_fault
 ///   DELETE /{type}/{id}/faults/{code}         - FaultProvider::clear_fault
+///   GET  /{type}/{id}/status                 - LifecycleProvider::get_status
 ///
 /// Vendor REST extensions (via get_routes):
 ///   GET  /apps/{id}/x-plc-data          - All OPC-UA values for entity
 ///   GET  /apps/{id}/x-plc-data/{node}   - Single node value
 ///   POST /apps/{id}/x-plc-operations/{op} - Write value to PLC
-///   GET  /components/{id}/x-plc-status  - Connection state and stats
+///   GET  /components/{id}/x-plc-status  - Connection state and stats (deprecated)
 ///
 /// Whether a value can be written at all is a property of the build, not of a
 /// setting. ``MEDKIT_OPCUA_READ_ONLY`` defaults to ON: the OPC-UA write path is
@@ -91,7 +93,8 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
                     public ros2_medkit_gateway::IntrospectionProvider,
                     public ros2_medkit_gateway::DataProvider,
                     public ros2_medkit_gateway::OperationProvider,
-                    public ros2_medkit_gateway::FaultProvider {
+                    public ros2_medkit_gateway::FaultProvider,
+                    public ros2_medkit_gateway::LifecycleProvider {
  public:
   OpcuaPlugin();
   ~OpcuaPlugin() override;
@@ -123,9 +126,15 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
                                                                 const std::string & resource_name) override;
   tl::expected<dto::DataWriteResult, DataProviderErrorInfo>
   write_data(const std::string & entity_id, const std::string & resource_name, const nlohmann::json & value) override;
-  // Component and alarms-fallback entities own no NodeMap entries; false here
-  // keeps the gateway from advertising a `data` capability list_data would 404.
+  // The PLC Component serves link-health data; Apps serve mapped NodeMap entries.
+  // Alarms-only Apps have no data and must not advertise the collection.
   bool has_data(const std::string & entity_id) const override;
+
+  // -- LifecycleProvider interface --
+  tl::expected<dto::LifecycleStatusResponse, LifecycleProviderErrorInfo>
+  get_status(const std::string & entity_id) override;
+  tl::expected<std::monostate, LifecycleProviderErrorInfo> request_transition(const std::string & entity_id,
+                                                                              std::string_view transition) override;
 
   // -- OperationProvider interface --
   tl::expected<dto::Collection<dto::OperationItem>, OperationProviderErrorInfo>
@@ -644,6 +653,11 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   void handle_plc_operations(const ros2_medkit_gateway::PluginRequest & req, ros2_medkit_gateway::PluginResponse & res);
 #endif
   void handle_plc_status(const ros2_medkit_gateway::PluginRequest & req, ros2_medkit_gateway::PluginResponse & res);
+
+  // Caller holds node_map_mutex_ in shared or exclusive mode.
+  bool is_plc_component_locked(const std::string & entity_id) const;
+  bool is_plc_entity_locked(const std::string & entity_id) const;
+  nlohmann::json build_plc_status_locked(const std::string & component_id) const;
 
   // Fault-detection signal (threshold / status-bit / enum) -> Fault bridge
   void on_alarm_change(const std::string & entity_id, const ros2_medkit::fault_detection::FaultSignal & signal);
