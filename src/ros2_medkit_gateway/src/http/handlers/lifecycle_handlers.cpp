@@ -27,6 +27,7 @@
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/lifecycle_provider.hpp"
 #include "ros2_medkit_gateway/core/status/lifecycle_state_reader.hpp"
+#include "ros2_medkit_gateway/core/util/utf8_prefix.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
 
 namespace ros2_medkit_gateway {
@@ -41,7 +42,10 @@ namespace {
 ErrorInfo to_error_info(const LifecycleProviderErrorInfo & e) {
   static constexpr size_t kMaxMsg = 512;
   int status = e.http_status < 400 ? 400 : (e.http_status > 599 ? 599 : e.http_status);
-  std::string msg = e.message.size() > kMaxMsg ? e.message.substr(0, kMaxMsg) + "..." : e.message;
+  std::string msg = utf8_prefix(e.message, kMaxMsg);
+  if (e.message.size() > kMaxMsg) {
+    msg += "...";
+  }
 
   switch (e.code) {
     case LifecycleProviderError::AccessDenied:

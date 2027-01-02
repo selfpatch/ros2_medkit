@@ -39,6 +39,7 @@
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/operation_provider.hpp"
 #include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
+#include "ros2_medkit_gateway/core/util/utf8_prefix.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/dto/operations.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
@@ -59,7 +60,10 @@ using json = nlohmann::json;
 ErrorInfo make_plugin_error(int http_status, const std::string & message, json extra_params = {}) {
   static constexpr size_t kMaxMessageLength = 512;
   int status = http_status < 400 ? 400 : (http_status > 599 ? 599 : http_status);
-  std::string msg = message.size() > kMaxMessageLength ? message.substr(0, kMaxMessageLength) + "..." : message;
+  std::string msg = utf8_prefix(message, kMaxMessageLength);
+  if (message.size() > kMaxMessageLength) {
+    msg += "...";
+  }
   return make_error(status, ERR_PLUGIN_ERROR, std::move(msg), std::move(extra_params));
 }
 

@@ -239,6 +239,10 @@ class MockOperationPlugin : public ros2_medkit_gateway::GatewayPlugin, public ro
 
   tl::expected<ros2_medkit_gateway::dto::OperationExecutionResult, ros2_medkit_gateway::OperationProviderErrorInfo>
   execute_operation(const std::string & /*entity_id*/, const std::string & op, const json & /*params*/) override {
+    if (op != kOperationId) {
+      return tl::make_unexpected(ros2_medkit_gateway::OperationProviderErrorInfo{
+          ros2_medkit_gateway::OperationProviderError::OperationNotFound, "Operation not found: " + op, 404});
+    }
     return ros2_medkit_gateway::dto::OperationExecutionResult{json{{"executed", op}}};
   }
 };
@@ -790,6 +794,30 @@ TEST_F(OperationHandlersFixtureTest, ListExecutionsOnAPluginEntityRefusesAnUnkno
   // The plugin decided this, and the same code the plugin read route answers
   // with, so a caller cannot tell the two routes apart by the error alone.
   EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_PLUGIN_ERROR);
+}
+
+// The plugin names the operation it was asked for, so the caller decides where the cut of its message at 512 bytes
+// lands. Cut inside a character, the message is not UTF-8 and the JSON writer refuses it.
+TEST_F(OperationHandlersFixtureTest, LongPluginMessageIsCutAtACharacterBoundary) {
+  const std::string a_ogonek = "\xC4\x85";
+  std::string operation_id;
+  std::string expected;
+  for (int i = 0; i < 400; ++i) {
+    operation_id += a_ogonek;
+    if (i == 244) {  // 21 + 245 * 2 = 511 bytes
+      expected = "Operation not found: " + operation_id + "...";
+    }
+  }
+  auto raw_req = make_request_with_match(std::string("/api/v1/components/") + MockOperationPlugin::kEntityId +
+                                             "/operations/" + operation_id + "/executions",
+                                         R"(/api/v1/components/([^/]+)/operations/([^/]+)/executions)");
+  http::TypedRequest typed(raw_req);
+
+  auto result = handlers_->create_execution(typed, dto::ExecutionCreateRequest{});
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().http_status, 404);
+  EXPECT_EQ(result.error().message, expected);
+  EXPECT_NO_THROW(json(result.error().message).dump());
 }
 
 TEST_F(OperationHandlersFixtureTest, GetExecutionContainsStatusFields) {
