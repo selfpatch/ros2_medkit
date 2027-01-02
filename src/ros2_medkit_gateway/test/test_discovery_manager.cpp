@@ -14,10 +14,15 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <thread>
+#include <unistd.h>
+#include <vector>
 
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
@@ -147,4 +152,145 @@ TEST_F(DiscoveryManagerTest, DiscoverFunctions_CreatedFromNamespaces) {
     }
   }
   EXPECT_TRUE(found_root) << "Should discover 'root' function from namespace grouping";
+}
+
+// =============================================================================
+// Apps declared with a ros_binding
+// =============================================================================
+
+namespace {
+
+// None of these nodes runs, so a bound_fqn can only come from the declaration.
+constexpr const char * kBindingManifest = R"(
+manifest_version: "1.0"
+components:
+  - id: ecu
+    name: ECU
+apps:
+  - id: exact
+    name: Exact namespace
+    is_located_on: ecu
+    ros_binding:
+      node_name: planner
+      namespace: /declared
+  - id: root_ns
+    name: Root namespace
+    is_located_on: ecu
+    ros_binding:
+      node_name: declared_root_node
+      namespace: /
+  - id: wildcard
+    name: Wildcard namespace
+    is_located_on: ecu
+    ros_binding:
+      node_name: planner
+      namespace: "*"
+  - id: default_ns
+    name: No namespace key
+    is_located_on: ecu
+    ros_binding:
+      node_name: mapper
+  - id: by_topic
+    name: Topic namespace only
+    is_located_on: ecu
+    ros_binding:
+      topic_namespace: /declared/topics
+  - id: external_app
+    name: External app with a stray binding
+    is_located_on: ecu
+    external: true
+    ros_binding:
+      node_name: stray
+      namespace: /declared
+  - id: no_binding
+    name: No binding
+    is_located_on: ecu
+)";
+
+}  // namespace
+
+class DeclaredBindingTest : public DiscoveryManagerTest {
+ protected:
+  void SetUp() override {
+    DiscoveryManagerTest::SetUp();
+    char path[] = "/tmp/ros2_medkit_discovery_manager_XXXXXX.yaml";
+    const int fd = mkstemps(path, 5);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    manifest_path_ = path;
+    std::ofstream(manifest_path_) << kBindingManifest;
+  }
+
+  void TearDown() override {
+    if (!manifest_path_.empty()) {
+      std::remove(manifest_path_.c_str());
+    }
+    DiscoveryManagerTest::TearDown();
+  }
+
+  bool initialize(ros2_medkit_gateway::DiscoveryMode mode) {
+    ros2_medkit_gateway::DiscoveryConfig config;
+    config.mode = mode;
+    config.manifest_path = manifest_path_;
+    config.manifest_strict_validation = false;
+    return discovery_manager_->initialize(config);
+  }
+
+  std::optional<std::string> bound_fqn(const std::string & app_id) {
+    const auto app = discovery_manager_->get_app(app_id);
+    if (!app) {
+      ADD_FAILURE() << "App '" << app_id << "' is not served";
+      return std::nullopt;
+    }
+    return app->bound_fqn;
+  }
+
+  std::string manifest_path_;
+};
+
+TEST_F(DeclaredBindingTest, ManifestOnlyBindsAnAppToItsDeclaredNode) {
+  ASSERT_TRUE(initialize(ros2_medkit_gateway::DiscoveryMode::MANIFEST_ONLY));
+
+  EXPECT_EQ(bound_fqn("exact"), "/declared/planner");
+  EXPECT_EQ(bound_fqn("root_ns"), "/declared_root_node");
+}
+
+TEST_F(DeclaredBindingTest, ManifestOnlyLeavesAnAppUnboundWhenNoSingleNodeIsDeclared) {
+  ASSERT_TRUE(initialize(ros2_medkit_gateway::DiscoveryMode::MANIFEST_ONLY));
+
+  for (const char * id : {"wildcard", "default_ns", "by_topic", "external_app", "no_binding"}) {
+    EXPECT_EQ(bound_fqn(id), std::nullopt) << id;
+  }
+}
+
+TEST_F(DeclaredBindingTest, ManifestOnlyServesTheSameBindingOnEveryPath) {
+  ASSERT_TRUE(initialize(ros2_medkit_gateway::DiscoveryMode::MANIFEST_ONLY));
+
+  const auto all = discovery_manager_->discover_apps();
+  const auto on_ecu = discovery_manager_->get_apps_for_component("ecu");
+  ASSERT_EQ(all.size(), 7u);
+  ASSERT_EQ(on_ecu.size(), all.size());
+  for (const auto & app : all) {
+    EXPECT_EQ(app.bound_fqn, bound_fqn(app.id)) << app.id;
+  }
+  for (const auto & app : on_ecu) {
+    EXPECT_EQ(app.bound_fqn, bound_fqn(app.id)) << app.id;
+  }
+}
+
+// The declared node says nothing about whether the node runs.
+TEST_F(DeclaredBindingTest, ManifestOnlyDoesNotReportADeclaredNodeAsOnline) {
+  ASSERT_TRUE(initialize(ros2_medkit_gateway::DiscoveryMode::MANIFEST_ONLY));
+
+  for (const auto & app : discovery_manager_->discover_apps()) {
+    EXPECT_FALSE(app.is_online) << app.id;
+  }
+}
+
+// In hybrid mode bound_fqn means that the linker found the node.
+TEST_F(DeclaredBindingTest, HybridLeavesAnAppUnboundWhileItsNodeIsNotRunning) {
+  ASSERT_TRUE(initialize(ros2_medkit_gateway::DiscoveryMode::HYBRID));
+
+  EXPECT_EQ(bound_fqn("exact"), std::nullopt);
+  EXPECT_EQ(bound_fqn("root_ns"), std::nullopt);
 }
