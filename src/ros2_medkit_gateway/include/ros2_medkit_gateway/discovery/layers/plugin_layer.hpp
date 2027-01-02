@@ -15,13 +15,16 @@
 #pragma once
 
 #include "ros2_medkit_gateway/core/discovery/discovery_layer.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
 #include "ros2_medkit_gateway/core/providers/introspection_provider.hpp"
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/logging.hpp>
 
+#include <cstddef>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 namespace discovery {
@@ -33,7 +36,9 @@ namespace discovery {
  */
 class PluginLayer : public DiscoveryLayer {
  public:
-  PluginLayer(std::string plugin_name, IntrospectionProvider * provider);
+  /// @param max_entities Most entities taken from one introspection (see limit_plugin_entities).
+  PluginLayer(std::string plugin_name, IntrospectionProvider * provider,
+              std::size_t max_entities = kDefaultPluginMaxEntities);
 
   std::string name() const override {
     return name_;
@@ -59,9 +64,13 @@ class PluginLayer : public DiscoveryLayer {
  private:
   std::string name_;
   IntrospectionProvider * provider_;
+  std::size_t max_entities_;
   rclcpp::Logger logger_;
   std::unordered_map<FieldGroup, MergePolicy> policies_;
   std::unordered_map<std::string, nlohmann::json> last_metadata_;
+  // The limits the last discover() found exceeded, as their log lines: one is
+  // logged when it first appears and again only after it has gone away.
+  std::vector<std::string> logged_limits_;
   IntrospectionInput discovery_context_;
 };
 

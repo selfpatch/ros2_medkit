@@ -24,12 +24,14 @@
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/function.hpp"
 #include "ros2_medkit_gateway/core/discovery/service_action_resolver.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
 #include "ros2_medkit_gateway/core/providers/host_info_provider.hpp"
 #include "ros2_medkit_gateway/discovery/manifest/manifest_manager.hpp"
 #include "ros2_medkit_gateway/discovery/merge_pipeline.hpp"
 #include "ros2_medkit_gateway/ros2/providers/ros2_runtime_introspection.hpp"
 #include "ros2_medkit_gateway/ros2_common/graph_node_list.hpp"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -70,6 +72,9 @@ struct DiscoveryConfig {
   /// load / reload and merged into the tree by id. Empty = disabled. See
   /// `ManifestManager::set_inventory_csv_path`.
   std::string inventory_csv_path;
+
+  /// Most entities one plugin introspection may add (see limit_plugin_entities).
+  std::size_t plugin_max_entities{kDefaultPluginMaxEntities};
 
   /**
    * @brief Runtime (heuristic) discovery options

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -46,5 +47,36 @@ std::vector<CrossTypeDuplicate> drop_cross_type_duplicates(NewEntities & entitie
 
 /// The log line for one dropped duplicate of plugin `plugin_name`.
 std::string describe_cross_type_duplicate(const std::string & plugin_name, const CrossTypeDuplicate & duplicate);
+
+/// Default of `discovery.plugin_max_entities`.
+inline constexpr std::size_t kDefaultPluginMaxEntities = 10000;
+
+/// Longest texts kept on an entity a plugin introspected. Lengths are in bytes.
+inline constexpr std::size_t kMaxPluginEntityNameLength = 256;
+inline constexpr std::size_t kMaxPluginEntityDescriptionLength = 4096;
+inline constexpr std::size_t kMaxPluginEntityTags = 100;
+inline constexpr std::size_t kMaxPluginEntityTagLength = 256;
+
+/**
+ * @brief Cut a plugin's introspection down to what the gateway takes from it.
+ *
+ * Over `max_entities`, Areas are kept before Components, Apps and Functions, and
+ * within a type the smallest ids, each after its parent. So a kept entity never
+ * lacks a parent the plugin gave it, and the choice does not depend on the order
+ * the plugin lists them in. An entity with an invalid id takes no place and
+ * stays in `entities` for the caller to reject. Call it after
+ * drop_cross_type_duplicates, so a duplicate takes no place either.
+ *
+ * On every entity, shortens `name`, `description` and `tags` to the limits
+ * above, never inside a UTF-8 character. A text the plugin was given in `input`
+ * and returns unchanged is not its own and stays as it is.
+ *
+ * @param input What the plugin was called with.
+ * @return A log line for each kind of limit exceeded, empty when none was. The
+ * lines carry no counts, so a plugin over a limit gives the same ones on every
+ * refresh and a caller can log each once.
+ */
+std::vector<std::string> limit_plugin_entities(const std::string & plugin_name, NewEntities & entities,
+                                               std::size_t max_entities, const IntrospectionInput & input);
 
 }  // namespace ros2_medkit_gateway

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
@@ -55,6 +56,7 @@
 #include "ros2_medkit_gateway/core/managers/update_manager.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/entity_change_scope.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/resource_sampler.hpp"
@@ -470,6 +472,8 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // event is ever missed (lost wakeup, rclcpp anomaly, etc.).
   int refresh_interval_ms_;
   bool filter_internal_nodes_{true};
+  // Most entities one plugin introspection may add (discovery.plugin_max_entities).
+  std::size_t plugin_max_entities_{kDefaultPluginMaxEntities};
   CorsConfig cors_config_;
   AuthConfig auth_config_;
   RateLimitConfig rate_limit_config_;
@@ -630,10 +634,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // subsequently invokes `refresh_cache()`.
   std::recursive_mutex refresh_mutex_;
 
-  // The cross-type duplicates of plugin introspections the last refresh left
-  // out, as their log lines: one is logged when it first appears and again only
-  // after it has gone away. Guarded by `refresh_mutex_`.
-  std::unordered_set<std::string> logged_plugin_duplicates_;
+  // What the last refresh left out of plugin introspections (the limits
+  // exceeded, the cross-type duplicates), as log lines: one is logged when it
+  // first appears and again only after it has gone away. Guarded by
+  // `refresh_mutex_`.
+  std::unordered_set<std::string> logged_plugin_omissions_;
 
   // Timer for periodic cleanup of old action goals
   rclcpp::TimerBase::SharedPtr cleanup_timer_;

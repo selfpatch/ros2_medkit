@@ -255,6 +255,48 @@ This is useful when running beacon plugins as the sole enrichment source
 When a layer is disabled, its entities are not discovered and its merge
 contributions are skipped. Plugins always run regardless of these flags.
 
+.. _plugin-entity-limits:
+
+Plugin Entity Limits
+^^^^^^^^^^^^^^^^^^^^
+
+The entities one ``IntrospectionProvider`` plugin can add, and the length of their
+texts, are bounded in every discovery mode, so that a faulty plugin cannot flood the
+entity tree. The other fields of an entity and the plugin's ``metadata`` are not.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 15 50
+
+   * - What
+     - Limit
+     - Over the limit
+   * - Entities per plugin
+     - ``10000``
+     - Areas are kept before components, apps and functions, and within a type the
+       smallest ids, each after its parent. Entities with an invalid id do not count.
+       Set with ``discovery.plugin_max_entities``. Valid range: 1-1000000 (values
+       outside this range are clamped with a warning).
+   * - ``name``
+     - 256 bytes
+     - Shortened
+   * - ``description``
+     - 4096 bytes
+     - Shortened
+   * - ``tags``
+     - 100 tags of 256 bytes
+     - Later tags are left out, longer ones shortened
+
+.. code-block:: yaml
+
+   discovery:
+     plugin_max_entities: 10000    # Default: 10000
+
+A text is never cut inside a UTF-8 character. In hybrid mode a plugin is given the
+entities found so far, and a text it returns unchanged from one of them is left as it
+is. The gateway logs a warning when a plugin first exceeds a limit, and again only
+after the plugin was back within it. Only the entity count can be configured.
+
 Manifest Loading
 ^^^^^^^^^^^^^^^^
 

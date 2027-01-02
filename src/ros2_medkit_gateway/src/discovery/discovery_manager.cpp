@@ -505,7 +505,7 @@ void DiscoveryManager::add_plugin_layer(const std::string & plugin_name, Introsp
   // provenance is first-writer-wins, so a plugin can never take `source` away
   // from a manifest entity it also describes. See the note at the manifest
   // add_layer() call above.
-  pipeline_->add_layer(std::make_unique<discovery::PluginLayer>(plugin_name, provider));
+  pipeline_->add_layer(std::make_unique<discovery::PluginLayer>(plugin_name, provider, config_.plugin_max_entities));
   RCLCPP_INFO(node_->get_logger(), "Added plugin layer '%s' to merge pipeline", plugin_name.c_str());
 }
 

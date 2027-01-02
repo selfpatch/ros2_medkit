@@ -16,6 +16,7 @@
 #include "ros2_medkit_gateway/core/discovery/layers/manifest_layer.hpp"
 #include "ros2_medkit_gateway/core/discovery/layers/runtime_layer.hpp"
 #include "ros2_medkit_gateway/core/discovery/merge_types.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
 #include "ros2_medkit_gateway/discovery/layers/plugin_layer.hpp"
 #include "ros2_medkit_gateway/discovery/manifest/runtime_linker.hpp"
 #include "ros2_medkit_gateway/discovery/merge_pipeline.hpp"
@@ -1856,6 +1857,176 @@ TEST(PluginLayerTest, ValidationDropsSpecialCharacterId) {
   auto output = layer.discover();
   ASSERT_EQ(output.apps.size(), 1u);
   EXPECT_EQ(output.apps[0].id, "clean-app_1");
+}
+
+// --- PluginLayer entity limits ---
+
+namespace {
+
+template <typename Entity>
+std::vector<Entity> make_entities(const std::string & prefix, std::size_t count) {
+  std::vector<Entity> entities(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    entities[i].id = prefix + std::to_string(i);
+  }
+  return entities;
+}
+
+}  // namespace
+
+TEST(PluginLayerTest, EntitiesPastTheLimitAreLeftOutParentsFirst) {
+  auto provider = std::make_shared<MockIntrospectionProvider>();
+  provider->result_.new_entities.areas = make_entities<Area>("area_", 2);
+  provider->result_.new_entities.components = make_entities<Component>("comp_", 2);
+  provider->result_.new_entities.apps = make_entities<App>("app_", 3);
+  provider->result_.new_entities.functions = make_entities<Function>("func_", 2);
+
+  PluginLayer layer("test_plugin", provider.get(), 5);
+  auto output = layer.discover();
+  EXPECT_EQ(output.areas.size(), 2u);
+  EXPECT_EQ(output.components.size(), 2u);
+  ASSERT_EQ(output.apps.size(), 1u);
+  EXPECT_EQ(output.apps[0].id, "app_0");
+  EXPECT_TRUE(output.functions.empty());
+}
+
+TEST(PluginLayerTest, OversizedTextsAreShortened) {
+  auto provider = std::make_shared<MockIntrospectionProvider>();
+  Function func;
+  func.id = "func";
+  func.name = std::string(257, 'n');
+  func.description = std::string(4097, 'd');
+  func.tags.assign(101, std::string(257, 't'));
+  provider->result_.new_entities.functions = {func};
+
+  PluginLayer layer("test_plugin", provider.get());
+  auto output = layer.discover();
+  ASSERT_EQ(output.functions.size(), 1u);
+  EXPECT_EQ(output.functions[0].name, std::string(256, 'n'));
+  EXPECT_EQ(output.functions[0].description, std::string(4096, 'd'));
+  ASSERT_EQ(output.functions[0].tags.size(), 100u);
+  EXPECT_EQ(output.functions[0].tags[99], std::string(256, 't'));
+}
+
+TEST(PluginEntityLimitsTest, WithinTheLimitsNothingChanges) {
+  NewEntities entities;
+  entities.areas = make_entities<Area>("area_", 1);
+  entities.components = make_entities<Component>("comp_", 1);
+  entities.apps = make_entities<App>("app_", 1);
+  entities.functions = make_entities<Function>("func_", 1);
+  entities.apps[0].name = std::string(256, 'n');
+  entities.apps[0].description = std::string(4096, 'd');
+  entities.apps[0].tags.assign(100, std::string(256, 't'));
+
+  EXPECT_TRUE(limit_plugin_entities("p", entities, 4, {}).empty());
+  EXPECT_EQ(entities.functions.size(), 1u);
+  EXPECT_EQ(entities.apps[0].name.size(), 256u);
+  EXPECT_EQ(entities.apps[0].description.size(), 4096u);
+  EXPECT_EQ(entities.apps[0].tags.size(), 100u);
+}
+
+TEST(PluginEntityLimitsTest, ACutKeepsUtf8CharactersWhole) {
+  // The limit falls inside a character of two, three and four bytes. A cut
+  // there makes nlohmann::json::dump() throw on the entity.
+  for (const std::string character : {"\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\xA4\x96"}) {
+    NewEntities entities;
+    entities.apps = make_entities<App>("app_", 1);
+    entities.apps[0].name = std::string(255, 'n') + character;
+
+    EXPECT_EQ(limit_plugin_entities("p", entities, 1, {}).size(), 1u);
+    EXPECT_EQ(entities.apps[0].name, std::string(255, 'n'));
+    EXPECT_NO_THROW((void)nlohmann::json(entities.apps[0].name).dump());
+  }
+}
+
+TEST(PluginEntityLimitsTest, TheChoiceDoesNotDependOnTheOrderOfTheList) {
+  // A beacon plugin lists its entities in the order of a hash map.
+  NewEntities entities;
+  entities.apps = make_entities<App>("app_", 4);
+  std::reverse(entities.apps.begin(), entities.apps.end());
+
+  limit_plugin_entities("p", entities, 2, {});
+  ASSERT_EQ(entities.apps.size(), 2u);
+  EXPECT_EQ(entities.apps[0].id, "app_1");
+  EXPECT_EQ(entities.apps[1].id, "app_0");
+}
+
+TEST(PluginEntityLimitsTest, AParentIsKeptBeforeItsChildren) {
+  // GET /components lists no subcomponent, so one kept without its parent is
+  // listed nowhere.
+  NewEntities entities;
+  entities.components = make_entities<Component>("comp_", 3);
+  entities.components[0].parent_component_id = "comp_1";
+  entities.components[1].parent_component_id = "comp_2";
+
+  limit_plugin_entities("p", entities, 2, {});
+  ASSERT_EQ(entities.components.size(), 2u);
+  EXPECT_EQ(entities.components[0].id, "comp_1");
+  EXPECT_EQ(entities.components[1].id, "comp_2");
+}
+
+TEST(PluginEntityLimitsTest, ParentsInACycleAreCutLikeOthers) {
+  NewEntities entities;
+  entities.areas = make_entities<Area>("area_", 3);
+  entities.areas[0].parent_area_id = "area_1";
+  entities.areas[1].parent_area_id = "area_0";
+  entities.areas[2].parent_area_id = "area_2";
+
+  limit_plugin_entities("p", entities, 2, {});
+  ASSERT_EQ(entities.areas.size(), 2u);
+  EXPECT_EQ(entities.areas[0].id, "area_0");
+  EXPECT_EQ(entities.areas[1].id, "area_1");
+}
+
+TEST(PluginLayerTest, EntitiesThatAreNotServedTakeNoPlaceInTheLimit) {
+  auto provider = std::make_shared<MockIntrospectionProvider>();
+  provider->result_.new_entities.components = make_entities<Component>("shared_", 1);
+  // Two invalid ids, one id the component holds, one app to serve.
+  provider->result_.new_entities.apps = make_entities<App>("app_", 4);
+  provider->result_.new_entities.apps[0].id = "bad/id";
+  provider->result_.new_entities.apps[1].id = "";
+  provider->result_.new_entities.apps[2].id = "shared_0";
+
+  PluginLayer layer("test_plugin", provider.get(), 2);
+  auto output = layer.discover();
+  EXPECT_EQ(output.components.size(), 1u);
+  ASSERT_EQ(output.apps.size(), 1u);
+  EXPECT_EQ(output.apps[0].id, "app_3");
+}
+
+TEST(PluginLayerTest, TextsCopiedFromTheContextAreNotCut) {
+  // Shortening them would merge a cut copy into the manifest's entity.
+  Function given;
+  given.id = "func";
+  given.name = std::string(300, 'n');
+  given.description = std::string(5000, 'd');
+  given.tags = {std::string(300, 't')};
+  IntrospectionInput context;
+  context.functions = {given};
+
+  auto provider = std::make_shared<MockIntrospectionProvider>();
+  provider->result_.new_entities.functions = {given};
+  provider->result_.new_entities.functions[0].tags.push_back(std::string(300, 'u'));
+  PluginLayer layer("test_plugin", provider.get());
+  layer.set_discovery_context(context);
+
+  auto output = layer.discover();
+  ASSERT_EQ(output.functions.size(), 1u);
+  EXPECT_EQ(output.functions[0].name, given.name);
+  EXPECT_EQ(output.functions[0].description, given.description);
+  EXPECT_EQ(output.functions[0].tags, (std::vector<std::string>{given.tags[0], std::string(256, 'u')}));
+}
+
+TEST(PluginEntityLimitsTest, EachKindOfLimitIsReportedInOneLine) {
+  NewEntities entities;
+  entities.apps = make_entities<App>("app_", 5);
+  for (auto & app : entities.apps) {
+    app.name = std::string(300, 'n');
+  }
+  auto lines = limit_plugin_entities("p", entities, 3, {});
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_NE(lines[0].find("more than 3 entities"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[1].find("name"), std::string::npos) << lines[1];
 }
 
 TEST(PluginLayerTest, ValidationKeepsAllValidEntities) {

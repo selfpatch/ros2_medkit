@@ -37,6 +37,9 @@
 #include <string>
 
 #include "ros2_medkit_gateway/core/plugins/entity_change_scope.hpp"
+#include "ros2_medkit_gateway/core/plugins/gateway_plugin.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
+#include "ros2_medkit_gateway/core/providers/introspection_provider.hpp"
 #include "ros2_medkit_gateway/discovery/discovery_manager.hpp"
 #include "ros2_medkit_gateway/discovery/manifest/manifest_manager.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -143,7 +146,75 @@ class NotifyIntegrationTest : public ::testing::Test {
   }
 };
 
+/// Introspects three apps, the first with an oversized name.
+class ThreeAppsPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_medkit_gateway::IntrospectionProvider {
+ public:
+  std::string name() const override {
+    return "three_apps";
+  }
+  void configure(const nlohmann::json & /*config*/) override {
+  }
+  ros2_medkit_gateway::IntrospectionResult
+  introspect(const ros2_medkit_gateway::IntrospectionInput & /*input*/) override {
+    ros2_medkit_gateway::IntrospectionResult result;
+    for (const auto * id : {"plugin_app_1", "plugin_app_2", "plugin_app_3"}) {
+      ros2_medkit_gateway::App app;
+      app.id = id;
+      app.name = id;
+      app.source = "plugin";
+      result.new_entities.apps.push_back(app);
+    }
+    result.new_entities.apps[0].name = std::string(300, 'n');
+    return result;
+  }
+};
+
+std::size_t count_of(const std::string & text, const std::string & part) {
+  std::size_t count = 0;
+  for (auto pos = text.find(part); pos != std::string::npos; pos = text.find(part, pos + part.size())) {
+    ++count;
+  }
+  return count;
+}
+
 }  // namespace
+
+// A plugin's entities reach the served tree through the merge pipeline in
+// hybrid mode and are added by the refresh itself in the others.
+TEST_F(NotifyIntegrationTest, PluginEntityLimitsHoldInEveryDiscoveryMode) {
+  for (const std::string mode : {"hybrid", "manifest_only", "runtime_only"}) {
+    SCOPED_TRACE(mode);
+    node.reset();
+    rclcpp::NodeOptions opts;
+    opts.parameter_overrides({
+        {"discovery.mode", mode},
+        {"discovery.manifest_path", manifest_path.string()},
+        {"discovery.plugin_max_entities", 2},
+        {"server.host", std::string("127.0.0.1")},
+        {"server.port", 0},
+    });
+    node = std::make_shared<ros2_medkit_gateway::GatewayNode>(opts);
+    auto plugin = std::make_unique<ThreeAppsPlugin>();
+    auto * provider = plugin.get();
+    node->get_plugin_manager()->add_plugin(std::move(plugin));
+    // What start-up does for the plugins it loads (no-op outside hybrid mode).
+    node->get_discovery_manager()->add_plugin_layer("three_apps", provider);
+
+    testing::internal::CaptureStderr();
+    node->handle_entity_change_notification(ros2_medkit_gateway::EntityChangeScope::full_refresh());
+    node->handle_entity_change_notification(ros2_medkit_gateway::EntityChangeScope::full_refresh());
+    const auto logs = testing::internal::GetCapturedStderr();
+
+    const auto & cache = node->get_thread_safe_cache();
+    const auto first = cache.get_app("plugin_app_1");
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->name, std::string(256, 'n'));
+    EXPECT_TRUE(cache.get_app("plugin_app_2").has_value());
+    EXPECT_FALSE(cache.get_app("plugin_app_3").has_value());
+    EXPECT_EQ(count_of(logs, "introspects more than 2 entities"), 1u) << logs;
+    EXPECT_EQ(count_of(logs, "introspects entities with an oversized name"), 1u) << logs;
+  }
+}
 
 TEST_F(NotifyIntegrationTest, FragmentAddedAfterStartupBecomesVisibleOnNotify) {
   ASSERT_FALSE(manifest_has_app("lateApp"));
