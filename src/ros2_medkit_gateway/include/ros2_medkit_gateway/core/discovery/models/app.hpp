@@ -99,8 +99,8 @@ struct App {
 
   /// Get effective FQN: bound_fqn if available, otherwise derived from ros_binding.
   /// Returns empty string if neither is available. Used by handlers and samplers
-  /// to resolve the ROS node FQN in manifest_only mode where runtime linking
-  /// doesn't set bound_fqn.
+  /// to resolve the ROS node FQN of an app that no node is linked to, such as a
+  /// hybrid mode app whose node is down.
   /// @note namespace_pattern must be empty or an exact namespace path (e.g. "/perception").
   /// Glob patterns like "**" or "prefix*" are not supported and will produce empty FQN.
   std::string effective_fqn() const {
