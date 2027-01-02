@@ -127,11 +127,65 @@ std::string DiagnosticBridgeNode::source_id_for(const diagnostic_msgs::msg::Diag
   return fqn;
 }
 
+void DiagnosticBridgeNode::remember_failed_code(const diagnostic_msgs::msg::DiagnosticStatus & status,
+                                                const std::string & fault_code) {
+  if (keyvalue_codes_.empty()) {
+    return;
+  }
+
+  auto known = failed_codes_.end();
+  for (auto it = failed_codes_.begin(); it != failed_codes_.end(); ++it) {
+    if (it->hardware_id == status.hardware_id && it->name == status.name) {
+      it->failing = it->fault_code == fault_code;
+      if (it->failing) {
+        known = it;
+      }
+    }
+  }
+  if (known != failed_codes_.end()) {
+    failed_codes_.splice(failed_codes_.end(), failed_codes_, known);
+    return;
+  }
+
+  failed_codes_.push_back(FailedCode{status.hardware_id, status.name, fault_code, true});
+  if (failed_codes_.size() > kMaxFailedCodes) {
+    RCLCPP_WARN_ONCE(get_logger(), "%zu fault codes remembered; an OK no longer passes the least recently reported",
+                     kMaxFailedCodes);
+    failed_codes_.pop_front();
+  }
+}
+
+std::vector<std::string> DiagnosticBridgeNode::codes_to_pass(const diagnostic_msgs::msg::DiagnosticStatus & status,
+                                                             const std::string & fault_code) {
+  std::vector<std::string> codes;
+  if (!fault_code.empty()) {
+    codes.push_back(fault_code);
+  }
+
+  // The codes stay remembered: the reporter and the FaultManager can need several PASSED events to heal.
+  for (auto & entry : failed_codes_) {
+    if (entry.hardware_id != status.hardware_id || entry.name != status.name) {
+      continue;
+    }
+    entry.failing = false;
+    const bool still_reported =
+        std::any_of(failed_codes_.begin(), failed_codes_.end(), [&entry](const FailedCode & other) {
+          return other.failing && other.fault_code == entry.fault_code;
+        });
+    if (entry.fault_code != fault_code && !still_reported) {
+      codes.push_back(entry.fault_code);
+    }
+  }
+  return codes;
+}
+
 void DiagnosticBridgeNode::process_diagnostic(const diagnostic_msgs::msg::DiagnosticStatus & status) {
   const std::string fault_code = map_to_fault_code(status);
+  const bool is_ok = is_ok_level(status.level);
+  const std::vector<std::string> passed_codes = is_ok ? codes_to_pass(status, fault_code) : std::vector<std::string>();
 
-  // Skip if no mapping and auto-generate disabled
-  if (fault_code.empty()) {
+  // Skip if no mapping and auto-generate disabled, unless an OK still has earlier codes to pass
+  if (fault_code.empty() && passed_codes.empty()) {
     return;
   }
 
@@ -141,14 +195,17 @@ void DiagnosticBridgeNode::process_diagnostic(const diagnostic_msgs::msg::Diagno
     return;
   }
 
-  if (is_ok_level(status.level)) {
+  if (is_ok) {
     // OK status -> send PASSED event for healing
-    reporter->report_passed(fault_code);
-    RCLCPP_DEBUG(get_logger(), "Diagnostic OK: %s -> PASSED for %s", status.name.c_str(), fault_code.c_str());
+    for (const auto & code : passed_codes) {
+      reporter->report_passed(code);
+      RCLCPP_DEBUG(get_logger(), "Diagnostic OK: %s -> PASSED for %s", status.name.c_str(), code.c_str());
+    }
   } else {
     // WARN, ERROR, STALE -> send FAILED event
     auto severity = map_to_severity(status.level);
     // severity is guaranteed to have value here (not OK level)
+    remember_failed_code(status, fault_code);
     reporter->report(fault_code, *severity, status.message);
     RCLCPP_DEBUG(get_logger(), "Diagnostic %s: %s -> fault %s (severity=%d)", status.name.c_str(),
                  status.message.c_str(), fault_code.c_str(), *severity);

@@ -112,6 +112,11 @@ fault_manager:
 When a diagnostic transitions from ERROR/STALE to OK, the bridge sends a PASSED event,
 allowing the fault to heal in FaultManager.
 
+With `keyvalue_codes`, the OK does not have to carry the code: it also passes every code that the
+same diagnostic (`hardware_id` and `name`) reported before. A code that another diagnostic still
+reports is left out until that one recovers. The bridge remembers up to 1024 of these codes, in
+memory, so an OK that arrives after a restart passes only the code it maps to.
+
 ## Building
 
 ```bash

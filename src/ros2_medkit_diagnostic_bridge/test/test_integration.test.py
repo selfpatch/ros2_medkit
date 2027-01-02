@@ -18,7 +18,7 @@
 import time
 import unittest
 
-from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from launch import LaunchDescription
 import launch_ros.actions
 import launch_testing.actions
@@ -56,6 +56,7 @@ def generate_test_description():
             'diagnostics_topic': '/diagnostics',
             'auto_generate_codes': True,
             'use_hardware_id_as_source_id': True,
+            'keyvalue_codes': ['fault_code'],
         }],
         # Give the node room to flush coverage data at shutdown before SIGKILL.
         sigterm_timeout='30',
@@ -138,7 +139,8 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         result = future.result()
         return result.faults if result is not None else []
 
-    def publish_diagnostic(self, name, level, message='Test message', hardware_id='test_hw'):
+    def publish_diagnostic(self, name, level, message='Test message', hardware_id='test_hw',
+                           values=None):
         """Publish a single diagnostic message."""
         msg = DiagnosticArray()
         msg.header.stamp = self.node.get_clock().now().to_msg()
@@ -147,11 +149,13 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
             name=name,
             message=message,
             hardware_id=hardware_id,
+            values=[KeyValue(key=key, value=value) for key, value in (values or {}).items()],
         )]
         self.diag_pub.publish(msg)
 
     def publish_until(self, name, level, expected_code, *, predicate=None,
-                      message='Test message', hardware_id='test_hw', statuses=None, timeout=25.0):
+                      message='Test message', hardware_id='test_hw', values=None, statuses=None,
+                      timeout=25.0):
         """
         Republish a diagnostic until a matching fault satisfies *predicate*.
 
@@ -173,7 +177,7 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
-            self.publish_diagnostic(name, level, message, hardware_id)
+            self.publish_diagnostic(name, level, message, hardware_id, values)
             fault = next(
                 (f for f in self.list_faults(statuses=statuses)
                  if f.fault_code == expected_code),
@@ -282,6 +286,21 @@ class TestDiagnosticBridgeIntegration(unittest.TestCase):
         )
 
         self.assertIn('/diagnostic_bridge', fault.reporting_sources)
+
+    def test_08_ok_without_code_key_heals_keyvalue_code(self):
+        """Test that an OK without the code key heals the codes its diagnostic reported."""
+        for code in ('E42', 'E43'):
+            self.publish_until(
+                'keyed_motor', DiagnosticStatus.ERROR, code,
+                values={'fault_code': code},
+            )
+
+        for code in ('E42', 'E43'):
+            self.publish_until(
+                'keyed_motor', DiagnosticStatus.OK, code,
+                predicate=lambda f: f.status == Fault.STATUS_HEALED,
+                statuses=[Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED],
+            )
 
 
 @launch_testing.post_shutdown_test()

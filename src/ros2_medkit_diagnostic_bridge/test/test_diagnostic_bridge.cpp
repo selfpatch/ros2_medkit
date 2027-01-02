@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+#include <vector>
+
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
 #include "ros2_medkit_diagnostic_bridge/diagnostic_bridge_node.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
@@ -236,6 +239,70 @@ TEST_F(DiagnosticBridgeTest, MapToFaultCode_NameToCodeOverride_PrecedesKeyValueC
 
   // Custom mapping has highest precedence even when keyvalue code is present.
   EXPECT_EQ(node->map_to_fault_code(diagnostic_status("/motor", 1, "", {{"code", "FROM_ATTRIBUTE"}})), "OVERRIDE_CODE");
+}
+
+TEST_F(DiagnosticBridgeTest, CodesToPass_OkWithoutKeyPassesCodesItsDiagnosticReported) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  const auto ok = diagnostic_status("/motor", DiagStatus::OK);
+  node->remember_failed_code(ok, "E42");
+  node->remember_failed_code(ok, "E43");
+
+  const std::vector<std::string> expected{"MOTOR", "E42", "E43"};
+  EXPECT_EQ(node->codes_to_pass(ok, "MOTOR"), expected);
+  // Healing can take several PASSED events, so the next OK passes them again.
+  EXPECT_EQ(node->codes_to_pass(ok, "MOTOR"), expected);
+  // No code of its own: auto-generate disabled, or a key with an empty value.
+  EXPECT_EQ(node->codes_to_pass(ok, ""), (std::vector<std::string>{"E42", "E43"}));
+  // An OK that carries the code passes it once.
+  EXPECT_EQ(node->codes_to_pass(ok, "E42"), (std::vector<std::string>{"E42", "E43"}));
+}
+
+TEST_F(DiagnosticBridgeTest, CodesToPass_OkOfAnotherHardwareIdPassesOnlyItsOwnCode) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  auto left = diagnostic_status("/motor");
+  left.hardware_id = "left";
+  auto right = diagnostic_status("/motor");
+  right.hardware_id = "right";
+  node->remember_failed_code(left, "E42");
+
+  EXPECT_EQ(node->codes_to_pass(right, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+  EXPECT_EQ(node->codes_to_pass(left, "MOTOR"), (std::vector<std::string>{"MOTOR", "E42"}));
+}
+
+TEST_F(DiagnosticBridgeTest, CodesToPass_CodeStillReportedByAnotherDiagnosticIsLeftOut) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  auto left = diagnostic_status("/left");
+  left.hardware_id = "/left_node";
+  auto right = diagnostic_status("/right");
+  right.hardware_id = "/right_node";
+  node->remember_failed_code(left, "E42");
+  node->remember_failed_code(right, "E42");
+
+  EXPECT_EQ(node->codes_to_pass(left, "LEFT"), (std::vector<std::string>{"LEFT"}));
+  // The right one now fails with another code, so nobody reports E42 any more.
+  node->remember_failed_code(right, "E43");
+  EXPECT_EQ(node->codes_to_pass(left, "LEFT"), (std::vector<std::string>{"LEFT", "E42"}));
+}
+
+TEST_F(DiagnosticBridgeTest, CodesToPass_RememberedCodesAreBounded) {
+  auto node = make_node_with_keyvalue_codes({"code"});
+  const auto status = diagnostic_status("/motor");
+  for (size_t i = 0; i <= DiagnosticBridgeNode::kMaxFailedCodes; ++i) {
+    node->remember_failed_code(status, "E" + std::to_string(i));
+  }
+
+  const auto codes = node->codes_to_pass(status, "");
+  ASSERT_EQ(codes.size(), DiagnosticBridgeNode::kMaxFailedCodes);
+  EXPECT_EQ(codes.front(), "E1");
+}
+
+TEST_F(DiagnosticBridgeTest, CodesToPass_WithoutKeyValueCodesPassesOnlyTheMappedCode) {
+  auto node = std::make_shared<DiagnosticBridgeNode>();
+  const auto status = diagnostic_status("/motor");
+  node->remember_failed_code(status, "E42");
+
+  EXPECT_EQ(node->codes_to_pass(status, "MOTOR"), (std::vector<std::string>{"MOTOR"}));
+  EXPECT_TRUE(node->codes_to_pass(status, "").empty());
 }
 
 int main(int argc, char ** argv) {
