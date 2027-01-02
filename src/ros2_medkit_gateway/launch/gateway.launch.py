@@ -179,6 +179,10 @@ def generate_launch_description():
         'config_file', default_value=default_config,
         description='Path to YAML config file to override gateway parameters. Default config '
                     'is the ros2_medkit_gateway/config/gateway_params.yaml.')
+    declare_result_fetch_workers_arg = DeclareLaunchArgument(
+        'result_fetch_workers', default_value='',
+        description='Workers fetching action results as goals finish '
+                    '(operations.result_fetch_workers); empty leaves the config file in charge')
 
     declare_host_arg = DeclareLaunchArgument(
         'server_host', default_value='127.0.0.1',
@@ -227,6 +231,15 @@ def generate_launch_description():
             [default_config, LaunchConfiguration('config_file').perform(context)],
             graph_provider_path,
             gateway_fqn(context.launch_configurations.get('ros_namespace'))))
+        # Empty leaves the config_file in charge; a value overrides it.
+        result_fetch_workers = LaunchConfiguration('result_fetch_workers').perform(context)
+        if result_fetch_workers.strip():
+            try:
+                param_overrides['operations.result_fetch_workers'] = int(result_fetch_workers)
+            except ValueError:
+                raise RuntimeError(
+                    'result_fetch_workers must be an integer, '
+                    f'got {result_fetch_workers!r}') from None
         # Empty leaves the config_file in charge; true and false both override it.
         allow_remote = LaunchConfiguration('allow_unauthenticated_remote').perform(context)
         if allow_remote.strip().lower() in ('true', 'false'):
@@ -261,6 +274,7 @@ def generate_launch_description():
         declare_host_arg,
         declare_allow_remote_arg,
         declare_port_arg,
+        declare_result_fetch_workers_arg,
         declare_refresh_arg,
         declare_cors_arg,
         OpaqueFunction(function=_launch_setup),

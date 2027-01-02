@@ -44,14 +44,32 @@ constexpr int kStuckGoalAgeMultiplier = 2;
 
 OperationManager::OperationManager(std::shared_ptr<ServiceTransport> service_transport,
                                    std::shared_ptr<ActionTransport> action_transport, ServiceActionResolver * resolver,
-                                   int service_call_timeout_sec, LogSink log_sink)
+                                   int service_call_timeout_sec, LogSink log_sink, std::size_t result_fetch_workers)
   : service_transport_(std::move(service_transport))
   , action_transport_(std::move(action_transport))
   , resolver_(resolver)
   // notifier_ defaults to nullptr (initialized in-class)
   , log_sink_(std::move(log_sink))
   , rng_(std::random_device{}())
-  , service_call_timeout_sec_(service_call_timeout_sec) {
+  , service_call_timeout_sec_(service_call_timeout_sec)
+  , result_fetch_workers_(std::clamp<std::size_t>(result_fetch_workers, 1, 16)) {
+  // Start the eager result-fetch pool. A worker blocks in GetResult for up
+  // to service_call_timeout_sec_ on a dead server, so the pool is what keeps
+  // one hung server from queueing every other goal's fetch past the roughly
+  // 10 s the server retains a finished goal's result.
+  try {
+    result_fetch_threads_.reserve(result_fetch_workers_);
+    for (std::size_t i = 0; i < result_fetch_workers_; ++i) {
+      result_fetch_threads_.emplace_back([this]() {
+        result_fetch_worker_loop();
+      });
+    }
+  } catch (...) {
+    // A partially constructed manager gets no destructor call, so join the
+    // workers that did start before letting the exception out.
+    stop_result_fetch_workers();
+    throw;
+  }
 }
 
 OperationManager::~OperationManager() {
@@ -59,6 +77,11 @@ OperationManager::~OperationManager() {
 }
 
 void OperationManager::shutdown() {
+  // Join the result-fetch workers while the transport and the tracked goals
+  // they write into are still alive. Queued fetches are dropped; one already
+  // in flight finishes, bounded by service_call_timeout_sec_.
+  stop_result_fetch_workers();
+
   // Drop status subscriptions through the transport so the transport can
   // tear down its underlying ROS state safely (idempotent on the transport
   // side too).
@@ -380,7 +403,11 @@ ActionGetResultResult OperationManager::get_action_result(const std::string & ac
   result = action_transport_->get_result(action_path, action_type, goal_id,
                                          std::chrono::duration<double>(service_call_timeout_sec_));
 
-  if (result.success) {
+  // An UNKNOWN answer means the server no longer knows the goal (its result
+  // retention already expired, or it restarted). Caching it would present an
+  // empty result as the goal's outcome and block every later retry, so it is
+  // reported to the caller but never latched into the tracked goal.
+  if (result.success && result.status != ActionGoalStatus::UNKNOWN) {
     update_goal_status(goal_id, result.status);
     std::lock_guard<std::mutex> lock(goals_mutex_);
     auto it = tracked_goals_.find(goal_id);
@@ -393,33 +420,139 @@ ActionGetResultResult OperationManager::get_action_result(const std::string & ac
 }
 
 std::optional<ActionGoalInfo> OperationManager::fetch_goal_result_if_needed(const std::string & goal_id) {
+  return fetch_goal_result_impl(goal_id, /*wait_for_in_flight=*/true);
+}
+
+std::optional<ActionGoalInfo> OperationManager::fetch_goal_result_impl(const std::string & goal_id,
+                                                                       bool wait_for_in_flight) {
   std::string action_path;
   std::string action_type;
   {
+    std::unique_lock<std::mutex> lock(goals_mutex_);
+    bool waited = false;
+    while (true) {
+      auto it = tracked_goals_.find(goal_id);
+      if (it == tracked_goals_.end()) {
+        return std::nullopt;
+      }
+      if (!is_terminal_status(it->second.status) || it->second.result_fetched || !action_transport_) {
+        return it->second;
+      }
+      auto claim = result_fetch_in_progress_.find(goal_id);
+      if (claim == result_fetch_in_progress_.end()) {
+        result_fetch_in_progress_.emplace(goal_id, ++result_fetch_generation_);
+        action_path = it->second.action_path;
+        action_type = it->second.action_type;
+        break;
+      }
+      // Another thread (an eager worker, or a concurrent reader) is already
+      // fetching this goal. A reader waits for that RPC instead of issuing a
+      // duplicate or answering with stale feedback; a worker skips, so its
+      // pool slot stays free for other goals. The wait covers one RPC: if it
+      // failed, the reader claims the retry itself, and if a third thread
+      // claimed it first, the reader answers with what is tracked rather
+      // than queueing behind another timeout.
+      if (!wait_for_in_flight || waited) {
+        return it->second;
+      }
+      waited = true;
+      const auto in_flight_generation = claim->second;
+      result_fetch_cv_.wait(lock, [this, &goal_id, in_flight_generation]() {
+        auto current = result_fetch_in_progress_.find(goal_id);
+        return current == result_fetch_in_progress_.end() || current->second != in_flight_generation;
+      });
+    }
+  }
+
+  ActionGetResultResult res;
+  try {
+    res = get_action_result(action_path, action_type, goal_id);
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(goals_mutex_);
+      result_fetch_in_progress_.erase(goal_id);
+    }
+    result_fetch_cv_.notify_all();
+    throw;
+  }
+
+  std::optional<ActionGoalInfo> updated;
+  {
     std::lock_guard<std::mutex> lock(goals_mutex_);
+    result_fetch_in_progress_.erase(goal_id);
     auto it = tracked_goals_.find(goal_id);
-    if (it == tracked_goals_.end()) {
-      return std::nullopt;
+    if (it != tracked_goals_.end()) {
+      // Only a known terminal answer latches. A failed RPC (dead or
+      // unreachable server) and an UNKNOWN answer both leave result_fetched
+      // false, so the next reader retries instead of being served the
+      // failure forever.
+      if (res.success && res.status != ActionGoalStatus::UNKNOWN) {
+        it->second.result = std::move(res.result);
+        it->second.result_fetched = true;
+      }
+      updated = it->second;
     }
-    if (!is_terminal_status(it->second.status) || it->second.result_fetched || !action_transport_) {
-      return it->second;
+  }
+  result_fetch_cv_.notify_all();
+  return updated;
+}
+
+void OperationManager::enqueue_result_fetch(const std::string & goal_id) {
+  {
+    std::lock_guard<std::mutex> lock(result_fetch_mutex_);
+    if (result_fetch_stopping_ || result_fetch_queued_.count(goal_id) > 0) {
+      return;
     }
-    action_path = it->second.action_path;
-    action_type = it->second.action_type;
+    result_fetch_queued_.insert(goal_id);
+    result_fetch_queue_.push_back(goal_id);
   }
+  result_fetch_queue_cv_.notify_one();
+}
 
-  auto res = get_action_result(action_path, action_type, goal_id);
+void OperationManager::result_fetch_worker_loop() {
+  while (true) {
+    std::string goal_id;
+    {
+      std::unique_lock<std::mutex> lock(result_fetch_mutex_);
+      result_fetch_queue_cv_.wait(lock, [this]() {
+        return result_fetch_stopping_ || !result_fetch_queue_.empty();
+      });
+      if (result_fetch_stopping_) {
+        return;
+      }
+      goal_id = result_fetch_queue_.front();
+      result_fetch_queue_.pop_front();
+    }
+    try {
+      fetch_goal_result_impl(goal_id, /*wait_for_in_flight=*/false);
+    } catch (...) {
+      // A throwing transport must not kill the worker; the goal stays
+      // unfetched and a later reader retries through the same path.
+    }
+    {
+      std::lock_guard<std::mutex> lock(result_fetch_mutex_);
+      result_fetch_queued_.erase(goal_id);
+    }
+  }
+}
 
-  std::lock_guard<std::mutex> lock(goals_mutex_);
-  auto it = tracked_goals_.find(goal_id);
-  if (it == tracked_goals_.end()) {
-    return std::nullopt;
+void OperationManager::stop_result_fetch_workers() {
+  {
+    std::lock_guard<std::mutex> lock(result_fetch_mutex_);
+    result_fetch_stopping_ = true;
+    // Queued fetches are dropped: shutdown is already tearing the gateway
+    // down, and each queued RPC could otherwise pin the join below for a
+    // full service_call_timeout_sec_.
+    result_fetch_queue_.clear();
+    result_fetch_queued_.clear();
   }
-  it->second.result_fetched = true;
-  if (res.success) {
-    it->second.result = std::move(res.result);
+  result_fetch_queue_cv_.notify_all();
+  for (auto & worker : result_fetch_threads_) {
+    if (worker.joinable()) {
+      worker.join();
+    }
   }
-  return it->second;
+  result_fetch_threads_.clear();
 }
 
 std::optional<ActionGoalInfo> OperationManager::get_tracked_goal(const std::string & goal_id) const {
@@ -697,6 +830,16 @@ void OperationManager::on_status_callback(const std::string & action_path, const
       entity_id = it->second.entity_id;
       entity_type = it->second.entity_type;
     }
+  }
+
+  // Fetch the result now, on a worker, rather than when a client first GETs
+  // the execution: action servers drop a finished goal's result after a
+  // short retention (about 10 s for rcl), so a late first GET would find
+  // only UNKNOWN. Enqueueing is all the status callback does; blocking here
+  // would pin the status callback group and, with one executor thread, the
+  // thread that must dispatch the GetResult response.
+  if (match && changed && is_terminal_status(status)) {
+    enqueue_result_fetch(goal_id);
   }
 
   if (match && changed && notifier_ != nullptr) {

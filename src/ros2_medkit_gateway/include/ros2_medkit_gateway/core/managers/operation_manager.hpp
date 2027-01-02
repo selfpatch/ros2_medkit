@@ -16,6 +16,8 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -25,8 +27,10 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/discovery/service_action_resolver.hpp"
@@ -70,11 +74,14 @@ class OperationManager {
    *                 the component-name resolution paths.
    * @param service_call_timeout_sec Timeout in seconds applied to every service / action call.
    * @param log_sink Optional sink for internal diagnostics. Pass nullptr to silence
-   *                 stuck-goal eviction warnings (default).
+   * stuck-goal eviction warnings (default).
+   * @param result_fetch_workers Worker threads that fetch an action result as
+   * soon as the status stream reports a terminal state, before the server
+   * drops it. Clamped to [1, 16].
    */
   OperationManager(std::shared_ptr<ServiceTransport> service_transport,
                    std::shared_ptr<ActionTransport> action_transport, ServiceActionResolver * resolver,
-                   int service_call_timeout_sec = 10, LogSink log_sink = nullptr);
+                   int service_call_timeout_sec = 10, LogSink log_sink = nullptr, std::size_t result_fetch_workers = 4);
 
   ~OperationManager();
 
@@ -83,9 +90,10 @@ class OperationManager {
   OperationManager(OperationManager &&) = delete;
   OperationManager & operator=(OperationManager &&) = delete;
 
-  /// Idempotent teardown. Clears tracked goals and unsubscribes from
-  /// status topics. Subsequent calls are no-ops. Transport teardown is
-  /// owned by the transport destructors.
+  /// Idempotent teardown. Stops and joins the result-fetch workers first,
+  /// then clears tracked goals and unsubscribes from status topics.
+  /// Subsequent calls are no-ops. Transport teardown is owned by the
+  /// transport destructors.
   void shutdown();
 
   /// Set optional notifier for broadcasting operation status changes to trigger subsystem.
@@ -148,9 +156,12 @@ class OperationManager {
   ActionGetResultResult get_action_result(const std::string & action_path, const std::string & action_type,
                                           const std::string & goal_id);
 
-  /// Fetch and cache the action result once when a tracked goal is terminal
-  /// and has not yet been fetched. Returns the updated ActionGoalInfo (or
-  /// nullopt if the goal is unknown or evicted while fetching).
+  /// Fetch and cache the action result when a tracked goal is terminal and
+  /// has not yet been fetched. If an eager worker is already fetching this
+  /// goal, waits for that RPC instead of duplicating it or answering with
+  /// stale feedback. A failed RPC and an UNKNOWN answer are not latched, so
+  /// the next call retries. Returns the updated ActionGoalInfo (or nullopt
+  /// if the goal is unknown or evicted while fetching).
   std::optional<ActionGoalInfo> fetch_goal_result_if_needed(const std::string & goal_id);
 
   /// Get tracked goal info by goal_id.
@@ -224,6 +235,11 @@ class OperationManager {
     return service_call_timeout_sec_;
   }
 
+  /// Resolved result-fetch worker count, after clamping to [1, 16].
+  std::size_t result_fetch_workers() const {
+    return result_fetch_workers_;
+  }
+
   /// Test-only helper: inject a fully-formed ActionGoalInfo directly into the
   /// tracking map. Used by unit tests to exercise paths (e.g. stuck-goal
   /// eviction) without driving real action server traffic. Not part of the
@@ -260,6 +276,24 @@ class OperationManager {
   /// into the tracking map while the goal is non-terminal.
   void on_feedback_callback(const std::string & action_path, const std::string & goal_id, const json & feedback);
 
+  /// Queue an eager result fetch for a goal that just reached a terminal
+  /// state. Deduplicated against queued and running fetches, and dropped
+  /// once shutdown has begun. Never blocks the caller on the RPC itself.
+  void enqueue_result_fetch(const std::string & goal_id);
+
+  /// Worker loop for the eager result-fetch pool.
+  void result_fetch_worker_loop();
+
+  /// Stop accepting eager fetches, drop queued ones, and join the workers.
+  /// A fetch already in flight finishes first, bounded by
+  /// service_call_timeout_sec_. Idempotent.
+  void stop_result_fetch_workers();
+
+  /// Shared fetch path. With wait_for_in_flight, a caller that finds the
+  /// goal already being fetched waits for that RPC and retries itself if it
+  /// failed; without it, the caller skips so a worker slot stays free.
+  std::optional<ActionGoalInfo> fetch_goal_result_impl(const std::string & goal_id, bool wait_for_in_flight);
+
   /// Forward an internal diagnostic to the injected log_sink (if any).
   void emit_log(int level, std::string_view msg) const {
     if (log_sink_) {
@@ -280,9 +314,35 @@ class OperationManager {
   /// Service / action call timeout in seconds.
   int service_call_timeout_sec_;
 
+  /// Eager result-fetch pool. Joined in shutdown() before tracked goals are
+  /// cleared, so a worker never outlives the manager or its transport.
+  std::size_t result_fetch_workers_;
+  std::vector<std::thread> result_fetch_threads_;
+
   /// Map of goal_id -> ActionGoalInfo for tracking active goals.
   mutable std::mutex goals_mutex_;
   std::map<std::string, ActionGoalInfo> tracked_goals_;
+
+  /// Goal ids with a GetResult RPC in flight, claimed under goals_mutex_ so
+  /// an eager worker and an HTTP reader never fetch the same goal at once.
+  /// The generation distinguishes successive claims of one goal, so a reader
+  /// waiting on one RPC wakes when that RPC lands even if a retry has
+  /// already claimed the goal again. result_fetch_cv_ is waited on with
+  /// goals_mutex_.
+  std::map<std::string, std::uint64_t> result_fetch_in_progress_;
+  std::uint64_t result_fetch_generation_{0};
+  std::condition_variable result_fetch_cv_;
+
+  /// Eager-fetch queue, guarded by result_fetch_mutex_. That mutex is never
+  /// held while goals_mutex_ is taken: enqueue is called after the status
+  /// callback releases it, and workers release it before fetching.
+  /// result_fetch_queued_ deduplicates queued and running fetches, so the
+  /// queue is bounded by the number of tracked goals.
+  std::mutex result_fetch_mutex_;
+  std::condition_variable result_fetch_queue_cv_;
+  std::deque<std::string> result_fetch_queue_;
+  std::set<std::string> result_fetch_queued_;
+  bool result_fetch_stopping_{false};
 
   /// Set of action paths the manager has asked the transport to subscribe to.
   /// Used so cleanup_old_goals can issue a single unsubscribe per path.
