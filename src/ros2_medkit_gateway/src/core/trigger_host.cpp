@@ -126,15 +126,20 @@ TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityC
 
 std::string resolve_trigger_topic(const ThreadSafeEntityCache & cache, const std::string & entity_id,
                                   const std::string & entity_type, const std::string & resource_path) {
-  // "//x" is the separator slash followed by the item "/x", whose topic path is "/x".
-  const std::string path = resource_path.rfind("//", 0) == 0 ? resource_path.substr(1) : resource_path;
+  if (resource_path.empty()) {
+    return "";
+  }
+  // "//x" is the separator slash followed by the item "/x", the full topic name from the data list.
+  // Match only that exact topic so a trigger waits for it instead of binding to another with the same suffix.
+  const bool exact_only = resource_path.rfind("//", 0) == 0;
+  const std::string path = exact_only ? resource_path.substr(1) : resource_path;
   std::string by_suffix;
   for (const auto & topic : data_of(cache, entity_id, entity_type).topics) {
     // The topic GET reads for the item wins wherever it is in the list.
     if (topic.name == path) {
       return topic.name;
     }
-    if (by_suffix.empty() && topic.name.size() > path.size() &&
+    if (!exact_only && by_suffix.empty() && topic.name.size() > path.size() &&
         topic.name.compare(topic.name.size() - path.size(), path.size(), path) == 0) {
       by_suffix = topic.name;
     }

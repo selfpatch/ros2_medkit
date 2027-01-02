@@ -85,9 +85,11 @@ void register_builtin_conditions(ConditionRegistry & conditions);
 TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityCache & cache);
 
 /// The topic of the entity of `entity_type` ("apps", "components", "areas", "functions") and `entity_id` a data
-/// trigger on `resource_path` binds to: the one whose name equals the path, otherwise the first one whose name ends
-/// with it. Empty when there is none. Ids are unique per type only, so the entity is looked up by both. `resource_path`
-/// starts with the separator slash, and the item after it may carry its own leading slash, as in GET.
+/// trigger on `resource_path` binds to, or "" when there is none. Ids are unique per type only, so the entity is
+/// looked up by both. `resource_path` starts with the separator slash, and the item after it may carry its own leading
+/// slash ("//..."), as in GET: when it does, only the topic with that exact full name matches (no suffix fallback), so
+/// a trigger on a full topic name waits for that topic instead of binding to another with the same suffix. Without a
+/// leading slash on the item, an exact match wins and the first topic whose name ends with the path is used otherwise.
 std::string resolve_trigger_topic(const ThreadSafeEntityCache & cache, const std::string & entity_id,
                                   const std::string & entity_type, const std::string & resource_path);
 
