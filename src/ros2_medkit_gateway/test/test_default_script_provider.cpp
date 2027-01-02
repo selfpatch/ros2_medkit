@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -147,6 +148,34 @@ class DefaultScriptProviderTest : public ::testing::Test {
     entry.format = format;
     entry.timeout_sec = timeout_sec;
     return entry;
+  }
+
+  /// Runs a script that writes exactly `output`: to stdout and exits with 0, or to stderr and exits with 1.
+  std::optional<ExecutionInfo> run_script_writing(const std::string & output, bool to_stderr) {
+    auto output_file = test_dir_ / "output.bin";
+    {
+      std::ofstream f(output_file, std::ios::binary);
+      f << output;
+    }
+    auto script = test_dir_ / "write_output.sh";
+    {
+      std::ofstream f(script);
+      f << "#!/bin/sh\ncat '" << output_file.string() << "'" << (to_stderr ? " >&2\nexit 1\n" : "\n");
+    }
+
+    ScriptEntryConfig entry;
+    entry.id = "write_output";
+    entry.name = "Write Output";
+    entry.path = script.string();
+    entry.format = "sh";
+    entry.timeout_sec = 30;
+    DefaultScriptProvider provider(make_config({entry}));
+
+    auto start = provider.start_execution("comp1", "write_output", ExecutionRequest{"now", std::nullopt, std::nullopt});
+    if (!start.has_value()) {
+      return std::nullopt;
+    }
+    return wait_for_completion(provider, "comp1", "write_output", start->id);
   }
 
   std::filesystem::path test_dir_;
@@ -1214,6 +1243,86 @@ TEST_F(DefaultScriptProviderTest, StdinSizeLimitExceeded) {
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code, ScriptBackendError::InvalidInput);
   EXPECT_NE(result.error().message.find("stdin size"), std::string::npos);
+}
+
+// --- Script output as JSON text ---
+
+// The JSON writer refuses text that is not UTF-8, so an execution whose output was cut inside a
+// character could not be read. Each character is tried after 0 to 3 ASCII bytes, so the limit lands
+// on every byte of it and also exactly between two.
+TEST_F(DefaultScriptProviderTest, FailureMessageCutAtACharacterBoundary) {
+  constexpr size_t kLimit = 500;
+  for (const std::string character : {"\xC4\x85", "\xE2\x82\xAC", "\xF0\x9F\xA4\x96"}) {
+    for (size_t lead = 0; lead < 4; ++lead) {
+      SCOPED_TRACE(std::to_string(character.size()) + "-byte character after " + std::to_string(lead) + " bytes");
+      std::string output(lead, 'a');
+      std::string expected = output;
+      while (output.size() < kLimit + 100) {
+        output += character;
+        if (output.size() <= kLimit) {
+          expected = output;
+        }
+      }
+
+      auto final_state = run_script_writing(output, true);
+      ASSERT_TRUE(final_state.has_value());
+      ASSERT_TRUE(final_state->error.has_value());
+      EXPECT_EQ(final_state->error->at("message").get<std::string>(), expected);
+      EXPECT_NO_THROW(final_state->error->dump());
+    }
+  }
+}
+
+TEST_F(DefaultScriptProviderTest, AsciiFailureMessageCutAtTheLimit) {
+  for (const size_t size : {499u, 500u, 501u}) {
+    auto final_state = run_script_writing(std::string(size, 'a'), true);
+    ASSERT_TRUE(final_state.has_value());
+    ASSERT_TRUE(final_state->error.has_value());
+    EXPECT_EQ(final_state->error->at("message").get<std::string>().size(), std::min<size_t>(size, 500));
+  }
+}
+
+TEST_F(DefaultScriptProviderTest, StdoutOverTheCapCutAtACharacterBoundary) {
+  constexpr size_t kLimit = 1024 * 1024;
+  const std::string robot = "\xF0\x9F\xA4\x96";
+  for (size_t lead = 0; lead < 4; ++lead) {
+    SCOPED_TRACE(std::to_string(lead) + " bytes before the character at the cap");
+    const std::string before(kLimit - robot.size() + lead, 'a');
+
+    auto final_state = run_script_writing(before + robot + "b", false);
+    ASSERT_TRUE(final_state.has_value());
+    EXPECT_EQ(final_state->status, "completed");
+    ASSERT_TRUE(final_state->output_parameters.has_value());
+    // EXPECT_TRUE and not EXPECT_EQ: a failure would print both megabytes.
+    const auto text = final_state->output_parameters->at("stdout").get<std::string>();
+    EXPECT_TRUE(text == (lead == 0 ? before + robot : before)) << "got " << text.size() << " bytes";
+    EXPECT_NO_THROW(final_state->output_parameters->dump());
+  }
+}
+
+TEST_F(DefaultScriptProviderTest, OutputThatIsNotUtf8IsReplaced) {
+  const std::string replacement = "\xEF\xBF\xBD";  // U+FFFD
+
+  auto completed = run_script_writing("caf\xE9 ok\n", false);  // Latin-1
+  ASSERT_TRUE(completed.has_value());
+  ASSERT_TRUE(completed->output_parameters.has_value());
+  EXPECT_EQ(completed->output_parameters->at("stdout").get<std::string>(), "caf" + replacement + " ok\n");
+  EXPECT_NO_THROW(completed->output_parameters->dump());
+
+  auto failed = run_script_writing("caf\xE9 failed\n", true);
+  ASSERT_TRUE(failed.has_value());
+  ASSERT_TRUE(failed->error.has_value());
+  EXPECT_EQ(failed->error->at("message").get<std::string>(), "caf" + replacement + " failed\n");
+  EXPECT_NO_THROW(failed->error->dump());
+}
+
+// Every byte continues a character and none starts one, so there is no character start to go back to.
+TEST_F(DefaultScriptProviderTest, CutOfOutputWithNoCharacterStartKeepsTheMessage) {
+  auto final_state = run_script_writing(std::string(600, '\x80'), true);
+  ASSERT_TRUE(final_state.has_value());
+  ASSERT_TRUE(final_state->error.has_value());
+  EXPECT_GE(final_state->error->at("message").get<std::string>().size(), 497u);
+  EXPECT_NO_THROW(final_state->error->dump());
 }
 
 }  // namespace

@@ -14,6 +14,7 @@
 
 #include "ros2_medkit_gateway/core/default_script_provider.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/util/utf8_prefix.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -613,6 +614,9 @@ DefaultScriptProvider::start_execution(const std::string & entity_id, const std:
     // Read stdout and stderr until EOF
     constexpr int buf_size = 4096;
     constexpr size_t kMaxOutputSize = 1024 * 1024;  // 1 MB
+    // One byte more is kept, to see whether the cap splits a character.
+    constexpr size_t kMaxKeptSize = kMaxOutputSize + 1;
+    constexpr size_t kMaxErrorMessageSize = 500;
     char buf[buf_size];
     bool stdout_open = true;
     bool stderr_open = true;
@@ -651,8 +655,8 @@ DefaultScriptProvider::start_execution(const std::string & entity_id, const std:
       if (stdout_open && FD_ISSET(stdout_fd, &read_fds)) {
         auto n = read(stdout_fd, buf, sizeof(buf));
         if (n > 0) {
-          if (state_ptr->stdout_data.size() < kMaxOutputSize) {
-            auto to_append = std::min(static_cast<size_t>(n), kMaxOutputSize - state_ptr->stdout_data.size());
+          if (state_ptr->stdout_data.size() < kMaxKeptSize) {
+            auto to_append = std::min(static_cast<size_t>(n), kMaxKeptSize - state_ptr->stdout_data.size());
             state_ptr->stdout_data.append(buf, to_append);
           }
         } else if (n == 0) {
@@ -666,8 +670,8 @@ DefaultScriptProvider::start_execution(const std::string & entity_id, const std:
       if (stderr_open && FD_ISSET(stderr_fd, &read_fds)) {
         auto n = read(stderr_fd, buf, sizeof(buf));
         if (n > 0) {
-          if (state_ptr->stderr_data.size() < kMaxOutputSize) {
-            auto to_append = std::min(static_cast<size_t>(n), kMaxOutputSize - state_ptr->stderr_data.size());
+          if (state_ptr->stderr_data.size() < kMaxKeptSize) {
+            auto to_append = std::min(static_cast<size_t>(n), kMaxKeptSize - state_ptr->stderr_data.size());
             state_ptr->stderr_data.append(buf, to_append);
           }
         } else if (n == 0) {
@@ -704,15 +708,16 @@ DefaultScriptProvider::start_execution(const std::string & entity_id, const std:
             try {
               state_ptr->output_parameters = nlohmann::json::parse(state_ptr->stdout_data);
             } catch (const std::exception &) {
-              // Not JSON - store as raw string
-              state_ptr->output_parameters = nlohmann::json{{"stdout", state_ptr->stdout_data}};
+              // Not JSON - store as text
+              state_ptr->output_parameters =
+                  nlohmann::json{{"stdout", utf8_prefix(state_ptr->stdout_data, kMaxOutputSize)}};
             }
           }
         } else {
           state_ptr->status = "failed";
           std::string err_msg = state_ptr->stderr_data.empty()
                                     ? "Script exited with code " + std::to_string(state_ptr->exit_code)
-                                    : state_ptr->stderr_data.substr(0, 500);
+                                    : utf8_prefix(state_ptr->stderr_data, kMaxErrorMessageSize);
           state_ptr->error = nlohmann::json{{"message", err_msg}, {"exit_code", state_ptr->exit_code}};
         }
       } else if (WIFSIGNALED(wstatus)) {

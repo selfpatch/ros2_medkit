@@ -757,6 +757,27 @@ TEST_F(LifecycleHandlersWithProviderTest, TransitionEntityNotFoundReturns404) {
   EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_ENTITY_NOT_FOUND);
 }
 
+// A provider message longer than 512 bytes is cut between two characters: the JSON writer refuses half of one.
+TEST_F(LifecycleHandlersWithProviderTest, LongProviderMessageIsCutAtACharacterBoundary) {
+  const std::string a_ogonek = "\xC4\x85";
+  std::string message = "p";
+  std::string expected;
+  for (int i = 0; i < 400; ++i) {
+    message += a_ogonek;
+    if (i == 254) {  // 1 + 255 * 2 = 511 bytes
+      expected = message + "...";
+    }
+  }
+  mock_->get_status_error = LifecycleProviderErrorInfo{LifecycleProviderError::TransportError, message, 503};
+  auto raw = make_request_with_match("/api/v1/apps/plugin_app/status", R"(/api/v1/apps/([^/]+)/status)");
+  http::TypedRequest req(raw);
+
+  auto result = handlers_->handle_get_status(req);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().message, expected);
+  EXPECT_NO_THROW(json(result.error().message).dump());
+}
+
 // GET with a provider returning a status outside {ready, notReady} -> 500 (contract guard).
 TEST_F(LifecycleHandlersWithProviderTest, GetStatusProviderInvalidStatusReturns500) {
   mock_->status_response.status = "running";  // not a valid SOVD lifecycle status

@@ -123,6 +123,10 @@ class RecordingFaultPlugin : public GatewayPlugin, public FaultProvider {
   }
 
   tl::expected<FaultListResult, FaultProviderErrorInfo> list_faults(const std::string & /*entity_id*/) override {
+    if (!list_error.empty()) {
+      return tl::make_unexpected(
+          FaultProviderErrorInfo{ros2_medkit_gateway::FaultProviderError::TransportError, list_error, 503});
+    }
     return FaultListResult{json{{"items", listed_items_}}};
   }
   tl::expected<FaultDetailResult, FaultProviderErrorInfo> get_fault(const std::string & /*entity_id*/,
@@ -148,6 +152,8 @@ class RecordingFaultPlugin : public GatewayPlugin, public FaultProvider {
 
   std::vector<ClearCall> clears;
   json listed_items_ = json::array();
+  /// When set, list_faults fails with this message.
+  std::string list_error;
   /// Set by a test in which any clear reaching the provider is itself the defect.
   bool fail_if_called = false;
 };
@@ -1309,6 +1315,31 @@ TEST_F(PluginClearOwnerTest, BulkClearWithAStatusClearsOnlyTheProvidersItemsOfTh
   ASSERT_TRUE(result.has_value()) << result.error().message;
   ASSERT_EQ(plugin->clears.size(), 1u);
   EXPECT_EQ(plugin->clears[0].fault_code, "OWN_CONFIRMED");
+}
+
+// A plugin message longer than 512 bytes is cut between two characters: the JSON writer refuses half of one.
+TEST_F(PluginClearOwnerTest, LongPluginMessageIsCutAtACharacterBoundary) {
+  auto * plugin = seed_topology();
+  const std::string a_ogonek = "\xC4\x85";
+  std::string message = "p";
+  std::string expected;
+  for (int i = 0; i < 400; ++i) {
+    message += a_ogonek;
+    if (i == 254) {  // 1 + 255 * 2 = 511 bytes
+      expected = message + "...";
+    }
+  }
+  plugin->list_error = message;
+
+  RoutedRequest req(std::string("/api/v1/components/") + kComponent + "/faults", R"(/api/v1/components/([^/]+)/faults)",
+                    "GET");
+  ASSERT_TRUE(req.matched());
+  auto result = handlers_->list_faults(ros2_medkit_gateway::http::TypedRequest(req.raw()));
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().http_status, 503);
+  EXPECT_EQ(result.error().message, expected);
+  EXPECT_NO_THROW(json(result.error().message).dump());
 }
 
 int main(int argc, char ** argv) {

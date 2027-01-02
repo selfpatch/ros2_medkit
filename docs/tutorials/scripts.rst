@@ -138,7 +138,8 @@ selects the appropriate interpreter:
 
 Scripts are executed as subprocesses with their own process group. The gateway
 captures both stdout and stderr and includes them in the execution result along
-with the exit code.
+with the exit code. Output is returned as UTF-8 text: bytes that are not UTF-8 are
+replaced with U+FFFD.
 
 Manifest-Defined Scripts
 ------------------------

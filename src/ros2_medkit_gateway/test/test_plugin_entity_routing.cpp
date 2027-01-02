@@ -16,7 +16,10 @@
 
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
+#include "ros2_medkit_gateway/core/data/data_item_reader.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
@@ -638,7 +641,7 @@ class MockErrorPlugin : public GatewayPlugin, public DataProvider, public FaultP
   }
   tl::expected<dto::DataValue, DataProviderErrorInfo> read_data(const std::string & /*entity_id*/,
                                                                 const std::string & /*resource*/) override {
-    return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::ResourceNotFound, "no such resource", 404});
+    return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::ResourceNotFound, read_error, 404});
   }
   tl::expected<dto::DataWriteResult, DataProviderErrorInfo>
   write_data(const std::string & /*entity_id*/, const std::string & /*resource*/, const json & /*payload*/) override {
@@ -656,6 +659,8 @@ class MockErrorPlugin : public GatewayPlugin, public DataProvider, public FaultP
                                                                           const std::string & /*code*/) override {
     return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::Internal, "cannot clear", 409});
   }
+
+  std::string read_error = "no such resource";
 };
 
 TEST(PluginEntityRouting, DataProviderErrorPropagation) {
@@ -673,6 +678,41 @@ TEST(PluginEntityRouting, DataProviderErrorPropagation) {
   EXPECT_EQ(result.error().http_status, 503);
   EXPECT_EQ(result.error().message, "backend unavailable");
   EXPECT_EQ(result.error().code, DataProviderError::TransportError);
+}
+
+// The JSON writer refuses text that is not UTF-8, so a plugin message is cut between two characters, and a byte
+// that is not UTF-8 is replaced.
+TEST(PluginEntityRouting, DataProviderErrorMessageIsServedAsUtf8) {
+  const std::string a_ogonek = "\xC4\x85";
+  std::string split = "p";
+  std::string split_expected;
+  for (int i = 0; i < 400; ++i) {
+    split += a_ogonek;
+    if (i == 254) {  // 1 + 255 * 2 = 511 bytes
+      split_expected = split + "...";
+    }
+  }
+  const std::pair<std::string, std::string> cases[] = {
+      {split, split_expected},
+      {std::string(512, 'a'), std::string(512, 'a')},
+      {std::string(513, 'a'), std::string(512, 'a') + "..."},
+      {"caf\xE9", "caf\xEF\xBF\xBD"},  // Latin-1
+      {"", ""},
+  };
+  for (const auto & [message, expected] : cases) {
+    SCOPED_TRACE(std::to_string(message.size()) + " bytes");
+    PluginManager mgr;
+    auto plugin = std::make_unique<MockErrorPlugin>();
+    plugin->read_error = message;
+    mgr.add_plugin(std::move(plugin));
+    mgr.register_entity_ownership("error_plugin", {{SovdEntityType::COMPONENT, "bad_ecu"}});
+
+    auto result = read_plugin_data_item(&mgr, SovdEntityType::COMPONENT, "bad_ecu", "speed");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().http_status, 404);
+    EXPECT_EQ(result.error().message, expected);
+    EXPECT_NO_THROW(nlohmann::json(result.error().message).dump());
+  }
 }
 
 TEST(PluginEntityRouting, FaultProviderErrorPropagation) {
