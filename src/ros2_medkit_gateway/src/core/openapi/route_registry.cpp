@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/http/byte_ranges.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/http/detail/forward_response_scope.hpp"
@@ -963,7 +964,8 @@ void RouteRegistry::turn_off_resources(const ResourceSwitches & switches) {
   }
 }
 
-void RouteRegistry::register_all(httplib::Server & server, const std::string & api_prefix) const {
+void RouteRegistry::register_all(httplib::Server & server, const std::string & api_prefix,
+                                 AuthManager * auth_manager) const {
   for (const auto & route : routes_) {
     std::string full_path = api_prefix + route.regex_path_;
 #ifdef MEDKIT_STATUS_RECORDER
@@ -992,6 +994,15 @@ void RouteRegistry::register_all(httplib::Server & server, const std::string & a
       server.Patch(full_path, handler);
     } else if (route.method_ == "delete") {
       server.Delete(full_path, handler);
+    } else {
+      continue;
+    }
+    if (auth_manager) {
+      auto method = route.method_;
+      for (auto & c : method) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+      }
+      auth_manager->add_core_route_pattern(method, full_path);
     }
   }
 }

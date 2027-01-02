@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_types.hpp"
 
@@ -47,6 +48,7 @@ class GatewayPlugin {
     std::string method;   ///< HTTP method ("GET", "POST", "PUT", "DELETE")
     std::string pattern;  ///< Regex pattern relative to api_prefix
     std::function<void(const PluginRequest &, PluginResponse &)> handler;
+    UserRole required_role{UserRole::ADMIN};  ///< Minimum role when the gateway requires authentication
   };
 
   virtual ~GatewayPlugin() = default;
@@ -85,7 +87,7 @@ class GatewayPlugin {
    * routes on the HTTP server, wrapping PluginRequest/PluginResponse around
    * the underlying library types.
    *
-   * @return Routes to register (method, pattern, handler)
+   * @return Routes to register (method, pattern, handler, optional minimum role)
    */
   virtual std::vector<PluginRoute> get_routes() {
     return {};

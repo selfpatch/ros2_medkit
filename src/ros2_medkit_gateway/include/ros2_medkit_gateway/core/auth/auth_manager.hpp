@@ -20,9 +20,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <string>
 #include <tl/expected.hpp>
 #include <unordered_map>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
@@ -141,6 +143,15 @@ class AuthManager {
    * @param permissions Entries to add, keyed by role
    */
   void add_route_permissions(const RoutePermissions & permissions);
+
+  /// Record the actual regexes of routes mounted before plugins. A plugin
+  /// declaration may never change the permission of an earlier core route.
+  /// Both registration methods are called before the server starts.
+  void add_core_route_pattern(const std::string & method, const std::string & pattern);
+
+  /// Record a mounted plugin route in HTTP dispatch order. Unlike the core
+  /// permission glob table, this must use the exact regex the router uses.
+  void add_plugin_route_pattern(const std::string & method, const std::string & pattern, UserRole required_role);
 
   /**
    * @brief Check if authentication is required for a request
@@ -317,6 +328,17 @@ class AuthManager {
   // add_route_permissions() before the server starts listening. Empty until
   // then, and an empty set authorizes nothing - see add_route_permissions().
   RoutePermissions permissions_;
+
+  struct RoutePattern {
+    std::string method;
+    std::regex path;
+  };
+  struct PluginRoutePattern {
+    RoutePattern route;
+    UserRole required_role;
+  };
+  std::vector<RoutePattern> core_route_patterns_;
+  std::vector<PluginRoutePattern> plugin_route_patterns_;
 
   // Auth requirement policy (created from config)
   std::unique_ptr<IAuthRequirementPolicy> auth_policy_;

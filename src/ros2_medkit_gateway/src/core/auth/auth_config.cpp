@@ -31,12 +31,9 @@ const RoutePermissions & AuthConfig::residual_route_permissions() {
   // is left is the residual: the paths served by something the registry never
   // sees, which is every route mounted straight onto the cpp-httplib server.
   //
-  // ADMIN's four wildcards are that residual, and they are also the reason a
-  // plugin-served operation publishes `admin` as its role: `*` stops at a
-  // segment boundary, so no weaker role's entry reaches
-  // `/api/v1/functions/<id>/x-medkit-graph`, and only `GET:/api/v1/**` does.
-  // Widening this to a weaker role would hand that role every plugin route the
-  // deployment happens to load, sight unseen.
+  // ADMIN's four wildcards are that residual. Plugin route roles are checked
+  // separately against their mounted regexes; widening these entries to a
+  // weaker role would grant access to unrelated paths.
   //
   // @verifies REQ_INTEROP_086
   static const RoutePermissions permissions = {{UserRole::ADMIN,
