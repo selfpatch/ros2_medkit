@@ -1,0 +1,67 @@
+<?xml version="1.0"?>
+<robot name="inspection_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:property name="meshes" value="file:///assets/meshes"/>
+
+  <xacro:macro name="fixed" params="name xyz rpy:='0 0 0' parent:=base_link">
+    <link name="${name}"/>
+    <joint name="${name}_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${name}"/>
+      <origin xyz="${xyz}" rpy="${rpy}"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="wheel" params="name x y">
+    <link name="${name}_wheel">
+      <visual><geometry><mesh filename="${meshes}/wheel.glb"/></geometry></visual>
+    </link>
+    <joint name="${name}" type="continuous">
+      <parent link="base_link"/>
+      <child link="${name}_wheel"/>
+      <origin xyz="${x} ${y} 0.18"/>
+      <axis xyz="0 1 0"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="wheel_interfaces" params="name">
+    <joint name="${name}">
+      <command_interface name="velocity"/>
+      <state_interface name="position"/>
+      <state_interface name="velocity"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="controller_interfaces" params="name">
+    <gpio name="${name}">
+      <state_interface name="current"/>
+      <state_interface name="voltage"/>
+      <state_interface name="temperature"/>
+      <state_interface name="last_command"/>
+    </gpio>
+  </xacro:macro>
+
+  <!-- base_link is on the ground, in the middle of the four wheels. -->
+  <link name="base_link">
+    <visual><geometry><mesh filename="${meshes}/body.glb"/></geometry></visual>
+  </link>
+  <xacro:wheel name="left_front" x="0.33" y="0.33"/>
+  <xacro:wheel name="left_rear" x="-0.33" y="0.33"/>
+  <xacro:wheel name="right_front" x="0.33" y="-0.33"/>
+  <xacro:wheel name="right_rear" x="-0.33" y="-0.33"/>
+  <xacro:fixed name="lidar" xyz="0.27 0 0.52"/>
+  <xacro:fixed name="gnss" xyz="-0.38 0.14 0.62"/>
+  <xacro:fixed name="front_camera" xyz="0.51 0 0.30"/>
+  <xacro:fixed name="front_camera_optical" parent="front_camera" xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
+
+  <ros2_control name="drive" type="system">
+    <hardware>
+      <plugin>offmission_drive/DriveSystem</plugin>
+    </hardware>
+    <xacro:wheel_interfaces name="left_front"/>
+    <xacro:wheel_interfaces name="left_rear"/>
+    <xacro:wheel_interfaces name="right_front"/>
+    <xacro:wheel_interfaces name="right_rear"/>
+    <xacro:controller_interfaces name="left_motor_controller"/>
+    <xacro:controller_interfaces name="right_motor_controller"/>
+  </ros2_control>
+</robot>

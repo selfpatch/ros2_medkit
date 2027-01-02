@@ -1,0 +1,44 @@
+controller_manager:
+  ros__parameters:
+    # The same as the simulator, its clock moves every 4 ms.
+    update_rate: 250
+    use_sim_time: true
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    wheels:
+      type: diff_drive_controller/DiffDriveController
+    motor_status:
+      type: gpio_controllers/GpioCommandController
+
+joint_state_broadcaster:
+  ros__parameters:
+    update_rate: 50
+
+wheels:
+  ros__parameters:
+    left_wheel_names: [left_front, left_rear]
+    right_wheel_names: [right_front, right_rear]
+    wheel_separation: 0.66
+    wheel_radius: 0.18
+    odom_frame_id: odom
+    base_frame_id: base_link
+    publish_rate: 50.0
+    cmd_vel_timeout: 0.5
+    pose_covariance_diagonal: [0.01, 0.01, 0.1, 0.1, 0.1, 0.05]
+    twist_covariance_diagonal: [0.0004, 0.0004, 0.1, 0.1, 0.1, 0.01]
+    linear.x.max_velocity: 0.8
+    linear.x.max_acceleration: 0.4
+    linear.x.max_deceleration: -0.8
+    angular.z.max_velocity: 0.8
+    angular.z.max_acceleration: 1.0
+
+# What the two motor controllers measure, on /motor_status/gpio_states.
+motor_status:
+  ros__parameters:
+    update_rate: 50
+    gpios: [left_motor_controller, right_motor_controller]
+    state_interfaces:
+      left_motor_controller:
+        interfaces: [current, voltage, temperature, last_command]
+      right_motor_controller:
+        interfaces: [current, voltage, temperature, last_command]

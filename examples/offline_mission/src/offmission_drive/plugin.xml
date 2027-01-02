@@ -1,0 +1,5 @@
+<library path="offmission_drive">
+  <class name="offmission_drive/DriveSystem" type="offmission_drive::DriveSystem" base_class_type="hardware_interface::SystemInterface">
+    <description>Two motor controllers that drive the wheels of the simulated robot.</description>
+  </class>
+</library>

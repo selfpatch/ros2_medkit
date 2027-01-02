@@ -1,0 +1,75 @@
+# Copyright 2026 ahmedsleem109
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A solar farm in Gazebo and one inspection robot.
+#
+#   docker compose up --build                                       without a window
+#   ./window.sh                                                     with a window (X11)
+#   docker compose exec robot /entrypoint.sh ros2 run offmission_robot drive_row
+#
+# DETAIL         low (default) runs at real speed without a graphics card, high needs one
+# ROS_DOMAIN_ID  default 17
+
+name: offline-mission
+
+x-image: &image
+  image: ros2-medkit-offline-mission:local
+  init: true
+
+# Gazebo programs only find each other inside of one partition. The default is the host name.
+x-partition: &partition
+  GZ_PARTITION: farm
+
+services:
+  sim:
+    <<: *image
+    build: .
+    command: /sim/start_sim.sh
+    environment:
+      <<: *partition
+      DETAIL: ${DETAIL:-low}
+    healthcheck:
+      test: /entrypoint.sh gz topic -l | grep -qx /clock
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  robot:
+    <<: *image
+    command: ros2 launch offmission_robot base.launch.py
+    environment:
+      <<: *partition
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-17}
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+    shm_size: 512m
+    stop_signal: SIGINT
+    depends_on:
+      sim:
+        condition: service_healthy
+
+  window:
+    <<: *image
+    profiles: [window]
+    command: /sim/window.sh
+    environment:
+      <<: *partition
+      DISPLAY:
+      XAUTHORITY: /tmp/xcookie
+      QT_X11_NO_MITSHM: 1
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ${XCOOKIE:-/dev/null}:/tmp/xcookie:ro
+    depends_on:
+      sim:
+        condition: service_healthy
