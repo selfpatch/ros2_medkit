@@ -16,6 +16,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -327,6 +328,8 @@ void SovdServiceInterface::handle_list_entity_faults(
 void SovdServiceInterface::handle_get_entity_data(
     const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Request> & request,
     const std::shared_ptr<ros2_medkit_msgs::srv::GetEntityData::Response> & response) {
+  response->success = false;
+  response->data_json = "{}";
   if (shutdown_requested_.load()) {
     response->success = false;
     response->error_message = "Plugin shutting down";
@@ -341,11 +344,59 @@ void SovdServiceInterface::handle_get_entity_data(
       return;
     }
 
-    // Stub: PluginContext does not expose live topic data yet.
-    // Tracked in https://github.com/selfpatch/ros2_medkit/issues/351
-    response->data_json = "{}";
-    response->success = false;
-    response->error_message = "GetEntityData not yet implemented - use HTTP REST API for topic data";
+    auto available = context_->get_entity_data(entity->type, request->entity_id);
+    if (!available) {
+      response->error_message = available.error().message;
+      return;
+    }
+
+    // Only sample topics belonging to the addressed entity, even when keys
+    // are supplied explicitly. Deduplicate keys before touching the provider.
+    std::vector<std::string> topics;
+    const std::unordered_set<std::string> allowed(available->begin(), available->end());
+    std::unordered_set<std::string> seen;
+    const auto & requested = request->data_keys.empty() ? *available : request->data_keys;
+    for (const auto & topic : requested) {
+      if (allowed.count(topic) == 0u) {
+        response->error_message = "Topic not found for entity: " + topic;
+        return;
+      }
+      if (seen.insert(topic).second) {
+        topics.push_back(topic);
+      }
+    }
+    if (topics.empty()) {
+      response->success = true;
+      return;
+    }
+
+    auto samples = context_->sample_topics(topics);
+    if (shutdown_requested_.load()) {
+      response->error_message = "Plugin shutting down";
+      return;
+    }
+    if (!samples) {
+      response->error_message = samples.error().message;
+      return;
+    }
+
+    auto data = nlohmann::json::object();
+    for (size_t idx = 0; idx < topics.size(); ++idx) {
+      if (idx >= samples->size() || (*samples)[idx].topic_name != topics[idx] || (*samples)[idx].error_code ||
+          !(*samples)[idx].has_data || !(*samples)[idx].data) {
+        if (!response->error_message.empty()) {
+          response->error_message += "; ";
+        }
+        response->error_message += "No data for topic: " + topics[idx];
+        if (idx < samples->size() && (*samples)[idx].error_message) {
+          response->error_message += " (" + *(*samples)[idx].error_message + ")";
+        }
+        continue;
+      }
+      data[topics[idx]] = *(*samples)[idx].data;
+    }
+    response->data_json = data.dump();
+    response->success = response->error_message.empty();
   } catch (const std::exception & e) {
     response->success = false;
     response->error_message = std::string("Internal error: ") + e.what();

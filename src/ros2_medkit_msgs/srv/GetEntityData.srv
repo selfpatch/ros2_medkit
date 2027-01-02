@@ -30,5 +30,6 @@ string[] data_keys
 bool success
 string error_message
 
+# A failed request may contain partial results if some topics could not be sampled.
 # JSON-encoded data: {"topic_name": {"field": value, ...}, ...}
 string data_json

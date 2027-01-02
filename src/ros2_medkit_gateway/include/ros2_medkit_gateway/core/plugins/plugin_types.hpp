@@ -89,6 +89,9 @@ namespace ros2_medkit_gateway {
 ///       plugin hosted without a PluginManager can wire its own. Both are
 ///       non-virtual and change no layout.
 ///
+/// - v9: PluginContext exposes typed entity topic lookup and parallel topic
+///       sampling. Default methods preserve source compatibility; rebuild plugins.
+///
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type
 /// that crosses the plugin boundary changes layout.

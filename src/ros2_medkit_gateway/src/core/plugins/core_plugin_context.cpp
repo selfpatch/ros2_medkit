@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
+#include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -539,6 +540,38 @@ tl::expected<void, LockError> CorePluginContext::release_lock_typed(SovdEntityTy
     return tl::make_unexpected(entity_not_found());
   }
   return lock_mgr->release(entity_type, entity_id, client_id);
+}
+
+tl::expected<std::vector<std::string>, ErrorInfo>
+CorePluginContext::get_entity_data(SovdEntityType type, const std::string & entity_id) const {
+  if (!services_) {
+    return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Entity data access unavailable", 503});
+  }
+  const auto & cache = services_->entity_cache();
+  auto aggregated = cache.get_entity_data(type, entity_id);
+  if (aggregated.aggregation_level.empty()) {
+    return tl::make_unexpected(ErrorInfo{ERR_ENTITY_NOT_FOUND, "Entity not found: " + entity_id, 404});
+  }
+  // A local transport cannot reliably sample topics owned by a different
+  // gateway (a local topic with the same name might belong to another entity).
+  if (aggregated.has_peer_members) {
+    return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Peer entity data requires HTTP forwarding", 503});
+  }
+  std::vector<std::string> topics;
+  topics.reserve(aggregated.topics.size());
+  for (const auto & topic : aggregated.topics) {
+    topics.push_back(topic.name);
+  }
+  return topics;
+}
+
+tl::expected<std::vector<TopicSampleResult>, ErrorInfo>
+CorePluginContext::sample_topics(const std::vector<std::string> & topics, std::chrono::milliseconds timeout) const {
+  auto * provider = services_ ? services_->topic_data_provider() : nullptr;
+  if (!provider) {
+    return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Topic sampling unavailable", 503});
+  }
+  return provider->sample_parallel(topics, timeout);
 }
 
 IntrospectionInput CorePluginContext::get_entity_snapshot() const {

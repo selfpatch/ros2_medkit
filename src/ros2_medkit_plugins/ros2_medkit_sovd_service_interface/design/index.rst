@@ -5,7 +5,7 @@ Overview
 --------
 
 The ``ros2_medkit_sovd_service_interface`` package implements a gateway plugin that
-exposes the medkit entity tree and fault data via standard ROS 2 services. This enables
+exposes the medkit entity tree, live topic data and faults via standard ROS 2 services. This enables
 other ROS 2 nodes to query gateway entities and faults without going through the HTTP API.
 
 The plugin creates four ROS 2 services:
@@ -19,7 +19,7 @@ Architecture
 ------------
 
 The plugin runs as a gateway MODULE (loaded via dlopen) and uses ``PluginContext`` to
-access the entity cache and fault manager. It does not implement any provider interfaces
+access the entity cache, topic provider and fault manager. It does not implement any provider interfaces
 (DataProvider, OperationProvider, etc.) - instead it reads data from the gateway's
 existing managers and exposes it via ROS 2 service interfaces.
 

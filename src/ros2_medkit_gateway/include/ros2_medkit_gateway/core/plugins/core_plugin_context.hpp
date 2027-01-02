@@ -79,6 +79,11 @@ class CorePluginContext : public RosPluginContext {
   /// One cache call, so the types come from one cache generation.
   std::vector<SovdEntityType> entity_types_of(const std::string & id) const override;
   std::vector<PluginEntityInfo> get_child_apps(const std::string & component_id) const override;
+  tl::expected<std::vector<std::string>, ErrorInfo> get_entity_data(SovdEntityType type,
+                                                                    const std::string & entity_id) const override;
+  tl::expected<std::vector<TopicSampleResult>, ErrorInfo>
+  sample_topics(const std::vector<std::string> & topics,
+                std::chrono::milliseconds timeout = std::chrono::seconds(1)) const override;
   nlohmann::json list_entity_faults(const std::string & entity_id) const override;
   std::optional<PluginEntityInfo> validate_entity_for_route(const PluginRequest & req, PluginResponse & res,
                                                             const std::string & entity_id) const override;

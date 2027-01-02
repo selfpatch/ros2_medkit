@@ -14,13 +14,16 @@
 
 #pragma once
 
+#include "ros2_medkit_gateway/core/data/data_types.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
+#include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/plugins/entity_change_scope.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
 #include "ros2_medkit_gateway/core/providers/introspection_provider.hpp"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -28,6 +31,7 @@
 #include <string>
 #include <tl/expected.hpp>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ros2_medkit_gateway {
@@ -100,6 +104,41 @@ class PluginContext {
 
   /// Get all Apps belonging to a Component (for aggregation endpoints)
   virtual std::vector<PluginEntityInfo> get_child_apps(const std::string & component_id) const = 0;
+
+  // ---- Topic data access ----
+
+  /// List the full topic names associated with an entity, including its members.
+  /// An empty list is valid for an existing entity with no topics.
+  virtual tl::expected<std::vector<std::string>, ErrorInfo> get_entity_data(SovdEntityType /*type*/,
+                                                                            const std::string & /*entity_id*/) const {
+    return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Entity data access unavailable", 503});
+  }
+
+  /// Sample topics through the host's provider. Results are in input order;
+  /// recoverable per-topic failures are carried in TopicSampleResult.
+  virtual tl::expected<std::vector<TopicSampleResult>, ErrorInfo>
+  sample_topics(const std::vector<std::string> & /*topics*/,
+                std::chrono::milliseconds /*timeout*/ = std::chrono::seconds(1)) const {
+    return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Topic sampling unavailable", 503});
+  }
+
+  /// Convenience method for a single topic.
+  tl::expected<TopicSampleResult, ErrorInfo>
+  sample_topic(const std::string & topic, std::chrono::milliseconds timeout = std::chrono::seconds(1)) const {
+    auto samples = sample_topics({topic}, timeout);
+    if (!samples) {
+      return tl::make_unexpected(samples.error());
+    }
+    if (samples->size() != 1u || samples->front().topic_name != topic) {
+      return tl::make_unexpected(ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Missing topic sample", 503});
+    }
+    auto & sample = samples->front();
+    if (sample.error_code) {
+      return tl::make_unexpected(ErrorInfo{*sample.error_code, sample.error_message.value_or("Topic sampling failed"),
+                                           sample.error_http_status});
+    }
+    return std::move(sample);
+  }
 
   // ---- Fault access ----
 
