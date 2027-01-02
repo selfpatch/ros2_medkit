@@ -252,6 +252,7 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   global.healing_enabled = config.healing_enabled;
   global.healing_threshold = static_cast<int32_t>(config.healing_threshold);
   global.auto_confirm_after_sec = config.auto_confirm_after_sec;
+  global.reset_severity_on_recurrence = config.reset_severity_on_recurrence;
   if (!sanitize_debounce_config(global)) {
     logf(sink, LogLevel::kWarn, logger,
          "Invalid debounce thresholds (need confirmation_threshold < 0 <= healing_threshold); using safe "

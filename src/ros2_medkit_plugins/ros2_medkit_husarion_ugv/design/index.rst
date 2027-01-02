@@ -223,10 +223,12 @@ only.
 The fault manager keeps the highest severity a fault code ever had: a report
 with a lower severity does not lower it, also after the fault was acknowledged
 (``max(existing, new)`` in ``sqlite_fault_storage.cpp`` and in the in-memory
-``fault_storage.cpp``). Neither storage has a path that lowers it. A severity
+``fault_storage.cpp``). By default neither storage has a path that lowers it. A severity
 lowered in the catalogue therefore applies only to codes the fault manager has
 not recorded yet; a fresh database (in-memory storage after a restart, or a
-removed database file) starts over.
+removed database file) starts over. With ``reset_severity_on_recurrence: true``
+on the fault manager, a recorded code takes the lowered severity the next time
+its fault comes back after a clear or a heal.
 
 .. csv-table::
    :header: "Group", "Flag", "Default"

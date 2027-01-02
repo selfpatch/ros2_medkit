@@ -774,8 +774,8 @@ bool PgFaultStorage::report_fault_event_locked(const FaultId & id, fd::ReportKin
       sources_set.insert(source_id);
       sources.assign(sources_set.begin(), sources_set.end());
 
-      // Escalate severity if new severity is higher
-      int new_severity = std::max(existing_severity, static_cast<int>(severity));
+      int new_severity =
+          severity_after_failed(current_status, static_cast<uint8_t>(existing_severity), severity, config);
 
       // Increment count with saturation - only on a genuine new occurrence (reactivation
       // after CLEARED). A still-active fault being re-reported (level-triggered poller,
@@ -788,7 +788,7 @@ bool PgFaultStorage::report_fault_event_locked(const FaultId & id, fd::ReportKin
       // Decrement towards confirmation, clamped to the thresholds.
       debounce_counter = clamp_debounce_counter(debounce_counter - 1, config);
 
-      // CRITICAL bypasses debounce and the HEALED latch. A per-source record decides on its stored severity,
+      // CRITICAL bypasses debounce and the HEALED latch. A per-source record decides on the severity it has now,
       // a shared record on the report's. Otherwise the shared state machine decides (with hysteresis).
       std::string new_status;
       if (config.critical_immediate_confirm &&
@@ -797,6 +797,9 @@ bool PgFaultStorage::report_fault_event_locked(const FaultId & id, fd::ReportKin
         new_status = fd::fault_status::kConfirmed;
       } else {
         new_status = compute_debounce_status(debounce_counter, current_status, config);
+      }
+      if (config.reset_severity_on_recurrence && new_status == fd::fault_status::kHealed) {
+        new_severity = existing_severity;  // the fault is not back
       }
 
       // Record the confirmation instant on the transition into CONFIRMED (also

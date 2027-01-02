@@ -32,6 +32,11 @@ fault_manager:
     healing_enabled: false
     healing_threshold: 0
 
+    # A record keeps the highest severity ever reported for its fault code. Set to
+    # true when one code is reported with several severities: a fault that comes
+    # back after a clear or a heal then takes the severity of its new report.
+    reset_severity_on_recurrence: false
+
     # Black-box rosbag capture OFF by default (opt-in). When enabled it defaults
     # to entity-scoped capture and is crash-safe (falls back / self-disables if no
     # storage backend is usable). Faults confirming during another fault's

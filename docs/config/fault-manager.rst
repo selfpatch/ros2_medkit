@@ -269,6 +269,7 @@ The fault manager uses AUTOSAR DEM-style debounce filtering to prevent fault fla
        healing_enabled: false              # Enable auto-healing via PASSED events
        healing_threshold: 3                # Counter threshold to heal fault
        auto_confirm_after_sec: 0.0         # Auto-confirm timeout (0 = disabled)
+       reset_severity_on_recurrence: false # Keep the highest severity ever reported
 
 .. list-table::
    :header-rows: 1
@@ -294,6 +295,12 @@ The fault manager uses AUTOSAR DEM-style debounce filtering to prevent fault fla
    * - ``auto_confirm_after_sec``
      - ``0.0``
      - Auto-confirm prefailed faults after this duration. Set to 0 to disable.
+   * - ``reset_severity_on_recurrence``
+     - ``false``
+     - When false, a record keeps the highest severity ever reported for it. When true, it keeps the
+       highest severity while the fault lasts, and a fault that comes back takes the severity of the
+       report that brings it back: the first FAILED report on a CLEARED record, or the FAILED report
+       that confirms a HEALED record again. Read at startup.
 
 .. tip::
 
@@ -307,7 +314,14 @@ The fault manager uses AUTOSAR DEM-style debounce filtering to prevent fault fla
    on its **stored** severity, the highest ever reported for that record, so after a CRITICAL
    occurrence is cleared, one WARN report from the same source confirms the next occurrence at once,
    and the record shows CRITICAL. The same holds for a FAILED report on a HEALED CRITICAL
-   ``per_source`` record: the latch does not hold it back.
+   ``per_source`` record: the latch does not hold it back. With ``reset_severity_on_recurrence: true``
+   a cleared or healed CRITICAL bypasses nothing: a WARN report on it goes through the debounce.
+
+.. note::
+
+   Use ``reset_severity_on_recurrence: true`` when one fault code is reported with several severities,
+   for example by the diagnostic bridge, which maps the level of a diagnostic status to the severity.
+   With the default, one CRITICAL report keeps the code CRITICAL after a clear, a heal and a restart.
 
 .. note::
 
@@ -1212,7 +1226,9 @@ plus the ``max_bags - 1`` newest, and the second oldest goes. "First" is the old
 fault record still stored: once the quota has removed it, the next oldest is first. ``keep_first`` with a ``max_bags`` of 0 or 1 is ignored, and each
 store of that fault code logs a warning. A fault that cannot be read when a recording is stored keeps
 all its recordings in that store, with a warning; the next store decides again. A fault that is
-reported again at a higher severity takes the cap of the higher severity.
+reported again at a higher severity takes the cap of the higher severity. With
+``reset_severity_on_recurrence: true`` a fault that comes back at a lower severity takes the lower one:
+its older recordings then rank, count and age by the rule of the new severity.
 
 **The clear.** A clear deletes the fault's recordings when its rule says ``on_cleared: delete``, and
 keeps them with ``on_cleared: keep``, whatever ``rosbag.auto_cleanup`` and the cap are. Without

@@ -66,6 +66,16 @@ std::string compute_debounce_status(int32_t counter, const std::string & current
   return current_status;  // counter == 0 keeps the current status (avoids flapping at the boundary)
 }
 
+bool fault_has_ended(const std::string & status) {
+  return status == fd::fault_status::kCleared || status == fd::fault_status::kHealed;
+}
+
+uint8_t severity_after_failed(const std::string & current_status, uint8_t stored, uint8_t reported,
+                              const DebounceConfig & config) {
+  const bool reset = config.reset_severity_on_recurrence && fault_has_ended(current_status);
+  return reset ? reported : std::max(stored, reported);
+}
+
 bool is_near_miss(bool is_failed_event, const std::string & resulting_status) {
   return is_failed_event && resulting_status != fd::fault_status::kConfirmed;
 }
@@ -210,13 +220,11 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
     if (state.occurrence_count < std::numeric_limits<uint32_t>::max()) {
       ++state.occurrence_count;
     }
-    if (severity > state.severity) {
-      state.severity = severity;
-    }
+    state.severity = severity_after_failed(status_before, state.severity, severity, config);
     if (!description.empty()) {
       state.description = description;
     }
-    // A per-source record confirms on its stored severity, a shared record on the report's own.
+    // A per-source record confirms on the severity it has now, a shared record on the report's own.
     if (config.critical_immediate_confirm && (shared ? severity : state.severity) == fd::severity::kCritical) {
       state.status = fd::fault_status::kConfirmed;
     } else {
@@ -237,6 +245,7 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
   // they record and on the status it produces.
   state.debounce_counter = clamp_debounce_counter(state.debounce_counter, config);
 
+  const uint8_t severity_before = state.severity;
   if (is_failed) {
     // last_occurred_ns tracks occurrences only. A PASSED event is the fault ENDING, not
     // occurring; bumping it there makes a long-stale CONFIRMED fault look freshly
@@ -256,10 +265,7 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
     // Add source if not already present
     state.reporting_sources.insert(source_id);
 
-    // Update severity if higher
-    if (severity > state.severity) {
-      state.severity = severity;
-    }
+    state.severity = severity_after_failed(status_before, severity_before, severity, config);
 
     // Update description if provided
     if (!description.empty()) {
@@ -285,6 +291,9 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
   // Update status based on debounce counter
   update_status(state, config);
   note_confirmation(state, status_before, timestamp_ns);
+  if (config.reset_severity_on_recurrence && state.status == fd::fault_status::kHealed) {
+    state.severity = severity_before;  // the fault is not back
+  }
 
   if (is_near_miss(is_failed, state.status)) {
     record_near_miss(state, config, severity, source_id, timestamp_ns);

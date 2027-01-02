@@ -769,7 +769,7 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   // snapshots need no worker; only a recording still does.
   const bool joined = snapshot_capture_ && snapshot_capture_->admit(id) == SnapshotCapture::Admission::kJoined;
   if (joined && !rosbag_capture_) {
-    return {core::CaptureEnqueue::kAccepted, {}};
+    return {core::CaptureEnqueue::kAccepted, {}, {}};
   }
   if (joined) {
     bag_only_jobs_->add(id);
@@ -782,7 +782,7 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   const char * policy = capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest";
   switch (outcome.result) {
     case EnqueueResult::kAccepted:
-      return {core::CaptureEnqueue::kAccepted, {}};
+      return {core::CaptureEnqueue::kAccepted, {}, {}};
     case EnqueueResult::kEvictedOldest: {
       std::vector<FaultId> evicted_joined;
       if (outcome.evicted_id) {
@@ -813,13 +813,13 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
                   "(pool=%d, queue=%d, total_dropped=%llu)",
                   policy, fault_code.c_str(), static_cast<long long>(outcome.dropped_priority), capture_pool_size_,
                   capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
-      return {core::CaptureEnqueue::kDroppedNewest, {}};
+      return {core::CaptureEnqueue::kDroppedNewest, {}, {}};
     case EnqueueResult::kRejectedShuttingDown:
       if (snapshot_capture_) {
         snapshot_capture_->withdraw(id);
       }
       RCLCPP_DEBUG(get_logger(), "Capture pool shutting down; skipped capture for '%s'", id.fault_code.c_str());
-      return {core::CaptureEnqueue::kShuttingDown, {}};
+      return {core::CaptureEnqueue::kShuttingDown, {}, {}};
   }
   return {};
 }
@@ -960,9 +960,11 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
   c.healing_enabled = declare_parameter<bool>("healing_enabled", c.healing_enabled);
   c.healing_threshold = declare_parameter<int64_t>("healing_threshold", c.healing_threshold);
   c.auto_confirm_after_sec = declare_parameter<double>("auto_confirm_after_sec", c.auto_confirm_after_sec);
-  // Read once, when the service is created.
+  // Read once, at startup.
   rcl_interfaces::msg::ParameterDescriptor read_only;
   read_only.read_only = true;
+  c.reset_severity_on_recurrence =
+      declare_parameter<bool>("reset_severity_on_recurrence", c.reset_severity_on_recurrence, read_only);
   c.report_fault_queue_depth =
       declare_parameter<int64_t>("report_fault_queue_depth", c.report_fault_queue_depth, read_only);
   c.snapshots_recapture_cooldown_sec =

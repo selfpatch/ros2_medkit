@@ -14,19 +14,27 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
+#include "ros2_medkit_fault_manager/fault_audit_log.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 
 namespace fd = ros2_medkit::fault_detection;
@@ -227,9 +235,9 @@ class EvictingHooks : public core::CaptureHooks {
     ++calls[id.fault_code];
     ids.emplace(id.fault_code, id);
     if (id.fault_code != kEvictingCode) {
-      return {core::CaptureEnqueue::kAccepted, {}};
+      return {core::CaptureEnqueue::kAccepted, {}, {}};
     }
-    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode)};
+    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode), {}};
     result.evicted_joined.push_back(ids.at(kJoinedCode));
     return result;
   }
@@ -285,4 +293,85 @@ TEST(FaultManagerCoreCapture, AnEvictedCaptureFreesTheCooldownOfTheRecordsThatJo
   report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kPassed);
   report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kFailed, fd::severity::kCritical);
   EXPECT_EQ(hooks.calls[EvictingHooks::kEvictingCode], 1);
+}
+
+namespace {
+
+/// In-memory storage whose fault reads fail as scripted: true fails the next read. An empty script fails none.
+class ScriptedReadStorage : public ros2_medkit_fault_manager::InMemoryFaultStorage {
+ public:
+  explicit ScriptedReadStorage(std::deque<bool> & script) : script_(script) {
+  }
+  std::optional<fd::FaultRecord> get_fault(const ros2_medkit_fault_manager::FaultId & id) const override {
+    if (!script_.empty()) {
+      const bool fail = script_.front();
+      script_.pop_front();
+      if (fail) {
+        throw std::runtime_error("scripted read failure");
+      }
+    }
+    return InMemoryFaultStorage::get_fault(id);
+  }
+
+ private:
+  std::deque<bool> & script_;
+};
+
+class SteppingClock : public core::WallClock {
+ public:
+  int64_t now_ns() const override {
+    return ++now_ns_;
+  }
+
+ private:
+  mutable int64_t now_ns_{1000000000LL};
+};
+
+}  // namespace
+
+// In-process: a real server cannot be made to fail exactly the reads that keep a stored report unread
+// until the next occurrence is stored.
+TEST(FaultManagerCoreAudit, AReportReadAfterTheNextOccurrenceIsAuditedWithItsOwnSeverity) {
+  std::random_device rd;
+  const auto audit_path = std::filesystem::temp_directory_path() / ("medkit_late_audit_" + std::to_string(rd()));
+  NullLogSink log;
+  CountingEventSink events;
+  NoCaptureHooks hooks;
+  SteppingClock clock;
+  std::deque<bool> script;
+  core::FaultManagerConfig config;
+  config.storage_type = "memory";
+  config.confirmation_threshold = -3;
+  config.reset_severity_on_recurrence = true;
+  config.audit_log_enabled = true;
+  config.audit_log_database_path = audit_path.string();
+  {
+    auto parts = core::build_core_parts(config, log);
+    parts.storage = std::make_unique<ScriptedReadStorage>(script);
+    core::FaultManagerCore core(config, std::move(parts), events, hooks, clock, log);
+
+    script = {false, true};  // the read after the commit fails: the report waits in the queue
+    report(core, "LATE", fd::ReportKind::kFailed, fd::severity::kCritical);
+    script = {true};  // the queue is read first, and that read fails
+    EXPECT_TRUE(core.clear("LATE", "", true).success);
+    script = {true};
+    report(core, "LATE", fd::ReportKind::kFailed, fd::severity::kWarn);
+    report(core, "OTHER", fd::ReportKind::kFailed);  // reads the queue
+    EXPECT_EQ(core.get("LATE", "").fault.severity, fd::severity::kWarn);
+  }
+
+  std::vector<std::pair<std::string, int>> rows;
+  for (const auto & record : ros2_medkit_fault_manager::FaultAuditLog(audit_path.string()).read()) {
+    if (record.event.fault_code == "LATE") {
+      rows.emplace_back(record.event.transition, record.event.severity);
+    }
+  }
+  // The clear and the next occurrence are audited before the late rows, so the order is not the time order.
+  std::sort(rows.begin(), rows.end());
+  const int warn = fd::severity::kWarn;
+  const int critical = fd::severity::kCritical;
+  EXPECT_EQ(rows, (std::vector<std::pair<std::string, int>>{
+                      {"cleared", critical}, {"confirmed", critical}, {"occurred", warn}, {"occurred", critical}}));
+  std::error_code ec;
+  std::filesystem::remove(audit_path, ec);
 }

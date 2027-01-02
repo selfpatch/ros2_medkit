@@ -120,8 +120,9 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 - **Occurrence tracking**: Counts outages, not reports - the count starts at one and rises only
   when a cleared fault is raised again - and tracks all reporting sources
 - **Severity escalation**: A record has one severity, the highest ever reported for it, kept
-  within an occurrence and across occurrences. A report with a different severity is logged (see
-  [Severity](#severity))
+  within an occurrence and across occurrences. With `reset_severity_on_recurrence` a fault that comes
+  back after a clear or a heal takes the severity of its new report. A report with a different severity
+  is logged (see [Severity](#severity))
 - **Persistent storage**: SQLite (default) or PostgreSQL backend ensures faults survive node restarts
 - **Debounce filtering** (optional): AUTOSAR DEM-style counter-based fault confirmation with per-entity and per-fault_code threshold overrides
 - **Snapshot capture**: Captures topic data when faults are confirmed for debugging (the value snapshots are deleted when the fault is cleared, unless `snapshots.retain_on_clear` is set)
@@ -141,6 +142,7 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 | `healing_enabled`               | bool   | `false`                            | Enable automatic healing via PASSED events                                      |
 | `healing_threshold`             | int    | `3`                                | Counter value at which faults are healed                                        |
 | `auto_confirm_after_sec`        | double | `0.0`                              | Auto-confirm PREFAILED faults after timeout (0 = disabled)                      |
+| `reset_severity_on_recurrence`  | bool   | `false`                            | A cleared or healed fault that comes back takes the severity of its new report; `false` keeps the highest ever reported (read-only, see [Severity](#severity)) |
 | `report_fault_queue_depth`      | int    | `100`                              | Requests `~/report_fault` holds until read (1-65536, read-only); past it they are dropped without an answer |
 | `entity_thresholds.config_file` | string | `""`                               | Path to YAML file with per-entity debounce threshold overrides                  |
 | `fault_thresholds.config_file`  | string | `""`                               | Path to YAML file with per-fault_code debounce threshold overrides, applied on top of the entity ones |
@@ -363,6 +365,31 @@ not lower the severity, and the SQLite store keeps it across restarts. Two repor
 one source with different severities mean a misconfigured reporter, and keeping the maximum is the
 conservative reading. Another record of the same code (a `per_source` code has one per source) keeps
 its own severity: a CRITICAL report for one record neither escalates nor confirms another.
+
+### One code with several severities
+
+Set `reset_severity_on_recurrence: true` when a reporter uses one code with several severities, for
+example the diagnostic bridge, which maps the level of a diagnostic status to the severity. The record
+then keeps the highest severity only while the fault lasts. A clear or a heal ends the fault. When it
+comes back, the record takes the severity of the report that brings it back:
+
+| The record is | The fault comes back with | Example |
+|---|---|---|
+| `CLEARED` | the first FAILED report | ERROR, clear, WARN: the record shows WARN |
+| `HEALED` | the FAILED report that confirms it again | ERROR, heal, WARN until confirmed: the record shows WARN |
+
+A FAILED report that the latch holds in `HEALED` does not change the severity. `occurrence_count` moves
+only after a clear, with either value.
+
+With `true`, three more things follow the new severity:
+
+- On a `per_source` record, a cleared or healed CRITICAL does not confirm the next WARN report at once.
+  The report goes through the debounce.
+- The mismatch warning below is logged only while the fault lasts.
+- Rosbag retention uses the severity stored now. When a CRITICAL fault comes back as WARN, its older
+  recordings rank, count and age by the WARN rule.
+
+### Where the severity shows
 
 What each surface carries:
 

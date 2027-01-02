@@ -453,6 +453,17 @@ FAILED report on a CLEARED record starts a new occurrence (``first_occurred`` an
 Different severities from one source for one code mean a misconfigured reporter, and the maximum
 is the conservative choice.
 
+``reset_severity_on_recurrence`` (default ``false``) limits the maximum to the time the fault lasts. A
+fault that has ended then comes back with the severity of the report that brings it back. All three
+backends take the rule from ``severity_after_failed``:
+
+- **CLEARED**: the first FAILED report.
+- **HEALED**: the FAILED report that confirms the record again. ``first_occurred`` and
+  ``occurrence_count`` do not move. A FAILED report that the latch holds in HEALED leaves the severity,
+  because the fault is not back.
+
+The option is global. Records of one code never resolve two different values.
+
 - **Reads, subscribers and the audit log** carry the stored severity of the record:
   ``list_faults``, ``get_fault``, the ``FaultEvent`` payload, and through it the gateway's
   ``/faults/stream`` frames and fault trigger payloads. An event therefore carries what a read of
@@ -461,8 +472,9 @@ is the conservative choice.
 - **Near-miss entries** carry the reported severity: the series is per-report history.
 - **Mismatch warning**: when a FAILED report carries another severity than the one stored for its
   record, the node logs the code, both severities and the source. A set of
-  ``(fault_code, source_id, severity)`` keys limits it to one line per key for the process
-  lifetime, so the log volume does not follow the report rate.
+  ``(fault_code, source_id, severity)`` keys limits it to one line per key until the record is
+  cleared or the node restarts, so the log volume does not follow the report rate. With
+  ``reset_severity_on_recurrence`` a report on a CLEARED or HEALED record is not a mismatch.
 
 Status Lifecycle (Debounce Model)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -480,7 +492,9 @@ PASSED events increment the debounce counter (towards healing).
 CRITICAL severity bypasses debounce and confirms immediately. On a shared record the severity of
 the report decides. On a per-source record the check reads the stored severity after the report is
 applied, so any FAILED report on a record stored as CRITICAL confirms it, from CLEARED and from the
-HEALED latch alike, and no report leaves a per-source record CRITICAL in PREFAILED or PREPASSED.
+HEALED latch alike, and no report leaves a per-source record CRITICAL in PREFAILED or PREPASSED. With
+``reset_severity_on_recurrence`` a CLEARED or HEALED record takes the severity of the report first, so
+only a CRITICAL report bypasses the debounce or the latch there.
 
 
 The counter is always clamped to ``[confirmation_threshold, healing_threshold]`` so a long run of
