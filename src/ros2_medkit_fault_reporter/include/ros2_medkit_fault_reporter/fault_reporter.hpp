@@ -95,8 +95,9 @@ class FaultReporter {
                 const rclcpp::Logger & logger, const std::string & source_id,
                 const std::string & service_name = "/fault_manager/report_fault");
 
-  /// Reports still waiting for a response are kept and sent until confirmed or dropped. At context
-  /// shutdown each one left is dropped with a warning.
+  /// Reports still waiting for a response are kept and sent until confirmed or dropped, as many as fit
+  /// this reporter's max_pending together with the reports the context holds for destroyed reporters
+  /// already. At context shutdown the ones left are dropped with a warning per fault code.
   ~FaultReporter();
   FaultReporter(const FaultReporter &) = delete;
   FaultReporter & operator=(const FaultReporter &) = delete;
@@ -142,6 +143,7 @@ class FaultReporter {
   ///
   /// The fault will be forwarded to the FaultManager if local filtering
   /// allows it (threshold met within time window, or high severity).
+  /// While the FaultManager is absent the report waits for it.
   ///
   /// @param fault_code Global fault identifier (e.g., "MOTOR_OVERHEAT")
   /// @param severity Severity level (use Fault::SEVERITY_* constants)
@@ -160,8 +162,8 @@ class FaultReporter {
   /// PASSED counts for this code, so its next occurrence is counted from zero.
   ///
   /// For a caller that decides itself when a condition has cleared and sends one PASSED for it
-  /// (the log bridge heals a log line that stopped). Like every report, it is dropped when the
-  /// FaultManager service is not ready, or when max_pending reports already wait for it.
+  /// (the log bridge heals a log line that stopped). Like every report, it waits while the FaultManager
+  /// is absent, and it is dropped when max_pending reports already wait and none of them is a repeat.
   ///
   /// @param fault_code Global fault identifier (must match a previously reported fault)
   /// @return true when the PASSED was queued for delivery; false when it was dropped, so the
@@ -171,7 +173,7 @@ class FaultReporter {
   /// Check if the FaultManager service is available
   bool is_service_ready() const;
 
-  /// Reports sent and still waiting for a response, all fault codes together.
+  /// Reports that wait for a response or for the FaultManager, all fault codes together.
   size_t pending_reports() const;
 
   /// Delivery settings in effect, after validation.
@@ -193,7 +195,8 @@ class FaultReporter {
   load_delivery_config(const rclcpp::node_interfaces::NodeParametersInterface::SharedPtr & node_params,
                        const rclcpp::Logger & logger);
 
-  /// Hand the report to the delivery queue: it is sent, and sent again until a response arrives.
+  /// Hand the report to the delivery queue: it is sent once the FaultManager is there, and sent again
+  /// until a response arrives.
   bool send_report(const ros2_medkit::fault_detection::FaultReport & report);
 
   struct Delivery;

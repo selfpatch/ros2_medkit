@@ -306,12 +306,10 @@ void ActionStatusBridgeNode::prune_vanished(const std::map<std::string, std::str
       std::lock_guard<std::mutex> lock(reporters_mutex_);
       // If a still-failed action vanishes (e.g. Nav2 lifecycle deactivate), heal
       // its fault before forgetting it - otherwise the fault stays stuck active
-      // in the FaultManager and the bridge can no longer clear it. Gate the heal
-      // on service readiness: unlike a live heal, a vanished action cannot be
-      // retried (its state is dropped here), so if the FaultManager service is
-      // not discovered at this instant the heal cannot be delivered. Surface that
-      // narrow case with a warning instead of dropping it silently. See the
-      // delivery-latency note in the README.
+      // in the FaultManager and the bridge can no longer clear it. The heal is
+      // sent only while the FaultManager service is discovered. The state of a
+      // vanished action is dropped here, so a heal not sent now is never sent:
+      // a warning names it. See the delivery-latency note in the README.
       auto rit = reporters_.find(action_name);
       if (was_failed && heal_on_succeeded_ && rit != reporters_.end()) {
         if (rit->second->is_service_ready()) {

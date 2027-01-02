@@ -269,7 +269,8 @@ box_start() {
     # A box with the relay counts requests exactly, so a report must not be resent. The reporter
     # resends a report it has no answer for after ack_timeout_sec (0.5 s by default). On a loaded
     # runner the gateway handles the answers to a burst of reports later than that, and the relay
-    # counts the resends as requests. The relay answers at once, so 10 s changes nothing else.
+    # counts the resends as requests. The relay answers at once, so 10 s otherwise only delays the
+    # first send of a report that waited for the relay to start, by 10 to 20 s.
     if [ "$RELAY_V" = 1 ]; then
       echo "    fault_reporter.delivery.ack_timeout_sec: 10.0"
     fi
@@ -1094,7 +1095,7 @@ relay_exact_case() {
   ugv_start main --model panther --rate 20
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree exists" 30 "has_component $FRONT"
-  # A report sent before the reporter has found the service is lost: start counting after the first
+  # A report made before the reporter has found the service waits for it: start counting after the first
   # request got through (the reporter's filter lets the first PASSED reach the service with the third interval).
   wait_for "the reporter has reached the service" 40 "[ \"\$(relay_total passed)\" -ge 1 ]"
   BASE_P=0

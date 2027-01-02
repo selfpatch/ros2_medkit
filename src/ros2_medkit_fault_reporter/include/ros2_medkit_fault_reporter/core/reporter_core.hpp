@@ -26,11 +26,14 @@ namespace ros2_medkit_fault_reporter::core {
 
 /// How the reporter confirms delivery of each report.
 struct DeliveryConfig {
-  /// Wait for a response this long before sending a request again.
+  /// The first wait for a response before a request is sent again, and the shortest one.
   double ack_timeout_sec{0.5};
-  /// Requests sent per report before it is dropped.
-  int max_attempts{10};
-  /// Reports waiting for a response, all fault codes together. A newer report past this is dropped.
+  /// The longest wait before a request is sent again. No effect below ack_timeout_sec.
+  double max_backoff_sec{5.0};
+  /// Requests sent per report to a visible FaultManager before the report is dropped; 0 for no limit.
+  int max_attempts{0};
+  /// Reports waiting for a response, all fault codes together. Past this a repeat of a waiting report is
+  /// dropped, or the newer report when there is no repeat.
   int max_pending{1024};
   /// Requests and responses the client holds. The responses include answers to the other clients of
   /// the service, dropped when read. Past the depth the oldest is dropped, and its report waits for a
@@ -40,7 +43,9 @@ struct DeliveryConfig {
 
 inline constexpr double kMinAckTimeoutSec = 0.05;
 inline constexpr double kMaxAckTimeoutSec = 60.0;
-inline constexpr int kMinMaxAttempts = 1;
+inline constexpr double kMinMaxBackoffSec = 0.05;
+inline constexpr double kMaxMaxBackoffSec = 300.0;
+inline constexpr int kMinMaxAttempts = 0;
 inline constexpr int kMaxMaxAttempts = 100;
 inline constexpr int kMinMaxPending = 1;
 inline constexpr int kMaxMaxPending = 100000;
@@ -48,7 +53,7 @@ inline constexpr int kMinReplyQueueDepth = 1;
 inline constexpr int kMaxReplyQueueDepth = 65536;
 
 /// Receives each report that passed the filter. Returns true when the report was queued for
-/// delivery, false when it was dropped (no FaultManager service, or max_pending reports wait).
+/// delivery, false when it was dropped (max_pending reports wait and none of them is a repeat).
 using ReportSink = std::function<bool(const ros2_medkit::fault_detection::FaultReport &)>;
 
 /// Filtering and reporting logic of the fault reporter, without ROS.
@@ -88,7 +93,8 @@ FilterConfig validate_filter_params(bool enabled, int64_t threshold, double wind
 /// Builds a valid delivery config from raw parameter values. A value outside its range (a NaN
 /// timeout, an int64 beyond the range) is replaced by its default and a message is appended to warnings
 /// (when not null).
-DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_attempts, int64_t max_pending,
-                                        int64_t reply_queue_depth, std::vector<std::string> * warnings);
+DeliveryConfig validate_delivery_params(double ack_timeout_sec, double max_backoff_sec, int64_t max_attempts,
+                                        int64_t max_pending, int64_t reply_queue_depth,
+                                        std::vector<std::string> * warnings);
 
 }  // namespace ros2_medkit_fault_reporter::core

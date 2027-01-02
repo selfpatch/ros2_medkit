@@ -69,6 +69,16 @@ The following diagram shows the relationships between the main components.
            + filter(): const LocalFilter&
        }
 
+       class DeliveryQueue {
+           - config_: DeliveryConfig
+           - queues_: map<string, CodeQueue>
+           --
+           + push(report): Pushed
+           + set_visible(visible, now): vector<string>
+           + take_due(now): Due
+           + answered(code, id): bool
+       }
+
        class LocalFilter {
            - config_: FilterConfig
            - trackers_: map<string, FaultTracker>
@@ -105,6 +115,7 @@ The following diagram shows the relationships between the main components.
    ' Relationships
    FaultReporter --> "rclcpp::Node" : uses
    FaultReporter *-down-> ReporterCore : owns
+   FaultReporter *-down-> DeliveryQueue : owns
    ReporterCore *-down-> LocalFilter : owns
    LocalFilter --> FilterConfig : configured by
    LocalFilter o--> FaultTracker : per fault_code
@@ -123,7 +134,7 @@ Main Components
    - Loads filter configuration from ROS parameters
    - Provides simple ``report(fault_code, severity, description)`` method
    - Integrates ``LocalFilter`` to reduce noise from repeated faults, through ``ReporterCore``
-   - Non-blocking service calls that are confirmed by the response and sent again when it does not come
+   - Non-blocking service calls; each report is kept until the manager answers it
 
 2. **LocalFilter** - Per-fault-code filtering with threshold and time window
 
@@ -150,7 +161,12 @@ Main Components
    - Everything in the core links only the header-only ``ros2_medkit_fault_detection``; the ROS adapter
      (``FaultReporter``: parameters, ``ReportFault`` client) stays in ``fault_reporter_lib``
 
-5. **FaultTracker** - Internal state for per-fault-code tracking
+5. **DeliveryQueue** - ROS-free delivery policy (``core/delivery_queue.hpp``)
+
+   - Holds the reports the manager has not answered, one queue per fault code
+   - Decides which report to send when, and what to drop when the queue is full
+
+6. **FaultTracker** - Internal state for per-fault-code tracking
 
    - Maintains vector of timestamps for recent reports
    - Expired timestamps are cleaned up on each ``should_forward()`` call
@@ -202,7 +218,8 @@ Parameters are loaded from the node's parameter server:
            bypass_severity: 2
          delivery:
            ack_timeout_sec: 0.5
-           max_attempts: 10
+           max_backoff_sec: 5.0
+           max_attempts: 0
            max_pending: 1024
            reply_queue_depth: 100
 
@@ -236,38 +253,61 @@ The default threshold of 3 reports within 10 seconds balances:
 Confirmed Delivery
 ~~~~~~~~~~~~~~~~~~
 
-``report()`` never blocks the calling node. It queues the request and returns. A client can see the
-service as ready before the server has matched it, and a request sent in that gap is lost, so the
-reporter keeps each request until its response arrives. With no response within
-``ack_timeout_sec`` it sends the request again, up to ``max_attempts`` requests. It then logs a
-warning that names the fault code and drops the report.
+``report()`` never blocks the calling node. It queues the report and returns. The reporter keeps the
+report until the manager answers it.
 
-Per fault code the requests form a queue and only the front is in flight, so the manager receives the
-events of one code in the order they were reported. At most ``max_pending`` reports wait for a
-response, all codes together. A report past that is dropped with a warning. A report made while the
-service is not ready is dropped at once (DEBUG log, WARN for a high-severity FAILED).
+``core::DeliveryQueue`` holds the policy and has no ROS, no clock and no lock. ``FaultReporter`` gives
+it the time and the result of ``service_is_ready()``, sends the requests it returns and hands it the
+answers. A timer drives it while reports wait. Its period is half of ``ack_timeout_sec``, at most
+0.5 s, so a long ``ack_timeout_sec`` does not delay noticing the manager.
+
+While the service is not visible nothing is sent and no attempt is counted. When it appears, the first
+report of each fault code goes out after a random time in [``ack_timeout_sec``, 2 x
+``ack_timeout_sec``]. The random part keeps the reporters of a system from sending at the same moment.
+The fixed part gives the manager time to discover them: it can take a request before it has matched the
+client's response reader, its answer is lost then, and the resend counts twice. A request in flight
+when the service vanished is lost: the client forgets it and the report is sent again the same way,
+without counting that attempt.
+
+A visible manager that does not answer gets the report again. The wait before resend n is random in
+[``ack_timeout_sec``, max(``ack_timeout_sec``, min(``max_backoff_sec``, ``ack_timeout_sec`` x
+2\ :sup:`n-1`))]. The lower limit is not 0: a resend a few milliseconds after a send crosses the answer,
+and the manager counts that copy as a second event. ``max_attempts`` above 0 drops the report after
+that many attempts, with a warning. The client keeps the requests of the last 4 attempts of a report,
+and the first answer to any of them counts: a manager that needs longer than one wait to answer still
+gets the next report. All of them are removed from the client when the report leaves the queue. An
+answer ``accepted=false`` drops the report at once, with a warning: the manager decides a commit of
+unknown outcome itself, so a resend adds nothing.
+
+Per fault code the reports form a queue and only the front is in flight, so the manager receives the
+events of one code in the order they were reported. At most ``max_pending`` reports wait, all codes
+together. Past that the code with the most waiting reports, the new one included, gives up its oldest
+repeat: an entry whose successor has the same event type and severity, never the front. The successor
+holds the current description, and the order of FAILED and PASSED stays. The new report is dropped only
+when no code has a repeat. It is a safety net for a queue that a well configured system does not fill.
 
 The client holds ``reply_queue_depth`` requests and responses, 100 by default, where the default
 service QoS holds 10: one reporter has a request in flight for each of its fault codes, and the
 answers wait in the client until the node is spun. The responses include answers to every other
 client of the service, which the client drops when it reads them. If more requests wait for the
 manager, or more answers arrive while the node is not spun, the oldest are dropped. Their reports
-are sent again after ``ack_timeout_sec``. The default equals the manager's default
+are sent again. The default equals the manager's default
 ``report_fault_queue_depth``, the most reports it answers at once after a write stall.
 
 Responses and retries are processed when the node is spun. Every constructor puts the retry timer on
-the node; without a timers interface it goes to the node's default callback group. A retry is sent
-whether or not the service is ready and counts toward ``max_attempts``, so a manager that restarts
-within the attempt budget receives the pending reports. If the manager answers too late (the timer
-resends between 1 and 1.5 times ``ack_timeout_sec`` after a send), or a response is lost, the report
+the node; without a timers interface it goes to the node's default callback group. If the manager
+answers later than ``ack_timeout_sec``, or a response is lost, the report
 is sent again. The manager merges a copy into this reporter's newest request of the same fault code
 while that answer is not sent yet and no ClearFault of the code came after it: then it counts once.
 A copy that arrives after the answer was sent, crosses a ClearFault, or follows a different report
 of the same code counts again, and a repeated FAILED moves the manager's debounce.
 
 A destroyed reporter leaves its pending reports to its delivery, which the ROS context holds until
-the last one is confirmed or dropped. When the context shuts down, each report still waiting is
-dropped with a warning that names its fault code.
+the last one is confirmed or dropped. The reports of a destroyed reporter are kept only while all
+reports held in the context fit its own ``max_pending``; of the rest its repeats go first, then whole
+codes. The nodes of one context can have different settings: reports held before are not dropped for a
+smaller ``max_pending``. When the context shuts down, the reports still waiting are dropped with one
+warning per fault code.
 
 Thread Safety
 ~~~~~~~~~~~~~
