@@ -152,8 +152,9 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
 }
 
 std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
+                                                                    const auth::RoleView & view,
                                                                     const std::string & auth_header) const {
-  const auto [cache_key, generation] = get_cache_key(base_path);
+  const auto [cache_key, generation] = get_cache_key(base_path, view.docs_audience());
   auto cached = lookup_cache(cache_key);
   if (cached.has_value()) {
     return cached;
@@ -178,6 +179,9 @@ std::optional<std::string> CapabilityGenerator::generate_serialized(const std::s
   if (!result.has_value()) {
     return std::nullopt;
   }
+  if (!view.describes_all()) {
+    keep_usable(*result, base_path == "/", view);
+  }
   if (tl_asked_a_peer) {
     // Built from a peer's answer, which the cache generation does not track.
     return result->dump(2);
@@ -187,8 +191,42 @@ std::optional<std::string> CapabilityGenerator::generate_serialized(const std::s
   // document, so serializing here rather than at the writer leaves the bytes
   // on the wire unchanged - and lets the cache hold them instead of a DOM.
   auto document = result->dump(2);
-  store_cache(cache_key, generation, document);
+  // A filtered document read from another tree state than the key names is served, not stored.
+  if (view.describes_all() || view.read_at(generation)) {
+    store_cache(cache_key, generation, document);
+  }
   return document;
+}
+
+void CapabilityGenerator::keep_usable(nlohmann::json & document, bool main_document, const auth::RoleView & view) {
+  auto paths = document.find("paths");
+  if (paths == document.end() || !paths->is_object()) {
+    return;
+  }
+  nlohmann::json kept = nlohmann::json::object();
+  for (auto path_it = paths->begin(); path_it != paths->end(); ++path_it) {
+    const std::string & path = path_it.key();
+    if (!path_it.value().is_object()) {
+      continue;
+    }
+    nlohmann::json item = nlohmann::json::object();
+    bool any_operation = false;
+    for (auto op_it = path_it.value().begin(); op_it != path_it.value().end(); ++op_it) {
+      if (!is_operation_key(op_it.key())) {
+        item[op_it.key()] = op_it.value();
+        continue;
+      }
+      const std::string method = to_upper(op_it.key());
+      if (main_document ? view.may_ever_call(method, path) : view.calls(method, path)) {
+        item[op_it.key()] = op_it.value();
+        any_operation = true;
+      }
+    }
+    if (any_operation) {
+      kept[path] = std::move(item);
+    }
+  }
+  *paths = std::move(kept);
 }
 
 std::optional<nlohmann::json> CapabilityGenerator::generate(const std::string & base_path) const {
@@ -1289,7 +1327,8 @@ size_t CapabilityGenerator::cache_byte_size() const {
   return cache_bytes_;
 }
 
-std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::string & path) const {
+std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::string & path,
+                                                                    const std::string & audience) const {
   const auto & cache = ctx_.services().entity_cache();
   std::unique_lock lock(cache_mutex_);
   // Read under the document cache lock so a delayed request cannot reset the
@@ -1299,7 +1338,12 @@ std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::s
     clear_cache_locked();
     cached_generation_ = generation;
   }
-  return {std::to_string(generation) + ":" + path, generation};
+  // A path starts with "/" and a role name holds none, so the two forms cannot collide.
+  std::string key = std::to_string(generation) + ":";
+  if (!audience.empty()) {
+    key.append(audience).push_back(':');
+  }
+  return {key.append(path), generation};
 }
 
 std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string & key) const {

@@ -15,6 +15,7 @@
 #include "ros2_medkit_gateway/gateway_node.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
@@ -277,6 +278,52 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("audit.enabled", false, audit_parameters);
   declare_parameter("audit.record_for", "write", audit_parameters);
   declare_parameter("audit.exclude_paths", std::vector<std::string>{}, audit_parameters);
+
+  // Per-role lists narrowing what the built-in role table allows. Only the
+  // twelve keys below exist; any other key under `auth.roles` is refused.
+  const std::array<const char *, 3> list_roles = {"viewer", "operator", "configurator"};
+  const std::array<const char *, 4> list_methods = {"GET", "POST", "PUT", "DELETE"};
+  const auto list_key = [](const char * role, const char * method) {
+    std::string key = "auth.roles.";
+    key += role;
+    key += '.';
+    key += method;
+    return key;
+  };
+  std::set<std::string> list_keys;
+  for (const char * role : list_roles) {
+    for (const char * method : list_methods) {
+      list_keys.insert(list_key(role, method));
+    }
+  }
+  for (const auto & override_entry : get_node_parameters_interface()->get_parameter_overrides()) {
+    const std::string & name = override_entry.first;
+    if ((name != "auth.roles" && name.rfind("auth.roles.", 0) != 0) || list_keys.count(name) > 0) {
+      continue;
+    }
+    const std::string hint = name.rfind("auth.roles.admin", 0) == 0
+                                 ? "admin takes no entries and is never subject to the lists"
+                                 : "the keys are auth.roles.<viewer|operator|configurator>.<GET|POST|PUT|DELETE>";
+    std::string message = name;
+    message += ": unknown key under auth.roles (";
+    message += hint;
+    message += ')';
+    RCLCPP_FATAL(get_logger(), "%s", message.c_str());
+    throw std::runtime_error(message);
+  }
+  auth::RoleLists role_lists;
+  for (const char * role : list_roles) {
+    for (const char * method : list_methods) {
+      const std::string key = list_key(role, method);
+      declare_parameter(key, std::vector<std::string>{"/**"});
+      auto entries = get_parameter(key).as_string_array();
+      if (entries != std::vector<std::string>{"/**"}) {
+        role_lists.entries[string_to_role(role)][method] = std::move(entries);
+      }
+    }
+  }
+  declare_parameter("auth.hide_inaccessible", false);
+  role_lists.hide_inaccessible = get_parameter("auth.hide_inaccessible").as_bool();
 
   // The three parameters that carry secrets are never declared with their
   // value: the parameter services serve it to every participant on the domain.
@@ -764,6 +811,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(get_logger(), "Authentication: disabled");
     auth_config_ = AuthConfig{};
   }
+
+  auth_config_.role_lists = std::move(role_lists);
 
   apply_effective_auth_parameters(auth_enabled, effective_require_auth_for);
 

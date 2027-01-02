@@ -42,6 +42,7 @@
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/dto/operations.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/list_filter.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -1056,6 +1057,12 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   }
   const auto entity_info = *entity_result;
 
+  auto view = ctx_.view(req);
+  if (!view) {
+    return tl::make_unexpected(view.error());
+  }
+  const ListFilter filter(*view, entity_info.type, entity_id, "operations");
+
   // Delegate to plugin OperationProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
     auto * pmgr = ctx_.services().plugin_manager();
@@ -1067,7 +1074,28 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
     try {
       auto result = op_prov->list_operations(entity_id);
       if (!result) {
-        return tl::make_unexpected(make_provider_error(result.error(), entity_id));
+        return tl::make_unexpected(scrubbed(make_provider_error(result.error(), entity_id), filter));
+      }
+      auto & plugin_items = result->items;
+      if (filter.active() && std::any_of(plugin_items.begin(), plugin_items.end(), [](const dto::OperationItem & item) {
+            return item.id.empty();
+          })) {
+        return tl::make_unexpected(HandlerContext::rbac_refusal(403, "The list of this collection cannot be filtered"));
+      }
+      filter.keep_in(plugin_items, [](const dto::OperationItem & item) -> const std::string & {
+        return item.id;
+      });
+      if (filter.active() && result->x_medkit.has_value()) {
+        if (result->x_medkit->total_count.has_value()) {
+          result->x_medkit->total_count = plugin_items.size();
+        }
+        if (result->x_medkit->peer_dropped_items.has_value()) {
+          keep_shown_dropped(*result->x_medkit->peer_dropped_items, filter);
+        }
+        result->x_medkit->contributors.reset();
+        result->x_medkit->partial.reset();
+        result->x_medkit->failed_peers.reset();
+        result->x_medkit->peer_failures.reset();
       }
       return *result;
     } catch (const std::exception & e) {
@@ -1324,6 +1352,25 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   http::qualify_ambiguous_ids(collection.items, [](const dto::OperationItem & item) {
     return item.x_medkit.has_value() && item.x_medkit->member_ids.has_value() ? &*item.x_medkit->member_ids : nullptr;
   });
+
+  // A grant with a member half names the owning member whatever the member count, as for configurations.
+  if (filter.active() && entity_info.type != EntityType::APP) {
+    for (auto & item : collection.items) {
+      if (filter.keeps(item.id) || item.id.find(':') != std::string::npos || !item.x_medkit.has_value() ||
+          !item.x_medkit->member_ids.has_value() || item.x_medkit->member_ids->size() != 1) {
+        continue;
+      }
+      auto qualified = http::make_member_qualified_id(item.x_medkit->member_ids->front(), item.id);
+      if (filter.keeps(qualified)) {
+        item.id = std::move(qualified);
+      }
+    }
+  }
+
+  filter.keep_in(collection.items, [](const dto::OperationItem & item) -> const std::string & {
+    return item.id;
+  });
+  keep_shown_dropped(fan_out.dropped_items, filter);
 
   if (fan_out.partial || !fan_out.dropped_items.empty()) {
     dto::XMedkitCollection xm;

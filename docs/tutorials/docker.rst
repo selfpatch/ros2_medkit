@@ -445,6 +445,13 @@ works with or without it:
      retries: 3
      start_period: 15s
 
+With a narrowed role list (``auth.roles.*``), or with
+``auth.hide_inaccessible: true`` alone, ``auth.public_routes`` may name only
+three routes: ``/``, ``/health`` and ``/version-info``, each with or without the
+one trailing ``/`` the router accepts, not their ``/docs`` addresses.
+``GET /api/v1/health`` is one of them; any other entry stops the gateway at
+start. The probe above, which accepts 401, needs no entry at all.
+
 Production Considerations
 -------------------------
 

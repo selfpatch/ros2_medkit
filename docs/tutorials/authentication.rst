@@ -245,6 +245,443 @@ change to how the system is configured. Tearing an entity down
 (``PUT /{entity}/status/shutdown`` and ``force-shutdown``) is ``configurator``,
 while bringing one up or restarting it is ``operator``.
 
+.. _role-lists:
+
+Narrowing a role with lists
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The table above is the ceiling. Three roles, ``viewer``, ``operator`` and
+``configurator``, can be narrowed with one list per HTTP method:
+``auth.roles.<role>.<METHOD>`` for ``GET``, ``POST``, ``PUT`` and ``DELETE``.
+A list can only take access away. ``admin`` takes no list and is never
+subject to them.
+
+.. code-block:: yaml
+
+   auth:
+     enabled: true
+     require_auth_for: "all"
+     roles:
+       viewer:
+         GET: ["/faults"]              # the global fault list, nothing else
+       operator:
+         GET: ["/**/operations"]       # plus operations on every entity
+         POST: ["/**/operations"]      # start them
+         PUT: [""]                     # no data writes
+         DELETE: [""]                  # no execution cleanup
+
+Rules:
+
+* A list that is absent, or ``["/**"]``, allows everything the role's level
+  allows. ``[""]`` (how a ROS 2 YAML file writes an empty sequence) adds no
+  entries: for that method the role keeps only what a weaker role is allowed
+  (see the rule on stronger and weaker roles below), which for ``viewer`` is
+  nothing.
+* An entry is an address relative to ``/api/v1``. ``/faults`` is the global
+  fault list and ``/faults/stream``. ``/**/data`` and ``/*/*/data`` mean the
+  same: the ``data`` family of every area, component, app and function, the
+  collection and everything under it. A family entry does not open the entity
+  itself (``/apps/x``), the entity lists (``/apps``) or other families.
+  ``/**/docs`` opens ``GET <entity>/docs`` for every entity. A request for
+  ``<address>/docs`` is allowed whenever ``GET <address>`` is.
+* An entry can name entities. The first segment is the type (``areas``,
+  ``components``, ``apps``, ``functions`` or ``*`` for any), the second an id
+  pattern in which ``*`` matches any run of characters. ``/apps/diagnostics``
+  is a whole entity. ``/apps/diagnostics/operations`` is one family of it.
+  ``/apps/*`` is every app and also the app list. ``/components/engine*`` is
+  every component whose id starts with ``engine``. An id holds letters,
+  digits, ``_``, ``-`` and ``*``.
+* Families a list can name, called the landed families: ``data``,
+  ``data-categories``, ``data-groups``, ``operations``, ``configurations``,
+  ``faults``, ``logs``, ``status``, ``docs``, the relations ``components``,
+  ``subareas``, ``contains``, ``subcomponents``, ``hosts``, ``depends-on``,
+  ``is-located-on`` and ``belongs-to``, and the global ``/faults``. Every other
+  family is closed to role lists, for example ``bulk-data``, ``triggers``,
+  ``locks``, ``scripts`` and ``/updates``: an entry that names one stops the
+  gateway at start.
+* An entry can name one resource after a family or after ``/faults``:
+  ``/apps/battery_monitor/data/battery_state``, ``/areas/navigation/faults/*``,
+  ``/apps/diagnostics/status/restart``, ``/faults/stream``. The resource id is
+  matched whole, and ``*`` in it matches any run of characters, ``/`` included:
+  ``data/battery`` does not open the topic ``battery/cell/voltage``, and
+  ``data/battery*`` opens both. ``*`` is the only special character, so ``.``,
+  ``+`` and ``(`` in a parameter name stand for themselves. A resource ID with a
+  ``/`` in it is accepted only where the route takes several segments (a topic,
+  an operation, the last segment of a parameter name); on a single-segment
+  position such as a fault code the entry can never match and ends the process
+  at start. A resource name
+  that holds ``*`` cannot be granted on its own. The leading ``/`` of a topic
+  is left out of the entry (``/apps/x/data/battery``, not ``data//battery``);
+  an id is compared without a leading or trailing ``/``, so ``battery``,
+  ``/battery`` and ``%2Fbattery`` are one address. An id with a member prefix
+  on an aggregated address (``/components/c/data/app:battery``) is matched on that address with the member
+  prefix as written and the topic after it compared like a bare id, so
+  ``app:battery``, ``app:/battery`` and ``app:%2Fbattery`` are one address.
+* A resource entry covers the resource and its sub-routes: a ``POST`` entry on
+  ``/apps/x/operations/calibrate`` opens ``.../calibrate/executions``, and the
+  ``GET`` and ``DELETE`` entries open ``.../executions/<id>``. On its own it
+  does not open the collection list (``/apps/x/data``), the entity
+  (``/apps/x``) or the entity list (``/apps``): each needs an entry of its own.
+  With ``auth.hide_inaccessible`` a ``GET`` entry on a resource of ``data``,
+  ``operations``, ``configurations`` or ``faults`` opens all three as the way to
+  it, and the lists show only what the role may read (see :ref:`role-view`).
+  Either way a list never shows a resource the role was not given. Literal
+  sub-routes are resources:
+  ``status/restart`` and ``logs/configuration`` can be granted alone, and a
+  ``PUT`` entry on ``/apps/x/status/restart`` does not open ``status/shutdown``.
+  An entry that no route of its method can match at the role's level ends the
+  process at start, for example a ``GET`` entry on ``status/restart``.
+* Granting a route with side effects grants it for that resource: a ``POST``
+  entry on an operation lets the role start it, a ``DELETE`` entry on faults
+  clears them.
+* Order and repetition do not matter.
+* A stronger role is allowed wherever a weaker role is, plus what its own lists
+  add. A weaker role gains nothing from a stronger role's entries. A stronger
+  role left at its defaults keeps everything its level allows while a weaker
+  one is narrowed. What a weaker role contributes is what it can actually do:
+  ``viewer`` has no ``POST`` route, so its ``POST`` list gives ``operator``
+  nothing.
+* A whole-entity entry covers the entity, its families listed above, and every
+  entity below it: an area covers its sub-areas and components, a component
+  covers its sub-components and apps. The gateway walks up from the requested
+  entity through its area, its component and its parent component on each
+  request, so an entity that appears later is covered from its first request.
+  A parent that is not a known entity grants nothing, and a loop in the parents
+  ends the walk. A function does not cover the apps it hosts. A family entry
+  covers that family of the matching entities only, not the entities below.
+* Aggregated addresses are addresses of their own. A parameter, operation or
+  topic granted on an app is not granted through that app's component, area or
+  function, with or without the ``<app>:`` prefix of the id, until an entry
+  covers that address.
+* On a component, area or function an item of ``data``, ``operations`` or
+  ``configurations`` can be named ``<member>:<item>``. The ID is split where the
+  family's handler splits it: in ``configurations`` at the first ``:`` after a
+  member other than the entity itself, in ``data`` and ``operations`` at the
+  first ``:`` on an area, a function or a component that hosts an app. An entry
+  on that address without a member half
+  (``/components/rig/configurations/gain``) is compared with the item half: it
+  covers the bare ``gain`` and ``<member>:gain`` for every member of the entity.
+  An entry with a member half (``/components/rig/configurations/app_one:gain``)
+  is compared with the whole ID and covers that member's item only, not the bare
+  ID. A ``*`` in the member half selects every member it matches: ``*:gain``
+  covers ``<member>:gain`` for every member. An ID that is not split is one
+  name: on the component ``rig`` the ID ``rig:gain`` is a parameter of that name,
+  covered by ``rig:gain`` and not by ``gain``.
+* Data is bound to the entity for a narrowed role. ``GET`` and ``PUT`` on
+  ``/<entity>/data/<id>`` serve only a topic that is in the data list of the
+  entity of the route's type (an app and a component can share an id), whatever the topic's spelling (leading ``/``, ``%2F``). Any other topic
+  answers 404 ``x-medkit-ros2-topic-unavailable``, before the request is
+  forwarded to a peer. Without this a granted app would be a door to every
+  topic on the graph. In ``manifest_only`` discovery an entity's data list is
+  empty, so a narrowed role reads no data there; use ``hybrid``. A role at its default lists, and a gateway with
+  authentication off, are not bound. A plugin entity's provider decides what
+  its entity serves.
+* A write needs read. A ``POST``, ``PUT`` or ``DELETE`` list may not reach a
+  route that the role's ``GET`` lists do not grant, and the default ``["/**"]``
+  is not exempt: with a narrowed ``GET`` and an untouched ``PUT`` the role would
+  keep every ``PUT`` its level allows. Set such a list to ``[""]`` or narrow it.
+  At start the gateway compares entries without seeing the entity tree, so a
+  whole-entity ``GET`` entry on an area or a component is taken to possibly
+  cover any entity below it. On each request a narrowed role's write is allowed
+  only on an address its ``GET`` grants cover at that moment.
+* A narrowed role is refused on every address of that method that no entry
+  covers, whatever the route would have answered, and before the request body
+  is read. The refusal is HTTP 403 with the OAuth2 body ``insufficient_scope``.
+* Always allowed, whatever the lists say: ``/``, ``/health``, ``/version-info``,
+  the main ``/docs`` and ``/auth/*``. ``HEAD``, ``PATCH`` and ``OPTIONS``
+  requests are not touched by lists.
+* Lists need every request to be authenticated: ``auth.enabled`` true and
+  ``require_auth_for: "all"`` in force. The environment is taken into account,
+  so ``MEDKIT_JWT_SECRET`` forcing ``all`` over a ``write`` parameter starts.
+  With a narrowed list ``auth.public_routes`` may name only ``/``, ``/health``
+  and ``/version-info``, each with or without the one trailing ``/`` the router
+  accepts (``GET /api/v1/health/``), not their ``/docs`` addresses
+  (``GET /api/v1//docs``, ``GET /api/v1/health/docs``); ``GET /api/v1/health``
+  for a container probe is the intended case.
+* No entry can grant a family closed to role lists, such as cyclic
+  subscriptions, triggers, fault triggers, locks, scripts, bulk data or
+  updates. A role whose list for a method is narrowed reaches them with that
+  method only where a weaker role whose level has the route is allowed it by its
+  own list for that method, a list at its default included. A write of a role
+  with any narrowed list also needs a ``GET`` grant of the address, from its own
+  ``GET`` list or from that of a weaker role whose level reads the address. A
+  role whose lists are all at their default (``["/**"]``) keeps them.
+* A trailing ``/`` is authorized exactly like the same path without it.
+* The gateway the client talks to takes the decision, on its own entity ids,
+  before it forwards anything. A request it refuses does not reach a peer, and
+  the peer does not have to carry the same lists. For a narrowed role the data
+  of a peer's entity is bound to the data list the peer reported to this
+  gateway, as for a local entity. Its operations and configurations are
+  forwarded once an entry covers the address.
+* In ``runtime_only`` discovery an app id is the bare node name and can move to
+  another node, and there are no areas. The gateway logs one warning at start
+  for each entry that names an app, and for each area entry, the wildcard
+  ``/areas/*`` included. The host component covers the
+  apps only while ``discovery.runtime.default_component.enabled`` is true.
+  Entries for areas and sub-components need a manifest (``manifest_only`` or
+  ``hybrid``). Functions exist in ``runtime_only`` too, one per top-level
+  namespace, while ``discovery.runtime.create_functions_from_namespaces`` is
+  true (the default). A narrowed list with ``hybrid`` discovery
+  that fell back to ``runtime_only`` (the manifest is missing or does not load)
+  stops the gateway at start.
+
+A complete configuration for three user levels is in :ref:`role-lists-example`.
+
+Anything the gateway cannot honour ends the process at start, with one line
+that names the parameter, and the entry when the rule is about one. The list of
+messages is in :ref:`role-list-refusals`.
+
+.. _role-view:
+
+Showing a role only what it may read
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Without further configuration a role refused on ``/apps`` cannot find the entity
+it was granted. With ``auth.hide_inaccessible: true`` the gateway builds the
+role's view: what the role may ``GET``, and the way to it. The flag needs the
+same authentication as the lists (``auth.enabled`` true, ``require_auth_for:
+"all"``) and the same restrictions on ``auth.public_routes``.
+
+* The four entity lists are always readable. They hold exactly the entities the
+  role sees.
+* A role sees an entity when an entry of its ``GET`` list (its own or a weaker
+  role's) names it in any form (whole entity, a family of it, a resource of
+  it), when a whole-entity entry names one of its ancestors, or when it is an
+  ancestor of an entity the role sees. An area above a granted app is seen as a
+  container: ``GET /areas/<id>`` answers with the area's identity and a
+  ``capabilities`` array holding only the collections and relations the role
+  can open there. The URI fields of the response stay. A family entry
+  (``/**/status``) makes an entity visible only when that family has a ``GET``
+  route for the entity's type.
+* ``capabilities`` names only collections and relations a ``GET`` is not refused
+  on. A relation list is readable when it leads from a visible entity to a visible
+  one (``subareas``, ``components``, ``contains`` of an area, ``subcomponents``
+  and ``hosts`` of a component) and holds only visible entities. Any other
+  relation list of the entity (``depends-on``, ``is-located-on``,
+  ``belongs-to``) is refused unless an entry grants it.
+* An entity the role does not see is refused on its detail and is absent from
+  every list and every member field: the entity lists, every relation list, the
+  ``capabilities`` array (both copies, the root one and the one under
+  ``x-medkit``) and ``x-medkit.hosts`` of a function. A listed entity is one
+  whose own address a ``GET`` does not refuse, and the other way round.
+* References stay as they are: ``depends_on`` and ``is_located_on`` of an entity
+  and the reporting sources of a fault are not filtered.
+* ``admin``, and a role whose ``GET`` list is the default, see every entity and
+  resource, and those responses are the ones a gateway without the flag gives.
+  The ``/docs`` documents are the exception, below.
+* A relation list names an entity the gateway does not hold (a declared
+  ``depends_on`` target that does not exist) when a ``GET`` of that entity's
+  address is not refused.
+* Entities are read for each request, so a node that appears is hidden from a
+  role that no entry matches from its first request.
+* ``GET <address>/docs`` is readable when ``GET <address>`` is, the way to the
+  granted included. An entity or resource document holds exactly the operations
+  the role may call on that entity, and the paths that carry at least one of
+  them: a path with no ``GET`` route, such as ``PUT /apps/<id>/status/start``,
+  stays when the role may call its ``PUT``. An item route such as
+  ``GET /apps/<id>/configurations/{config_id}`` stays when the role may call it
+  on every resource, or on one resource an entry names on that entity. The main
+  ``GET /docs`` holds
+  the operations the role can call on at least one address, judged per route from
+  the lists; plugin routes are ``admin``-only and absent. This holds for every
+  role but ``admin``, its lists at their defaults or not: a role at its default
+  lists loses the operations above its level and the plugin routes. ``admin``
+  gets the document a gateway without the flag serves. The ``security`` of each
+  operation and the ``components`` section are unchanged. The document cache
+  keeps each role's documents apart.
+
+Resource lists
+^^^^^^^^^^^^^^
+
+The same rule applies to the lists of ``data``, ``operations``,
+``configurations`` and ``faults`` of every entity type, aggregated addresses
+included: a list holds exactly the resources whose own address a ``GET`` does
+not refuse.
+
+* A collection in which an entry grants a resource is readable even when no entry
+  covers the whole collection. It holds the granted resources that exist, and it
+  is empty before the first one exists. A collection in which no entry grants a
+  resource is refused. A role that holds the whole collection gets the full list.
+* A parameter the role may not read is absent from the configurations response
+  everywhere: as an item, in the copy under ``x-medkit.parameters`` and in any
+  count (``x-medkit.count`` and ``total_count`` of data, operation and fault lists).
+* The member and node fields of a list name only members and nodes that own a resource
+  the role is shown: ``source_ids``, ``aggregation_sources`` and ``queried_nodes``.
+  ``peer_dropped_items`` leaves out the items the role may not read; an entry without a
+  ``source_id`` names no item and stays. An item keeps its
+  own ID (``app:param``) and its provenance.
+* ``unavailable_nodes`` and ``failed_nodes`` name a node only when the role holds the
+  whole collection or an entry names the node's member with a member half; a ``*`` in
+  the member half names every member it matches. An entry without a member half
+  (``gain``, ``*``) makes every member asked, but names none.
+* A bulk configuration delete (``DELETE <entity>/configurations``) needs a ``GET`` grant
+  of the whole collection, because a write needs read, so its answer is not filtered.
+* A configuration or operation granted with a member half
+  (``/components/rig/configurations/app_one:gain``,
+  ``/components/rig/operations/app_one:calibrate``) is listed under that ID on any
+  component, area or function, also one with a single app. A data list names its items
+  by topic path, and names one ``<member>:<path>`` only when two gateways each contribute
+  an item under that path. A data grant with a member half
+  (``/components/rig/data/app_one:battery``) opens that address and lists only such a
+  qualified copy (``app_one:/battery``). Grant the topic path
+  (``/components/rig/data/battery``) to see the topic listed under its path.
+* An error of a collection the role holds only in part, forwarded or returned by a plugin, keeps
+  its status and ``error_code`` and carries a fixed message and nothing else. Every forwarded
+  answer of such a collection that is not a 200 is answered so, also one that is not JSON or not
+  a JSON object; it carries an ``error_code`` only when the peer sent one in a JSON object. The
+  ``x-medkit`` of a plugin or forwarded list keeps only the counts, ``peer_dropped_items``, the
+  member and node lists and ``parameters`` the gateway recomputes. A forwarded 200 answer that is
+  not a JSON object is ``403``.
+* ``component_count`` of an area's fault list counts the components that own a shown fault,
+  app-backed and external. The field is left out when a shown fault comes from a source that
+  no component owns here, and when a shown fault came from a peer.
+* A configuration list is the only list that asks member nodes; data and operation
+  lists are read from the discovery cache. A configuration list does not ask a member
+  that no entry names. An entry such as ``/components/rig/configurations/app_one:gain``
+  names ``app_one``. An entry without a member half
+  (``/components/rig/configurations/gain`` or ``*``) cannot name its owner before
+  asking, so every member is asked. A member that another gateway owns is asked through
+  that gateway, one request per member, and its items are listed as ``member:name``.
+* An entry without a member half covers the item in every member, as the rules above
+  say: ``gain`` covers ``app_one:gain`` and ``app_two:gain``, which are listed and can
+  be read. An entry with a member half does not cover the bare ID.
+* Lists merged from peer gateways and lists returned by plugins are filtered by the
+  ID field of the collection (``id``, ``fault_code``, or the string itself). A
+  plugin list whose ``items`` is not an array, or has an element without a usable ID,
+  is served only to a role that holds the whole collection and is refused to any other.
+* What a peer answers for a remote entity - its detail, its relation lists and its
+  collection lists - is filtered on this gateway by the same view before it is sent.
+  The answer is first rewritten to the IDs this gateway serves, as every forwarded
+  answer is, so the view judges and lists an entity this gateway renamed on collision
+  under that name (``<peer>__<id>``). The detail of a function keeps in
+  ``x-medkit.hosts`` only the hosts the role sees. The ``count`` and ``total_count``
+  of ``x-medkit`` follow the shown items, and in a collection list that names
+  ``aggregation_sources`` ``app_count`` and ``host_count`` follow the shown sources. Other top-level fields of the body pass as the peer sent them.
+  The peer runs no lists of its own. In a forwarded configuration list the nodes
+  that did not answer (``unavailable_nodes``, ``failed_nodes``) are left out, because
+  this gateway cannot tell which items they own.
+* Logs are one collection: granted or refused whole, never filtered per entry.
+* On an entity whose faults come from the fault manager, ``GET`` and ``DELETE`` of
+  ``<entity>/faults/<code>`` answer a code the entity does not hold with one ``404``,
+  whether the code exists on another entity or not. On a plugin entity with its own
+  fault provider the plugin answers a code the fault manager does not hold for that
+  entity, except ``DELETE`` of a code the fault manager holds for another entity: the
+  gateway refuses it with its own ``404``.
+* A fault record can be held by several entities. When a lock on one the role does not
+  see refuses the clear, the ``409`` names neither that entity nor its lock.
+
+Limits: the flag filters entity lists, relation lists, ``capabilities``, the
+member fields of an entity, the resource lists above and the ``/docs`` documents.
+The global ``/faults`` and ``/faults/stream``, ``GET /``, ``/health`` and
+``/version-info`` are not changed by it. A fault's ``reporting_sources`` and the
+``member_ids`` of a list item are provenance of an item the role is shown and
+stay. The entities a role sees are read from one snapshot of the entity tree,
+taken when the request's decision or its filter first needs it; other reads of
+the same request can see a newer state. Every element a list shows was readable
+at some instant of the request, and a ``GET`` of it a moment later can still
+answer 404 when the entity has gone.
+
+.. _role-lists-example:
+
+Example for three user levels
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Four clients use the robot. The developer (``admin``) and the field tuner
+(``configurator``) keep everything their level allows. The technician
+(``operator``) reads the battery state, the faults of the navigation area and the
+diagnostic operations, starts those operations and clears single faults of the
+area. The monitor (``viewer``) reads the global fault list and nothing else.
+With ``auth.hide_inaccessible`` each of them is shown only that.
+
+Area entries need a manifest. This one (``robot_manifest.yaml``) declares the
+area ``navigation`` and three apps in it:
+
+.. code-block:: yaml
+
+   manifest_version: "1.0"
+   metadata:
+     name: "robot"
+     version: "1.0.0"
+   areas:
+     - id: navigation
+       name: "Navigation"
+   components:
+     - id: nav-computer
+       name: "Navigation computer"
+       area: navigation
+   apps:
+     - id: battery_monitor
+       name: "Battery monitor"
+       is_located_on: nav-computer
+       ros_binding: {node_name: battery_monitor, namespace: /}
+     - id: diagnostics
+       name: "Diagnostics"
+       is_located_on: nav-computer
+       ros_binding: {node_name: diagnostics, namespace: /}
+     - id: lidar
+       name: "Lidar"
+       is_located_on: nav-computer
+       ros_binding: {node_name: lidar_sensor, namespace: /perception/lidar}
+
+The gateway configuration (``robot_params.yaml``). The operator's ``PUT`` list
+is empty because an untouched one would be wider than its ``GET`` list. Replace
+the secret and the client secrets as described in :ref:`auth-basic-setup`, and
+set the manifest path:
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       discovery:
+         mode: "hybrid"                # area entries need a manifest
+         manifest_path: "/path/to/robot_manifest.yaml"
+       auth:
+         enabled: true
+         jwt_secret: "CHANGE-ME-use-openssl-rand-base64-32"
+         require_auth_for: "all"
+         hide_inaccessible: true
+         clients:
+           - "developer:REPLACE_WITH_STRONG_SECRET:admin"
+           - "tuner:REPLACE_WITH_STRONG_SECRET:configurator"
+           - "technician:REPLACE_WITH_STRONG_SECRET:operator"
+           - "monitor:REPLACE_WITH_STRONG_SECRET:viewer"
+         roles:
+           viewer:                     # the global fault list, nothing else
+             GET: ["/faults"]
+           operator:                   # technician: viewer plus this
+             GET:
+               - "/areas/navigation/faults"
+               - "/apps/battery_monitor/data/battery_state"
+               - "/apps/diagnostics/operations"
+             POST: ["/apps/diagnostics/operations"]
+             PUT: [""]
+             DELETE:
+               - "/apps/diagnostics/operations"
+               - "/areas/navigation/faults/*"
+           # configurator takes no entries: field tuner, everything its level allows
+           # admin takes no entries: developer, everything
+
+.. code-block:: bash
+
+   ros2 launch ros2_medkit_gateway gateway.launch.py config_file:=robot_params.yaml
+
+What each client gets:
+
+* ``monitor``: ``GET /faults`` and ``/faults/stream``. The four entity lists
+  answer and are empty, and every entity is refused. ``GET /docs`` describes
+  the server routes, the entity lists and the fault list.
+* ``technician``: ``/areas`` lists ``navigation`` and ``/apps`` lists
+  ``battery_monitor`` and ``diagnostics``. ``GET /apps/battery_monitor/data``
+  lists ``battery_state`` only. ``POST
+  /apps/diagnostics/operations/<operation>/executions`` starts an operation and
+  ``DELETE /areas/navigation/faults/<code>`` clears one fault. Refused:
+  ``DELETE /areas/navigation/faults``, ``DELETE /faults``, writing a topic, the
+  ``lidar`` app and every configuration.
+* ``tuner``: every route of its level, for example
+  ``PUT /apps/diagnostics/configurations/<parameter>``. Its ``GET /docs`` leaves
+  out the ``admin``-only operations and the plugin routes.
+* ``developer``: everything.
+
 Where the table comes from
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -271,6 +708,8 @@ Two consequences worth knowing:
   the document publishes no roles at all. With it true, ``require_auth_for``
   still decides how much is checked - under ``write`` a GET is served without a
   token even though its operation names the role the table would grant.
+
+.. _auth-basic-setup:
 
 Basic Setup
 -----------
@@ -305,7 +744,7 @@ Basic Setup
    .. code-block:: bash
 
       ros2 launch ros2_medkit_gateway gateway.launch.py \
-        extra_params_file:=auth_params.yaml
+        config_file:=auth_params.yaml
 
 Using Authentication
 --------------------

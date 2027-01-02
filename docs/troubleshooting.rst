@@ -248,6 +248,42 @@ Check your role has the required permission:
 - ``configurator`` - Operator + configurations
 - ``admin`` - Full access
 
+If the role should reach the route, check ``auth.roles.<role>.<METHOD>`` too: a
+list narrows the role below its built-in level, and the refusal looks the same
+(HTTP 403, ``insufficient_scope``). A gateway that exits at start with a line
+naming ``auth.roles`` has a list it cannot honour; see :ref:`role-list-refusals`.
+
+A role with a narrowed list that asks for a topic through an entity and gets
+HTTP 404 ``x-medkit-ros2-topic-unavailable`` has asked for a topic that is not
+in that entity's own data list. List the entity's data with a token that may
+read it, and use an id from the list. In ``runtime_only`` discovery an entry for
+an app names the bare node name, and an entry for an area grants nothing
+because that mode has no areas.
+
+A role that finds an entity list empty, or an entity missing from it, with
+``auth.hide_inaccessible: true`` is shown only what its ``GET`` lists grant and
+the way to it (see :ref:`role-view`). List the same entity as ``admin``, then
+check that an entry of the role names it, one of its ancestors as a whole
+entity, or something below it. An entity that appeared a moment ago is judged
+against the entries from its first request. The same goes for a resource missing
+from a ``data``, ``operations``, ``configurations`` or ``faults`` list: an entry must
+cover its ID. On a component, area or function an entry without a member half
+(``.../configurations/gain``) covers ``gain`` in every member, and a configuration list
+then asks every member; an entry with a member half (``.../configurations/app:gain``)
+covers and asks that member only, and a ``*`` in the member half (``*:gain``) every
+member it matches. Member halves are read in ``data``, ``operations`` and
+``configurations``, not in ``faults``. A data list there names its items by topic path,
+and qualifies one with its member only when two gateways each contribute it, so grant the
+topic path to see a topic listed; a grant with a member half lists only such a qualified
+copy.
+
+A role that finds operations missing from ``GET /docs``, or paths missing from an
+entity's ``/docs``, with ``auth.hide_inaccessible: true`` is described only what it
+may use: the main document leaves out the operations no entry of the role can reach
+(and every plugin route), a scoped document leaves out the operations the role may
+not call there and the paths left with none. Compare with ``admin``'s document of
+the same path, and read the role's lists for the method of the missing operation.
+
 **Token refresh fails**
 
 A refresh answers with the same refresh token, which is reused until it

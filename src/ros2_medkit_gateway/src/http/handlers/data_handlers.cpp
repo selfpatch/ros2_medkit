@@ -44,6 +44,7 @@
 #include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/list_filter.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -264,6 +265,41 @@ std::optional<ErrorInfo> dispatch_data_item(const HandlerContext & ctx, const ht
   return std::nullopt;
 }
 
+/// For a caller whose role has a narrowed list, an item is served only when it is in
+/// the addressed entity's own data list. The entity is judged by this gateway's
+/// cache, so the check holds before a peer or a plugin is asked.
+std::optional<ErrorInfo> data_binding_refusal(const HandlerContext & ctx, const http::TypedRequest & req,
+                                              const std::string & entity_id, const std::string & topic_name) {
+  auto caller = ctx.caller(req);
+  if (!caller) {
+    return caller.error();
+  }
+  if (!caller->has_value() || !(*caller)->narrowed) {
+    return std::nullopt;
+  }
+  const auto & cache = ctx.services().entity_cache();
+  const SovdEntityType type = extract_entity_type_from_path(req.path());
+  // An entity this gateway does not know is left to validation. A plugin entity is
+  // served by its provider, which decides what the entity holds.
+  const auto info = ctx.get_entity_info(entity_id, type);
+  if (info.type == EntityType::UNKNOWN || info.is_plugin) {
+    return std::nullopt;
+  }
+  auto addressed = address_data_item(cache, type, entity_id, topic_name, false);
+  if (!addressed) {
+    return addressed.error();
+  }
+  const auto aggregated = cache.get_entity_data(type, entity_id);
+  const bool listed = std::any_of(aggregated.topics.begin(), aggregated.topics.end(), [&](const TopicData & topic) {
+    return topic.name == addressed->full_topic_path;
+  });
+  if (listed) {
+    return std::nullopt;
+  }
+  return make_error(404, ERR_X_MEDKIT_ROS2_TOPIC_UNAVAILABLE, "Topic not found",
+                    json{{"entity_id", entity_id}, {"topic_name", topic_name}});
+}
+
 /// Build the typed x-medkit per-item payload for the list endpoint.
 dto::XMedkitDataItem build_list_item_xmedkit(const std::string & topic_name, const std::string & direction,
                                              const std::string & topic_type, TypeSchemaProvider & type_schemas) {
@@ -388,6 +424,15 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
   }
   const auto entity_info = *entity_result;
 
+  auto view = ctx_.view(req);
+  if (!view) {
+    return tl::make_unexpected(view.error());
+  }
+  const ListFilter filter(*view, entity_info.type, entity_id, "data");
+  const auto unfilterable = []() {
+    return tl::make_unexpected(HandlerContext::rbac_refusal(403, "The list of this collection cannot be filtered"));
+  };
+
   // Delegate to plugin DataProvider for plugin-owned entities.
   if (entity_info.is_plugin) {
     auto * pmgr = ctx_.services().plugin_manager();
@@ -416,6 +461,9 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
             }
           }
         }
+        if (!filter_list_body(filter, *via_route, "id")) {
+          return unfilterable();
+        }
         return dto::DataListResult{std::move(*via_route)};
       }
       return tl::make_unexpected(
@@ -424,7 +472,7 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     try {
       auto result = data_prov->list_data(entity_id);
       if (!result) {
-        return tl::make_unexpected(make_provider_error(result.error(), entity_id));
+        return tl::make_unexpected(scrubbed(make_provider_error(result.error(), entity_id), filter));
       }
       // The plugin returns an opaque `DataListResult`. Pass it through verbatim:
       // the per-item shape is decided by the plugin (the in-tree OPC-UA plugin
@@ -432,6 +480,9 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
       // `Collection<DataItem>` would silently drop every field outside
       // {id,name,category} (JsonReader is lenient). The opaque envelope is the
       // contract for exactly this case.
+      if (!filter_list_body(filter, result->content, "id")) {
+        return unfilterable();
+      }
       return std::move(*result);
     } catch (const std::exception & e) {
       MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin DataProvider threw for entity '%s': %s", entity_id.c_str(),
@@ -607,15 +658,31 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
       return item.x_medkit.has_value() && item.x_medkit->member_ids.has_value() ? &*item.x_medkit->member_ids : nullptr;
     });
 
+    filter.keep_in(response.items, [](const dto::DataItem & item) -> const std::string & {
+      return item.id;
+    });
+
     dto::DataListXMedkit xm;
     xm.entity_id = entity_id;
     if (aggregated.is_aggregated) {
       xm.aggregated = true;
       xm.aggregation_sources = aggregated.source_ids;
       xm.aggregation_level = aggregated.aggregation_level;
+      if (filter.active()) {
+        std::unordered_set<std::string> shown_members;
+        for (const auto & item : response.items) {
+          if (item.x_medkit.has_value() && item.x_medkit->member_ids.has_value()) {
+            shown_members.insert(item.x_medkit->member_ids->begin(), item.x_medkit->member_ids->end());
+          }
+        }
+        keep_named(*xm.aggregation_sources, shown_members);
+      }
     }
     xm.total_count = response.items.size();
     apply_fan_out_observability(xm, fan_out);
+    if (xm.peer_dropped_items.has_value()) {
+      keep_shown_dropped(*xm.peer_dropped_items, filter);
+    }
     response.x_medkit = std::move(xm);
     // Serialize the typed runtime collection into the opaque envelope. The wire
     // shape ({items:[...], x-medkit:{...}}) is byte-identical to the previous
@@ -645,6 +712,10 @@ http::Result<dto::DataValue> DataHandlers::get_data_item(const http::TypedReques
     return tl::make_unexpected(topic_result.error());
   }
   const std::string topic_name = *topic_result;
+
+  if (auto refused = data_binding_refusal(ctx_, req, entity_id, topic_name)) {
+    return tl::make_unexpected(*refused);
+  }
 
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
@@ -730,6 +801,10 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     return tl::make_unexpected(topic_result.error());
   }
   const std::string topic_name = *topic_result;
+
+  if (auto refused = data_binding_refusal(ctx_, req, entity_id, topic_name)) {
+    return tl::make_unexpected(*refused);
+  }
 
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {

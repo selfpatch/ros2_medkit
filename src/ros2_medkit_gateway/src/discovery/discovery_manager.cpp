@@ -61,6 +61,7 @@ bool DiscoveryManager::initialize(const DiscoveryConfig & config) {
                     "No manifest_path set for hybrid mode. Falling back to runtime_only. "
                     "This fallback is deprecated and will be removed in a future release.");
         config_.mode = DiscoveryMode::RUNTIME_ONLY;
+        hybrid_fallback_cause_ = "discovery.manifest_path is empty";
         build_pipeline();
         return true;
       }
@@ -75,6 +76,7 @@ bool DiscoveryManager::initialize(const DiscoveryConfig & config) {
                     "Manifest load failed in hybrid mode. Falling back to runtime_only. "
                     "This fallback is deprecated and will be removed in a future release.");
         config_.mode = DiscoveryMode::RUNTIME_ONLY;
+        hybrid_fallback_cause_ = "the manifest at " + config.manifest_path + " failed to load";
         manifest_manager_.reset();
         build_pipeline();
         return true;
