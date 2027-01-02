@@ -20,8 +20,10 @@ fail() {
 }
 
 # Exported functions replace the commands in the helper's own shell.
+# rosdep answers with ROSDEP_EXIT_CODE.
+export ROSDEP_EXIT_CODE=1
 sleep() { :; }
-rosdep() { return 1; }
+rosdep() { return "$ROSDEP_EXIT_CODE"; }
 export -f sleep rosdep
 
 if "$helper"; then
@@ -36,8 +38,7 @@ output=$("$helper") || fail "the update failed and the image has lists, but the 
 grep -qx "from the image" "$HOME/.ros/rosdep/sources.cache/index" ||
   fail "the image's lists are not where rosdep looks"
 
-rosdep() { return 0; }
-export -f rosdep
+ROSDEP_EXIT_CODE=0
 HOME="$tmp/fresh" IMAGE_ROS_HOME="$tmp/none" "$helper" || fail "the update succeeded, but the helper failed"
 
 echo "OK"
