@@ -37,7 +37,7 @@ The diagnostic bridge:
      - SEVERITY_ERROR (2)
    * - STALE
      - FAILED
-     - SEVERITY_ERROR (2)
+     - SEVERITY_CRITICAL (3)
 
 Parameters
 ----------
@@ -92,7 +92,7 @@ Or via command line:
 
 .. code-block:: bash
 
-   ros2 run ros2_medkit_diagnostic_bridge diagnostic_bridge \
+   ros2 run ros2_medkit_diagnostic_bridge diagnostic_bridge_node \
      --ros-args \
      -p "name_to_code.motor_temp:=MOTOR_OVERHEAT" \
      -p "name_to_code.battery_level:=LOW_BATTERY"
@@ -104,9 +104,8 @@ When ``auto_generate_codes: true`` and no explicit mapping exists, fault codes a
 generated from the diagnostic name:
 
 1. Convert to uppercase
-2. Replace spaces, slashes, and dashes with underscores
-3. Remove non-alphanumeric characters (except underscore)
-4. Prepend ``DIAG_`` prefix
+2. Replace each sequence of non-alphanumeric characters with a single underscore
+3. Remove leading and trailing underscores
 
 **Examples:**
 
@@ -117,11 +116,11 @@ generated from the diagnostic name:
    * - Diagnostic Name
      - Generated Fault Code
    * - ``motor_temp``
-     - ``DIAG_MOTOR_TEMP``
+     - ``MOTOR_TEMP``
    * - ``/camera/driver``
-     - ``DIAG_CAMERA_DRIVER``
+     - ``CAMERA_DRIVER``
    * - ``Battery Level Monitor``
-     - ``DIAG_BATTERY_LEVEL_MONITOR``
+     - ``BATTERY_LEVEL_MONITOR``
 
 Launch File Configuration
 -------------------------
