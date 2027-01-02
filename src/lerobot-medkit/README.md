@@ -152,7 +152,9 @@ pip install -e ".[test]" && pytest tests   # rclpy tests skip without a sourced 
 ```
 
 CI (`scripts/ci_lerobot_medkit.sh`) builds the sdist and wheel and tests the
-installed wheel without ROS. It also runs every test in `ros:jazzy-ros-base`
-and the example's end-to-end tests, and fails on any skipped test.
+installed wheel without ROS. It installs the wheel with only the `[lerobot]`
+extra and starts `lerobot-medkit-rollout --help`. It also runs every test in
+`ros:jazzy-ros-base` and the example's end-to-end tests, and fails on any
+skipped test.
 
 License: Apache-2.0.
