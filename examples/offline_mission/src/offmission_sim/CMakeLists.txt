@@ -31,12 +31,15 @@ find_package(gz-transport REQUIRED)
 add_executable(status_light src/status_light.cpp)
 target_link_libraries(status_light gz-msgs::core gz-transport::core)
 
+add_executable(uplink src/uplink.cpp)
+target_link_libraries(uplink gz-msgs::core gz-transport::core)
+
 # Plugins that Gazebo loads.
 foreach(plugin drive_watchdog tyre_grip)
   add_library(${plugin} SHARED src/${plugin}.cpp)
   target_link_libraries(${plugin} gz-plugin::register gz-sim::core)
 endforeach()
 
-install(TARGETS drive_watchdog status_light tyre_grip DESTINATION lib/${PROJECT_NAME})
+install(TARGETS drive_watchdog status_light tyre_grip uplink DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

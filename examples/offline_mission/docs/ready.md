@@ -4,7 +4,15 @@ The robot is alone in the field during its mission. Nobody sees a full disk ther
 without a recording is hard to explain afterwards. So the robot is checked at the depot, before
 it drives. This guide shows the check, three ways to make it fail, and the start of a mission.
 
-Start the example first, see the [README](../README.md#run-it). You need `curl` and `jq`. All
+In the field the robot has no network, so nobody can follow its mission from outside. For this guide
+it keeps the network everywhere. Set this in the terminal in which you start the example, and in
+the one for the commands of this guide:
+
+```bash
+export NETWORK=everywhere
+```
+
+Then start the example, see the [README](../README.md#run-it). You need `curl` and `jq`. All
 requests go to the REST API of the robot:
 
 ```bash

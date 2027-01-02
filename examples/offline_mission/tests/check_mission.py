@@ -37,6 +37,7 @@ import rclpy
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
+from std_msgs.msg import Bool
 
 DOCK = (-2.0, -2.75)
 # The images in front of the dirty panels of row 17, see sim/make_world.py.
@@ -53,6 +54,9 @@ class Robot:
         self.node = node
         self.truth = None
         self.clock = None
+        self.network = None
+        # Each change of the network, with the distance from the dock.
+        self.network_changes = []
         self.state = MissionState()
         self.camera = CameraStatus()
         self.results = []
@@ -60,6 +64,7 @@ class Robot:
         self.on_state = None
         node.create_subscription(Odometry, '/truth', self.on_truth, qos_profile_sensor_data)
         node.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
+        node.create_subscription(Bool, '/network', self.on_network, 10)
         node.create_subscription(MissionState, '/mission_controller/state', self.take_state, 10)
         node.create_subscription(
             CameraStatus, '/inspection_camera/status',
@@ -76,6 +81,11 @@ class Robot:
 
     def on_clock(self, message):
         self.clock = message.clock.sec + message.clock.nanosec * 1e-9
+
+    def on_network(self, message):
+        if self.truth and message.data != self.network:
+            self.network = message.data
+            self.network_changes.append((message.data, self.from_dock()))
 
     def take_state(self, message):
         self.state = message
@@ -190,6 +200,7 @@ def check_healthy(robot):
     if not handle:
         return [('the mission starts', False)]
     robot.scan_rates.clear()
+    robot.network_changes.clear()
     robot.on_state = on_state
     # The driver counts since its start, and an earlier check can have unplugged the camera.
     robot.spin_until(lambda: robot.camera.images_delivered, 10)
@@ -201,6 +212,8 @@ def check_healthy(robot):
     slowest = min(robot.scan_rates)
     resent = robot.camera.packets_resent - before.packets_resent
     dropped = robot.camera.images_dropped - before.images_dropped
+    changes = robot.network_changes
+    network = [f'{"back" if up else "lost"} at {distance:.1f} m' for up, distance in changes]
     return [
         (f'mission complete after {wall:.0f} s, reason "{result.reason}"',
          status == GoalStatus.STATUS_SUCCEEDED),
@@ -211,6 +224,8 @@ def check_healthy(robot):
         (f'{resent} lost packets sent again', resent > 0),
         (f'{dropped} images dropped', dropped == 0),
         (f'parked {robot.from_dock() * 100:.0f} cm beside the dock', robot.from_dock() < 0.15),
+        (f'network {", ".join(network)}', [up for up, _ in changes] == [False, True]
+         and 1.1 < changes[0][1] < 1.5 and changes[1][1] < 0.5),
         (f'at least {slowest:.1f} LiDAR scans per second', slowest > 8.0),
         (f'simulation speed {sim / wall:.2f}', 0.95 < sim / wall < 1.05),
     ]
@@ -305,12 +320,15 @@ def main():
     bridge = subprocess.Popen(
         ['ros2', 'run', 'ros_gz_bridge', 'parameter_bridge',
          '/robot/truth@nav_msgs/msg/Odometry[gz.msgs.Odometry',
-         '--ros-args', '-r', '/robot/truth:=/truth', '-r', '__node:=truth_bridge'],
+         '/robot/network@std_msgs/msg/Bool[gz.msgs.Boolean',
+         '--ros-args', '-r', '/robot/truth:=/truth', '-r', '/robot/network:=/network',
+         '-r', '__node:=truth_bridge'],
         start_new_session=True)
     rclpy.init()
     robot = Robot(rclpy.create_node('check_mission'))
     try:
-        if not robot.spin_until(lambda: robot.truth and robot.clock, 60):
+        if not robot.spin_until(
+                lambda: robot.truth and robot.clock and robot.network is not None, 60):
             checks = [('data from the simulator', False)]
         else:
             checks = check(robot)

@@ -15,7 +15,8 @@
 
 # Starts the example without a window and checks it.
 #   run_e2e.sh ready      the check before a mission, and a start from the REST API
-#   run_e2e.sh mission    a mission on the short route
+#   run_e2e.sh offline    the network loss in the field, and a fault from there
+#   run_e2e.sh mission    a mission on the short route, without a network
 #   run_e2e.sh drive      a drive up row 17, then missions that have to stop
 #   run_e2e.sh            all, one after the other
 # It has its own compose project, so a running example is not touched. Set KEEP=1 to leave it
@@ -24,13 +25,14 @@ set -e
 cd "$(dirname "$0")/.."
 part=${1:-all}
 case $part in
-  ready | mission | drive | all) ;;
-  *) echo "usage: run_e2e.sh [ready|mission|drive]" >&2; exit 2 ;;
+  ready | offline | mission | drive | all) ;;
+  *) echo "usage: run_e2e.sh [ready|offline|mission|drive]" >&2; exit 2 ;;
 esac
 export COMPOSE_PROJECT_NAME=offline-mission-e2e-$part
 export COMPOSE_FILE=${COMPOSE_FILE:-compose.yaml}:tests/small_disk.yaml
-# Any free port, the checks run inside of the container.
+# Any free port. Most checks run inside of the container, check_offline.py asks for the port.
 export MEDKIT_PORT=0
+export NETWORK=depot
 
 finish() {
   status=$?
@@ -58,6 +60,10 @@ fi
 docker compose up --build --detach --wait sim robot
 if [ "$part" = ready ] || [ "$part" = all ]; then
   check check_ready.py all
+fi
+if [ "$part" = offline ] || [ "$part" = all ]; then
+  echo "== check_offline.py"
+  python3 tests/check_offline.py
 fi
 if [ "$part" = mission ] || [ "$part" = all ]; then
   check check_mission.py restarts

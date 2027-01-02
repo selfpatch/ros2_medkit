@@ -21,4 +21,11 @@ source /opt/ros/jazzy/setup.bash
 source /opt/medkit/setup.bash
 # shellcheck source=/dev/null
 source /opt/offmission/setup.bash
+# Gazebo would use every network that it finds, also the cable of the camera and the network that is
+# lost in the field. It gets the address in the network of the simulator.
+simulator=$(getent ahostsv4 sim | awk 'NR == 1 {print $1}')
+if [ -n "$simulator" ]; then
+  GZ_IP=$(ip -4 -o route get "$simulator" | sed -n 's/.* src \([^ ]*\).*/\1/p')
+  export GZ_IP
+fi
 exec "$@"

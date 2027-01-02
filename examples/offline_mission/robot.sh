@@ -13,16 +13,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Plugs in the inspection camera and starts the software of the robot.
+# Starts the network loss, plugs in the inspection camera and starts the software of the robot.
 #
 # The cable has to be there first: the processes of ROS recognise each other as being on the same
 # computer by their network addresses. With a cable that comes later, the images do not go
 # through shared memory and some of them get lost.
 set -e
-# Gazebo stays off the cable. It would use every network that it finds. The container can also have
-# an IPv6 address, Gazebo needs exactly one address.
-GZ_IP=$(hostname -i | tr ' ' '\n' | grep -m1 '\.')
-export GZ_IP
+if [ -z "$GZ_IP" ]; then
+  echo "the simulator is not running" >&2
+  exit 1
+fi
+case $NETWORK in
+  depot)
+    dock=$(PYTHONPATH=/assets python3 -c 'from field import DOCK; print(*DOCK)')
+    # shellcheck disable=SC2086  # two numbers
+    {
+      "$(ros2 pkg prefix offmission_sim)/lib/offmission_sim/uplink" $dock || true
+      # Better no robot than one that has a network in the field, or none at the depot. "ros2 launch"
+      # has the process id of this script.
+      echo "the network loss has stopped, so the robot stops too" >&2
+      kill $$
+    } &
+    ;;
+  everywhere) ;;
+  *) echo "NETWORK is depot or everywhere, not \"$NETWORK\"" >&2; exit 1 ;;
+esac
 "$(ros2 pkg prefix offmission_camera)/lib/offmission_camera/camera_device" &
 for _ in $(seq 50); do
   if [ "$(cat /sys/class/net/cam0/carrier 2> /dev/null)" = 1 ]; then
