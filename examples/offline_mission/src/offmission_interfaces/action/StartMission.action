@@ -1,0 +1,13 @@
+# Inspect the rows of the solar farm and come back to the depot.
+string route            # short (each row once), long (each row twice) or home (only drive back)
+---
+string run_id
+string reason           # why the mission was aborted, empty when it is complete
+uint16 images_done
+uint16 images_planned
+uint16[] missing_rows   # rows of the route that the robot never finished
+---
+string phase
+uint16 row
+uint16 images_done
+uint16 images_planned

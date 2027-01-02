@@ -3,10 +3,11 @@
 <package format="3">
   <name>offmission_robot</name>
   <version>0.1.0</version>
-  <description>Offline mission example: the inspection robot, its description, controllers and drive_row.</description>
+  <description>Offline mission example: the inspection robot, its description, controllers, navigation and mission.</description>
   <maintainer email="73216158+ahmedsleem109@users.noreply.github.com">ahmedsleem109</maintainer>
   <license>Apache-2.0</license>
 
+  <exec_depend>action_msgs</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>controller_manager</exec_depend>
   <exec_depend>diff_drive_controller</exec_depend>
@@ -15,12 +16,28 @@
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>nav2_bt_navigator</exec_depend>
+  <exec_depend>nav2_controller</exec_depend>
+  <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>nav2_map_server</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>nav2_navfn_planner</exec_depend>
+  <exec_depend>nav2_planner</exec_depend>
+  <exec_depend>nav2_regulated_pure_pursuit_controller</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>offmission_camera</exec_depend>
   <exec_depend>offmission_drive</exec_depend>
+  <exec_depend>offmission_interfaces</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
   <exec_depend>xacro</exec_depend>
 
   <export>

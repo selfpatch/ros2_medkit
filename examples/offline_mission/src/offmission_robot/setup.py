@@ -25,6 +25,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', [f'resource/{package_name}']),
         (f'share/{package_name}', ['package.xml']),
+        (f'share/{package_name}/behavior_trees', glob('behavior_trees/*')),
         (f'share/{package_name}/config', glob('config/*')),
         (f'share/{package_name}/launch', glob('launch/*')),
         (f'share/{package_name}/urdf', glob('urdf/*')),
@@ -35,5 +36,10 @@ setup(
     maintainer_email='73216158+ahmedsleem109@users.noreply.github.com',
     description='The inspection robot of the offline mission example.',
     license='Apache-2.0',
-    entry_points={'console_scripts': ['drive_row = offmission_robot.drive_row:main']},
+    entry_points={'console_scripts': [
+        'drive_row = offmission_robot.drive_row:main',
+        'inspection = offmission_robot.inspection:main',
+        'mission_controller = offmission_robot.mission_controller:main',
+        'wait_for_position = offmission_robot.wait_for_position:main',
+    ]},
 )

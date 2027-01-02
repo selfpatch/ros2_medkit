@@ -18,8 +18,8 @@
     ros2 run offmission_robot drive_row --to -2.0     backwards to the depot
 
 The robot knows its position from GNSS and its heading from the IMU, like the real thing. The
-status light is yellow while it waits for its sensors or after Ctrl-C, green while it drives and
-after it arrived, red when it gave up.
+status light is green while it drives. After that the mission controller uses it again. It does
+not start while a mission is running.
 """
 
 import argparse
@@ -28,6 +28,8 @@ import sys
 import time
 
 from geometry_msgs.msg import TwistStamped
+from nav_msgs.msg import Odometry
+from offmission_interfaces.msg import MissionState
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -86,8 +88,19 @@ class RowDriver(Node):
         self.north, self.east = metres_per_degree(ORIGIN_LATITUDE)
         self.command = self.create_publisher(TwistStamped, '/cmd_vel', 10)
         self.light = self.create_publisher(ColorRGBA, '/status_light', 10)
+        self.mission_phase = None
+        self.wheels_ready = False
+        self.create_subscription(Odometry, '/wheel_odom', self.on_wheels, 10)
+        self.create_subscription(
+            MissionState, '/mission_controller/state', self.on_mission, 10)
         self.create_subscription(Imu, '/imu', self.on_imu, qos_profile_sensor_data)
         self.create_subscription(NavSatFix, '/gnss', self.on_gnss, qos_profile_sensor_data)
+
+    def on_wheels(self, _):
+        self.wheels_ready = True
+
+    def on_mission(self, message):
+        self.mission_phase = message.phase
 
     def on_imu(self, message):
         q = message.orientation
@@ -119,12 +132,11 @@ class RowDriver(Node):
         self.command.publish(message)
 
     def wait_until_ready(self, timeout):
-        """Wait for the sensors and for the controller of the wheels."""
+        """Wait for the sensors, the controller of the wheels and the state of the mission."""
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            self.light.publish(YELLOW)
             self.spin_for(0.5)
-            if self.position is not None and self.command.get_subscription_count() > 0:
+            if self.position and self.wheels_ready and self.mission_phase is not None:
                 return True
         return False
 
@@ -162,7 +174,11 @@ class RowDriver(Node):
         """Drive and return the exit code."""
         if not self.wait_until_ready(60.0):
             self.light.publish(RED)
-            self.get_logger().error('no position or no wheel controller after 60 s')
+            self.get_logger().error(
+                'no position, wheel controller or mission controller after 60 s')
+            return 1
+        if self.mission_phase in ('driving', 'inspecting', 'returning'):
+            self.get_logger().error('a mission is running')
             return 1
         self.get_logger().info(f'driving from x={self.position[0]:.2f} to x={target_x:.2f}')
         start = time.monotonic()
