@@ -27,6 +27,9 @@ Thanks for your interest in contributing to ros2_medkit! This guide explains how
 
 ## How to Contribute Code
 
+If you work with a coding agent, point it at [`AGENTS.md`](AGENTS.md) first. It says what the code has to
+respect on a robot, and how to review a diff before you open a pull request.
+
 ### Development Workflow
 
 1. **Fork the repository** and clone your fork locally
