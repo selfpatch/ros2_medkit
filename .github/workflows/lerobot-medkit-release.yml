@@ -38,8 +38,27 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
+  # A job of its own: the [lerobot] extra installs many third-party packages, and
+  # they must not share a filesystem with the files that publish uploads.
+  rollout:
     needs: build
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Get the distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: lerobot-medkit-dist
+          path: dist/
+      - name: Start lerobot-medkit-rollout from the [lerobot] extra
+        run: ./scripts/ci_lerobot_medkit.sh rollout dist/*.whl
+
+  publish:
+    needs: [build, rollout]
     runs-on: ubuntu-latest
     environment:
       name: pypi

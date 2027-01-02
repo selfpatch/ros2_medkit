@@ -47,6 +47,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Test lerobot-medkit without ROS
         run: ./scripts/ci_lerobot_medkit.sh plain
+      - name: Start lerobot-medkit-rollout from the [lerobot] extra
+        run: ./scripts/ci_lerobot_medkit.sh rollout /tmp/lm_dist/*.whl
 
   ros:
     runs-on: ubuntu-latest

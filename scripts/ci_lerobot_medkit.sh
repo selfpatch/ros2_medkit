@@ -17,8 +17,10 @@
 # COLCON_IGNOREd example: the colcon jobs do not see them).
 #
 #   ci_lerobot_medkit.sh plain   in a plain Python 3.12 image: build the sdist and wheel,
-#                                check them, test the installed wheel without ROS, and
-#                                start lerobot-medkit-rollout from the [lerobot] extra
+#                                check them, and test the installed wheel without ROS
+#   ci_lerobot_medkit.sh rollout <wheel>
+#                                in a plain Python 3.12 image: install the wheel with only
+#                                the [lerobot] extra and start lerobot-medkit-rollout
 #   ci_lerobot_medkit.sh ros     in ros:jazzy-ros-base: lint, and every test with rclpy
 #   ci_lerobot_medkit.sh e2e     on the host: build the example image, run its tests in it
 #
@@ -58,10 +60,12 @@ case "${1:-}" in
     /tmp/lm_plain_venv/bin/python -m pytest -p no:cacheprovider -rs . --ignore-glob='test_rclpy_*' \
       | tee /tmp/lm_plain.log
     no_skips /tmp/lm_plain.log
+    ;;
+  rollout)
+    wheel=${2:?usage: $0 rollout <wheel>}
     # The [lerobot] extra alone must be enough to start the rollout command, which
     # imports lerobot-rollout. The CPU index keeps the CUDA wheels of torch out.
     python -m venv /tmp/lm_rollout_venv
-    wheel=$(ls /tmp/lm_dist/*.whl)
     /tmp/lm_rollout_venv/bin/pip install --no-cache-dir \
       --extra-index-url https://download.pytorch.org/whl/cpu "${wheel}[lerobot]"
     /tmp/lm_rollout_venv/bin/lerobot-medkit-config > /tmp/lm_medkit.yaml
@@ -110,7 +114,7 @@ case "${1:-}" in
         fi'
     ;;
   *)
-    echo "usage: $0 plain|ros|e2e" >&2
+    echo "usage: $0 plain|rollout <wheel>|ros|e2e" >&2
     exit 2
     ;;
 esac
