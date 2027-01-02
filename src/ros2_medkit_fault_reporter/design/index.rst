@@ -204,6 +204,7 @@ Parameters are loaded from the node's parameter server:
            ack_timeout_sec: 0.5
            max_attempts: 10
            max_pending: 1024
+           reply_queue_depth: 100
 
 Plain-CMake Build
 ~~~~~~~~~~~~~~~~~
@@ -246,20 +247,23 @@ events of one code in the order they were reported. At most ``max_pending`` repo
 response, all codes together. A report past that is dropped with a warning. A report made while the
 service is not ready is dropped at once (DEBUG log, WARN for a high-severity FAILED).
 
-The client holds 100 requests and 100 responses, where the default service QoS holds 10: one
-reporter has a request in flight for each of its fault codes, and the answers wait in the client
-until the node is spun. The responses include answers to every other client of the service, which
-the client drops when it reads them. If more than 100 requests wait for the manager, or more than
-100 answers arrive while the node is not spun, the oldest are dropped. Their reports are sent again
-after ``ack_timeout_sec``.
+The client holds ``reply_queue_depth`` requests and responses, 100 by default, where the default
+service QoS holds 10: one reporter has a request in flight for each of its fault codes, and the
+answers wait in the client until the node is spun. The responses include answers to every other
+client of the service, which the client drops when it reads them. If more requests wait for the
+manager, or more answers arrive while the node is not spun, the oldest are dropped. Their reports
+are sent again after ``ack_timeout_sec``. The default equals the manager's default
+``report_fault_queue_depth``, the most reports it answers at once after a write stall.
 
 Responses and retries are processed when the node is spun. Every constructor puts the retry timer on
 the node; without a timers interface it goes to the node's default callback group. A retry is sent
 whether or not the service is ready and counts toward ``max_attempts``, so a manager that restarts
 within the attempt budget receives the pending reports. If the manager answers too late (the timer
 resends between 1 and 1.5 times ``ack_timeout_sec`` after a send), or a response is lost, the report
-is sent again and the manager processes every copy it receives. A repeated FAILED counts toward the
-manager's debounce.
+is sent again. The manager merges a copy into this reporter's newest request of the same fault code
+while that answer is not sent yet and no ClearFault of the code came after it: then it counts once.
+A copy that arrives after the answer was sent, crosses a ClearFault, or follows a different report
+of the same code counts again, and a repeated FAILED moves the manager's debounce.
 
 A destroyed reporter leaves its pending reports to its delivery, which the ROS context holds until
 the last one is confirmed or dropped. When the context shuts down, each report still waiting is

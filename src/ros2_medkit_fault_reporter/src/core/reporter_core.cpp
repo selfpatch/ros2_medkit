@@ -107,7 +107,7 @@ FilterConfig validate_filter_params(bool enabled, int64_t threshold, double wind
 }
 
 DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_attempts, int64_t max_pending,
-                                        std::vector<std::string> * warnings) {
+                                        int64_t reply_queue_depth, std::vector<std::string> * warnings) {
   const DeliveryConfig defaults;
   DeliveryConfig config;
   auto refuse = [warnings](const std::string & name, const std::string & value, const std::string & fallback) {
@@ -134,6 +134,12 @@ DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_atte
   } else {
     config.max_pending = defaults.max_pending;
     refuse("max_pending", std::to_string(max_pending), std::to_string(defaults.max_pending));
+  }
+  if (reply_queue_depth >= kMinReplyQueueDepth && reply_queue_depth <= kMaxReplyQueueDepth) {
+    config.reply_queue_depth = static_cast<int>(reply_queue_depth);
+  } else {
+    config.reply_queue_depth = defaults.reply_queue_depth;
+    refuse("reply_queue_depth", std::to_string(reply_queue_depth), std::to_string(defaults.reply_queue_depth));
   }
   return config;
 }

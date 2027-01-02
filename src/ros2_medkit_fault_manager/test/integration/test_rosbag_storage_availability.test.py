@@ -68,6 +68,9 @@ FREE_REMOVAL = r'Recording removed: (\S+) \(min_free_disk_mb\)'
 # The store id in the reason of an unavailable storage whose marker is missing.
 MISSING_MARKER = r'its store marker \.ros2_medkit_rosbag_store\.(\w+) is missing'
 AVAILABLE_AGAIN = r"Rosbag storage path '[^']*' is available again"
+# The writer found the storage locked: the clear of the own fault waits there.
+CLEAR_WAITS = (r'Fault storage unavailable, \d+ report\(s\) wait and are retried: '
+               r'.*database is locked')
 MARKER_NOT_CREATED = r'Rosbag store marker \S+ not created in'
 PATH_MOVED = (r"Rosbag storage path '([^']*)' holds no recording, and (\d+) recorded directories "
               r'are found elsewhere')
@@ -267,15 +270,15 @@ class TestRosbagStorageAvailability(RetentionCase):
         with self.fm_run() as fm:
             self.assert_started_unavailable(fm, rows)
             self.mount()
-            # WAL mode: the node keeps reading, and its clear of the own fault waits, then fails.
+            # WAL mode: the node keeps reading, and its clear of the own fault waits in the writer.
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                refused = self.client.list_rosbags(all_recordings=True)
-                self.assertFalse(refused.success)
+                listed = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
                 self.assertIsNotNone(fm.wait_line(AVAILABLE_AGAIN), fm.output()[-3000:])
-                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
-                                     fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line(CLEAR_WAITS), fm.output()[-3000:])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()
@@ -752,13 +755,14 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assert_started_unavailable(fm, rows)
             store_id = self.named_marker(fm)
             self.mount()
-            # WAL mode: the node keeps reading, and its clear of the own fault waits, then fails.
+            # WAL mode: the node keeps reading, and its clear of the own fault waits in the writer.
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
-                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
-                                     fm.output()[-3000:])
+                listed = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertIsNotNone(fm.wait_line(CLEAR_WAITS), fm.output()[-3000:])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()

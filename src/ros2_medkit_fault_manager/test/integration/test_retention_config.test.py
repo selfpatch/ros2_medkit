@@ -38,11 +38,12 @@ from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import (
     DescribeParameters, GetParameters, SetParameters, SetParametersAtomically,
 )
+import rclpy
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    base_params, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase, rules,
+    base_params, EVENT_TIMEOUT_SEC, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase, rules,
     running_fault_manager, sqlite_exec, sqlite_rows, Ticker,
 )
 import yaml  # noqa: E402
@@ -55,10 +56,18 @@ PASS_LINE = r'Retention config fault pass: startup='
 IDLE_LINE = r'Retention config fault pass: nothing pending'
 ARM_LINE = r'Retention config fault timer armed'
 CANCEL_LINE = r'Retention config fault timer cancelled'
-PASS_FAILED_LINE = r'Retention config fault pass failed, retrying: .*database is locked'
-START_FAILED_LINE = r'Retention config fault pass failed, retrying: .*clear refused'
+PASS_FAILED_LINE = r'Retention config fault pass failed'
+RETRY_LINE = r'Retention config fault pass: retrying'
+OUTAGE_LINE = r'Fault storage unavailable, \d+ report\(s\) wait and are retried'
+START_FAILED_LINE = (f'Own fault {OWN_CODE}: the clear was not applied, the next pass retries it: '
+                     r'.*clear refused')
 # A pass writes about a second after the confirmation that arms it; the lock is taken before that.
 LOCK_ATTEMPTS = 3
+OWN_QUEUED = rf'Report {OWN_CODE} queued behind \d+ job\(s\)'
+QUEUE_FULL = r'ReportFault queue full'
+RESUMED_LINE = r'Fault storage writes resumed'
+# Above the time the tests hold the write lock with a clear queued: two sends and one log line.
+CLEAR_TIMEOUT_SEC = 10.0
 OWN_CONFIRMED = f'Published fault event: fault_confirmed for fault_code={OWN_CODE}'
 CORRELATION_OWN = """correlation:
   enabled: true
@@ -607,7 +616,7 @@ class TestRetentionConfig(RetentionCase):
             self.assertEqual([fault.status for fault in self.own_faults()], ['CLEARED'])
 
     def test_pass_survives_a_storage_error(self):
-        """A pass the storage refuses is logged, the timer stays armed, the next pass reports."""
+        """A report the storage cannot write now waits in the writer, the timer stays armed."""
         with self.fm_run(params_file=self.write_params({'defaults': {'priority': -1}})) as fm:
             self.wait_own_fault()
             for attempt in range(LOCK_ATTEMPTS):
@@ -620,14 +629,128 @@ class TestRetentionConfig(RetentionCase):
                                        (OWN_CODE,)).fetchall()
                     if own != [('CLEARED',)]:
                         continue  # The pass wrote before the lock was taken.
-                    self.assertIsNotNone(fm.wait_line(PASS_FAILED_LINE, since=mark),
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
                                          fm.output()[-3000:])
+                    # Two passes while the report waits: the timer stays armed and no pass fails.
+                    retry = fm.wait_line_at(RETRY_LINE, since=mark)[1]
+                    self.assertIsNotNone(retry, fm.output()[-3000:])
+                    self.assertIsNotNone(fm.wait_line(RETRY_LINE, since=retry + 1),
+                                         fm.output()[-3000:])
+                    self.assertEqual(fm.count_lines(PASS_FAILED_LINE, since=mark), 0,
+                                     fm.output()[-3000:])
                     self.assertEqual([fault.status for fault in self.own_faults()], ['CLEARED'])
                 break
             else:
                 self.fail(f'each of {LOCK_ATTEMPTS} passes wrote before the lock was taken')
             self.wait_own_fault('CONFIRMED')
             self.assertIsNotNone(fm.wait_line(CANCEL_LINE, since=mark), fm.output()[-3000:])
+
+    def test_own_report_waits_in_the_report_queue(self):
+        """
+        An own report the storage cannot write waits in the report queue, like any other report.
+
+        The test takes the write lock right after a confirmation that raises the own fault again,
+        so the pass queues the own report behind the lock. Other reports fill the queue to its
+        bound. Each pass keeps the own report pending and none fails. After the release the own
+        report is written once and every queued report is accepted.
+        """
+        depth = 3
+        invalid = self.write_params({'defaults': {'priority': -1}})
+        with self.fm_run(params_file=invalid, report_fault_queue_depth=depth) as fm:
+            self.wait_own_fault()
+            for attempt in range(LOCK_ATTEMPTS):
+                self.assertTrue(self.client.clear(OWN_CODE).success)
+                before = self.wait_own_fault('CLEARED').occurrence_count
+                mark = fm.mark()
+                self.assertTrue(self.client.report(f'ORDINARY_{attempt}').accepted)
+                with write_locked(self.db) as conn:
+                    own = conn.execute('SELECT status FROM faults WHERE fault_code = ?',
+                                       (OWN_CODE,)).fetchall()
+                    if own != [('CLEARED',)]:
+                        continue  # The pass wrote before the lock was taken.
+                    self.assertIsNotNone(fm.wait_line(OWN_QUEUED, since=mark), fm.output()[-3000:])
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
+                                         fm.output()[-3000:])
+                    # The own report holds one place: others fill the rest, one more is refused.
+                    queued = [self.client.report_async(f'QUEUED_{attempt}_{i}')
+                              for i in range(depth - 1)]
+                    self.client.report_async(f'OVERFLOW_{attempt}')
+                    self.assertIsNotNone(fm.wait_line(QUEUE_FULL, since=mark), fm.output()[-3000:])
+                    full = fm.mark()
+                    retry = fm.wait_line_at(RETRY_LINE, since=full)[1]
+                    self.assertIsNotNone(retry, fm.output()[-3000:])
+                    self.assertIsNotNone(fm.wait_line(RETRY_LINE, since=retry + 1),
+                                         fm.output()[-3000:])
+                    self.assertEqual(fm.count_lines(PASS_FAILED_LINE, since=mark), 0,
+                                     fm.output()[-3000:])
+                    self.assertEqual([fault.status for fault in self.own_faults()], ['CLEARED'])
+                self.assertIsNotNone(fm.wait_line(RESUMED_LINE, since=mark), fm.output()[-3000:])
+                for future in queued:
+                    rclpy.spin_until_future_complete(self.client.node, future,
+                                                     timeout_sec=EVENT_TIMEOUT_SEC)
+                    self.assertTrue(future.done(), 'a queued report got no answer')
+                    self.assertTrue(future.result().accepted, 'a queued report was refused')
+                own = self.wait_own_fault()
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE, since=mark), fm.output()[-3000:])
+                self.assertEqual(own.occurrence_count, before + 1)
+                self.assertEqual(fm.count_lines(OWN_CONFIRMED, since=mark), 1, fm.output()[-3000:])
+                break
+            else:
+                self.fail(f'every pass wrote before the lock was taken: {fm.output()[-3000:]}')
+
+    def answered(self, future):
+        rclpy.spin_until_future_complete(self.client.node, future, timeout_sec=EVENT_TIMEOUT_SEC)
+        self.assertTrue(future.done(), 'a request got no answer')
+        return future.result()
+
+    def test_clear_time_is_its_commit(self):
+        """
+        A confirmation committed right after a clear of the own fault raises it again.
+
+        One committed right before the clear does not.
+
+        The test holds the write lock while it sends both requests, so the writer commits them back
+        to back once it releases the lock, with no executor turn needed between them.
+        """
+        invalid = self.write_params({'defaults': {'priority': -1}})
+        with self.subTest('clear, then a confirmation'):
+            with self.fm_run(params_file=invalid, clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
+                before = self.wait_own_fault().occurrence_count
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE), fm.output()[-3000:])
+                mark = fm.mark()
+                with write_locked(self.db):
+                    # Each request is in the writer before the next is sent: the writer keeps
+                    # their order, the executor need not.
+                    clear = self.client.clear_async(OWN_CODE)
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
+                                         fm.output()[-3000:])
+                    report = self.client.report_async('AFTER_CLEAR', SEVERITY_CRITICAL)
+                    self.assertIsNotNone(fm.wait_line(r'Report AFTER_CLEAR queued behind \d+ job',
+                                                      since=mark), fm.output()[-3000:])
+                self.assertTrue(self.answered(clear).success)
+                self.assertTrue(self.answered(report).accepted)
+                own = self.wait_own_fault()
+                self.assertEqual(own.occurrence_count, before + 1)
+                self.assertEqual(fm.count_lines(OWN_CONFIRMED, since=mark), 1, fm.output()[-3000:])
+
+        with self.subTest('confirmation, then a clear'):
+            self.new_scratch()
+            with self.fm_run(params_file=invalid, clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
+                self.wait_own_fault()
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE), fm.output()[-3000:])
+                mark = fm.mark()
+                with write_locked(self.db):
+                    report = self.client.report_async('BEFORE_CLEAR', SEVERITY_CRITICAL)
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
+                                         fm.output()[-3000:])
+                    clear = self.client.clear_async(OWN_CODE)
+                    queued = rf'ClearFault of {OWN_CODE} queued behind \d+ job'
+                    self.assertIsNotNone(fm.wait_line(queued, since=mark), fm.output()[-3000:])
+                released = fm.mark()
+                self.assertTrue(self.answered(report).accepted)
+                self.assertTrue(self.answered(clear).success)
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE, since=released), fm.output()[-3000:])
+                self.assertEqual([fault.status for fault in self.own_faults()], ['CLEARED'])
 
     def test_start_retries_a_clear_the_storage_refuses(self):
         """A clear the storage refuses at start does not stop the node; the timer retries it."""

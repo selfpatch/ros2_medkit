@@ -1594,7 +1594,7 @@ TEST_F(SqliteFaultStorageTest, DeletingAFaultDropsAllItsRecordings) {
   seed_rosbag_rows(*storage_, {make_rosbag("A", (bags / "fault_A_200").string(), 200)});
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_sqlite_storage");
 
-  const auto removal = retention.on_fault_cleared(FaultId{"A", kRowOwner});
+  const auto removal = retention.on_fault_cleared(FaultId{"A", kRowOwner}, 0);
   expect_unlinkable(removal.unlink_paths);
   EXPECT_EQ(removal.removed_rows, 2u);
   EXPECT_TRUE(storage_->get_rosbag_files(FaultId{"A", kRowOwner}).empty())
@@ -1985,7 +1985,7 @@ TEST_F(SqliteFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
   sqlite3_close(raw);
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_sqlite_storage");
-  EXPECT_THROW(retention.on_fault_cleared(FaultId{"DELETE_FAILS", kRowOwner}), std::runtime_error);
+  EXPECT_THROW(retention.on_fault_cleared(FaultId{"DELETE_FAILS", kRowOwner}, 0), std::runtime_error);
 
   EXPECT_TRUE(storage_->get_rosbag_file({"DELETE_FAILS", kRowOwner}).has_value())
       << "the DELETE failed, so its row must remain";
@@ -2052,13 +2052,13 @@ TEST_F(SqliteFaultStorageTest, SharedRosbagSurvivesUntilTheLastFaultIsDeleted) {
   seed_rosbag_rows(*storage_, {info});
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_sqlite_storage");
 
-  const auto correlated = retention.on_fault_cleared(FaultId{"CORRELATED", kRowOwner});
+  const auto correlated = retention.on_fault_cleared(FaultId{"CORRELATED", kRowOwner}, 0);
   expect_unlinkable(correlated.unlink_paths);
   EXPECT_GT(correlated.removed_rows, 0u);
   EXPECT_FALSE(listed(correlated.unlink_paths, bag_path));
   EXPECT_TRUE(storage_->get_rosbag_file(FaultId{"ROOT_CAUSE", kRowOwner}).has_value());
 
-  const auto root = retention.on_fault_cleared(FaultId{"ROOT_CAUSE", kRowOwner});
+  const auto root = retention.on_fault_cleared(FaultId{"ROOT_CAUSE", kRowOwner}, 0);
   expect_unlinkable(root.unlink_paths);
   EXPECT_GT(root.removed_rows, 0u);
   EXPECT_TRUE(listed(root.unlink_paths, bag_path));
@@ -2145,7 +2145,7 @@ TEST_F(SqliteFaultStorageTest, BulkDeleteRemovesTheBurstAndUnlinksTheBagOnce) {
   // A partial delete leaves the bag on disk for the remaining fault.
   size_t codes_deleted = 0;
   for (const char * code : {"CORRELATED_A", "CORRELATED_B", "NEVER_STORED"}) {
-    const auto removal = retention.on_fault_cleared(FaultId{code, kRowOwner});
+    const auto removal = retention.on_fault_cleared(FaultId{code, kRowOwner}, 0);
     expect_unlinkable(removal.unlink_paths);
     EXPECT_FALSE(listed(removal.unlink_paths, bag_path)) << code;
     codes_deleted += removal.removed_rows > 0 ? 1 : 0;
@@ -2155,7 +2155,7 @@ TEST_F(SqliteFaultStorageTest, BulkDeleteRemovesTheBurstAndUnlinksTheBagOnce) {
   EXPECT_FALSE(storage_->get_rosbag_file(FaultId{"CORRELATED_A", kRowOwner}).has_value());
 
   // The last reference going away unlinks the directory.
-  const auto root = retention.on_fault_cleared(FaultId{"ROOT_CAUSE", kRowOwner});
+  const auto root = retention.on_fault_cleared(FaultId{"ROOT_CAUSE", kRowOwner}, 0);
   expect_unlinkable(root.unlink_paths);
   EXPECT_EQ(root.removed_rows, 1u);
   EXPECT_EQ(paths_of(root.unlink_paths), std::vector<std::string>{bag_path});

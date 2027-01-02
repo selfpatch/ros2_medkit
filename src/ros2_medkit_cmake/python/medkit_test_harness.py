@@ -21,11 +21,14 @@ Two hangs this removes, both of which look like a product hang in a test log:
   pid and then reading the pipe to its end waits on the node, which may ignore
   SIGTERM. Here the child gets a session of its own, and stop() signals the
   whole group and waits until no process of the group is left.
+
+wait_until is the shared poll for a state nothing signals.
 """
 
 import collections
 import ctypes
 import errno
+import math
 import os
 import re
 import signal
@@ -66,6 +69,39 @@ def pidfd_open(pid):
             raise ProcessLookupError(err, os.strerror(err))
         raise OSError(err, os.strerror(err))
     return fd
+
+
+def time_scale():
+    """
+    Return the factor the sanitizer jobs set in MEDKIT_TEST_TIME_SCALE.
+
+    Unset, unparseable, not finite or below 1 means 1, as in medkit_test/wait_until.hpp.
+    """
+    try:
+        scale = float(os.environ.get('MEDKIT_TEST_TIME_SCALE', '1'))
+    except ValueError:
+        return 1.0
+    return scale if math.isfinite(scale) and scale >= 1.0 else 1.0
+
+
+def wait_until(condition, timeout, interval=0.01):
+    """
+    Call condition until it returns a true value or timeout seconds, scaled by time_scale(), pass.
+
+    Return True as soon as the condition holds, False if it never did. The condition is checked
+    once more at the deadline. An interval below 1 ms is taken as 1 ms. The twin of
+    medkit_test/wait_until.hpp, for tests that cannot import ros2_medkit_test_utils.
+    """
+    deadline = time.monotonic() + timeout * time_scale()
+    step = max(interval, 0.001)
+    while True:
+        if condition():
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        # nosemgrep: medkit-test-sleep -- the interval of the shared poll
+        time.sleep(min(step, deadline - now))
 
 
 def _write_stderr(text):

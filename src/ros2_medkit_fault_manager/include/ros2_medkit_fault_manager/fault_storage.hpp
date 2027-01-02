@@ -32,6 +32,55 @@ namespace ros2_medkit_fault_manager {
 
 namespace fd = ros2_medkit::fault_detection;
 
+/// The storage cannot write now: a lock held elsewhere, a full disk, an I/O error or a lost
+/// connection. Nothing was written, except for FaultStorage::CommitInDoubtException, whose commit the
+/// server may have applied. A later attempt may succeed.
+class StorageUnavailableError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/// While one lives on a thread, a storage write on that thread does not wait for a lock that
+/// another process holds: it throws StorageUnavailableError at once, or after a bounded wait on
+/// PostgreSQL. Scopes nest.
+class SingleAttemptWrites {
+ public:
+  SingleAttemptWrites();
+  ~SingleAttemptWrites();
+  SingleAttemptWrites(const SingleAttemptWrites &) = delete;
+  SingleAttemptWrites & operator=(const SingleAttemptWrites &) = delete;
+  SingleAttemptWrites(SingleAttemptWrites &&) = delete;
+  SingleAttemptWrites & operator=(SingleAttemptWrites &&) = delete;
+
+  /// Whether a scope is open on the calling thread.
+  static bool active();
+
+ private:
+  bool previous_;
+};
+
+/// Records whether a write committed on the calling thread while the scope lives. SQLite marks a
+/// transaction that took the write lock; PostgreSQL marks one that ran an INSERT, UPDATE or DELETE,
+/// also one that matched no row. A call that only reads marks nothing. Scopes nest.
+class CommittedWrites {
+ public:
+  CommittedWrites();
+  ~CommittedWrites();
+  CommittedWrites(const CommittedWrites &) = delete;
+  CommittedWrites & operator=(const CommittedWrites &) = delete;
+  CommittedWrites(CommittedWrites &&) = delete;
+  CommittedWrites & operator=(CommittedWrites &&) = delete;
+
+  /// Whether a write committed on this thread since the scope opened.
+  bool any() const;
+
+  /// Marks a committed write on the calling thread. A storage calls it after the commit.
+  static void mark();
+
+ private:
+  bool previous_;
+};
+
 /// Debounce configuration for fault filtering.
 ///
 /// Status lifecycle uses a bounded counter (AUTOSAR-DEM-style) plus a hysteresis latch:
@@ -283,6 +332,25 @@ class RosbagCommitInDoubt : public std::runtime_error {
 ///         through remove_recordings of an inserted row's recording id
 void check_rosbag_change_set(const RosbagChangeSet & changes);
 
+/// One report of a batch, with the debounce config resolved for it.
+struct BatchReport {
+  FaultId id;  ///< The record the report goes into, as FaultManagerCore::record_id_for decided it
+  fd::ReportKind kind{fd::ReportKind::kFailed};
+  uint8_t severity{0};
+  std::string description;
+  std::string source_id;
+  int64_t timestamp_ns{0};  ///< Wall-clock time of the event, ns (>= 0)
+  DebounceConfig config;
+};
+
+/// What one report of a batch did. @c before and @c after are read in the batch's transaction, so
+/// they include the reports before it in the same batch.
+struct BatchReportResult {
+  bool is_new{false};  ///< New fault, or a CLEARED fault reactivated
+  std::optional<fd::FaultRecord> before;
+  std::optional<fd::FaultRecord> after;
+};
+
 /// Abstract interface for fault storage backends
 ///
 /// A read that fails throws. An empty result, a nullopt, false or 0 from a read always means the
@@ -290,23 +358,15 @@ void check_rosbag_change_set(const RosbagChangeSet & changes);
 class FaultStorage {
  public:
   /// Thrown by a backend that cannot reach its database server. The node keeps running and answers with an error.
-  class IgnorableConnectionException : public std::exception {
-   protected:
-    std::string message;
-
+  class IgnorableConnectionException : public StorageUnavailableError {
    public:
-    explicit IgnorableConnectionException(const std::string & msg = "IgnorableConnectionException") : message(msg) {
+    explicit IgnorableConnectionException(const std::string & msg = "IgnorableConnectionException")
+      : StorageUnavailableError(msg) {
     }
-
-    const char * what() const noexcept override {
-      return message.c_str();
-    }
-
-    ~IgnorableConnectionException() override = default;
   };
 
-  /// Thrown by report_fault_event() and clear_fault() when a commit was sent and the storage cannot tell whether it
-  /// was applied.
+  /// Thrown by report_fault_event(), apply_report_batch() and clear_fault() when a commit was sent and the storage
+  /// cannot tell whether it was applied. The caller must not send the write again.
   class CommitInDoubtException : public IgnorableConnectionException {
    public:
     explicit CommitInDoubtException(const std::string & msg, std::optional<int64_t> transaction_id = std::nullopt)
@@ -322,10 +382,28 @@ class FaultStorage {
     std::optional<int64_t> transaction_id_;
   };
 
+  /// CommitInDoubtException of apply_report_batch(), with one result per report of the batch, as the
+  /// transaction read them before its commit.
+  class ReportBatchInDoubtException : public CommitInDoubtException {
+   public:
+    ReportBatchInDoubtException(const std::string & msg, std::optional<int64_t> transaction_id,
+                                std::vector<BatchReportResult> results)
+      : CommitInDoubtException(msg, transaction_id), results_(std::move(results)) {
+    }
+
+    const std::vector<BatchReportResult> & results() const {
+      return results_;
+    }
+
+   private:
+    std::vector<BatchReportResult> results_;
+  };
+
   /// Whether a transaction committed, as far as the storage knows.
   enum class CommitStatus {
     kCommitted,     ///< The transaction committed.
     kNotCommitted,  ///< The transaction did not commit, and never will.
+    kInProgress,    ///< The transaction still runs. The storage ended its session, so a later call is final.
     kUnknown,       ///< The storage cannot tell.
   };
 
@@ -362,6 +440,13 @@ class FaultStorage {
   virtual bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity,
                                   const std::string & description, const std::string & source_id, int64_t timestamp_ns,
                                   const DebounceConfig & config) = 0;
+
+  /// Applies @p batch in order in one transaction, all or nothing. A write attempt does not wait for
+  /// a lock that another process holds. Throws StorageUnavailableError, or another exception when a
+  /// report is refused for its content; either way nothing was written. Throws
+  /// ReportBatchInDoubtException when the outcome of the commit is unknown.
+  /// @return one result per report, in the order of @p batch
+  virtual std::vector<BatchReportResult> apply_report_batch(const std::vector<BatchReport> & batch) = 0;
 
   /// Get faults matching filter criteria
   /// @param filter_by_severity Whether to filter by severity
@@ -402,9 +487,11 @@ class FaultStorage {
   /// cycle and cannot be reconstructed afterwards. Another record of the same code is
   /// untouched, snapshots included.
   /// @param id The record to clear
+  /// @param before When set, receives the record as the clear's transaction read it before the change. Valid when the
+  ///        call returns or throws CommitInDoubtException.
   /// @return true if the record was found and cleared, false if not found
   /// @throws CommitInDoubtException when the outcome of the commit is unknown
-  virtual bool clear_fault(const FaultId & id) = 0;
+  virtual bool clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before = nullptr) = 0;
 
   /// Get total number of stored fault records
   virtual size_t size() const = 0;
@@ -414,8 +501,10 @@ class FaultStorage {
 
   /// Check and confirm PREFAILED records that have been pending too long (time-based confirmation)
   /// @param now_ns Wall-clock time for age calculation, ns
+  /// @param confirmed_faults When set, receives each confirmed record as the confirming transaction left it.
   /// @return The records that were confirmed by this call (so the caller can audit each).
-  virtual std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) = 0;
+  virtual std::vector<FaultId>
+  check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults = nullptr) = 0;
 
   /// Set maximum snapshots per fault record (0 = unlimited)
   virtual void set_max_snapshots_per_fault(size_t /*max_count*/) {
@@ -470,7 +559,8 @@ class FaultStorage {
   /// Capture ids are minted by a process-local counter, so a restart would otherwise
   /// hand out ids BELOW the ones already on disk: the eviction that protects
   /// MAX(capture_id) would then guard an old set and drop the one just written.
-  /// SnapshotCapture seeds its counter from this at construction.
+  /// SnapshotCapture seeds its counter from this at construction, or at its first capture when the
+  /// storage was unavailable then.
   virtual int64_t get_max_capture_id() const {
     return 0;
   }
@@ -576,11 +666,16 @@ class FaultStorage {
   /// Default is a no-op (in-memory storage starts empty).
   /// @param keep_healed Codes for which this returns true stay HEALED (their own healing is still
   ///        enabled). Empty means reclassify every HEALED record.
+  /// @param reclassified_faults When set, receives each reclassified record as the transaction read it before the
+  ///        change.
   /// @return the reclassified records, so the caller can audit each transition. Identities,
   ///         not codes: one code can hold a HEALED record for one owner and an untouched
   ///         CONFIRMED one for another, and auditing by code would claim both moved.
-  virtual std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) {
+  virtual std::vector<FaultId>
+  reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {},
+                               std::vector<fd::FaultRecord> * reclassified_faults = nullptr) {
     (void)keep_healed;
+    (void)reclassified_faults;
     return {};
   }
 
@@ -603,6 +698,9 @@ class InMemoryFaultStorage : public FaultStorage {
   bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity, const std::string & description,
                           const std::string & source_id, int64_t timestamp_ns, const DebounceConfig & config) override;
 
+  /// All-or-nothing: a throw puts the faults and the near-miss series back as they were.
+  std::vector<BatchReportResult> apply_report_batch(const std::vector<BatchReport> & batch) override;
+
   std::vector<FaultEntry> list_fault_entries(bool filter_by_severity, uint8_t severity,
                                              const std::vector<std::string> & statuses) const override;
 
@@ -610,13 +708,14 @@ class InMemoryFaultStorage : public FaultStorage {
 
   std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
 
-  bool clear_fault(const FaultId & id) override;
+  bool clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before = nullptr) override;
 
   size_t size() const override;
 
   bool contains(const FaultId & id) const override;
 
-  std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) override;
+  std::vector<FaultId>
+  check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults = nullptr) override;
 
   void set_max_snapshots_per_fault(size_t max_count) override;
   void set_retain_snapshots_on_clear(bool retain) override;
@@ -643,11 +742,18 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
-  std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
+  std::vector<FaultId>
+  reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {},
+                               std::vector<fd::FaultRecord> * reclassified_faults = nullptr) override;
 
  private:
   /// Update fault status based on debounce counter and given config
   void update_status(FaultState & state, const DebounceConfig & config);
+
+  /// report_fault_event with mutex_ held.
+  bool report_fault_event_locked(const FaultId & id, fd::ReportKind kind, uint8_t severity,
+                                 const std::string & description, const std::string & source_id, int64_t timestamp_ns,
+                                 const DebounceConfig & config);
 
   /// Apply one report to the stored @p state, whose status was @p status_before. Returns whether
   /// it is a new occurrence. @p shared: a shared record (it confirms a CRITICAL report on the report's own

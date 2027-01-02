@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -29,6 +30,7 @@
 #include "ros2_medkit_fault_manager/capture_thread_pool.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
+#include "ros2_medkit_fault_manager/core/report_writer.hpp"
 #include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/correlation/correlation_engine.hpp"
@@ -136,11 +138,19 @@ class FaultManagerNode : public rclcpp::Node {
   }
 
  private:
-  /// Handle ReportFault service request
-  void handle_report_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
-                           const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response);
+  /// ReportFault: an invalid report answers accepted=false at once, and so does accepted=true a PASSED
+  /// that changes nothing. Any other report goes to the writer and answers after its commit. Past
+  /// report_fault_queue_depth waiting reports, or during the shutdown, it gets no answer. The client
+  /// is the request's writer GUID.
+  void on_report_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                       const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request);
 
-  /// Start announce_timer_ when queued writes wait to be announced and it is not running.
+  /// True when the writer has no job of the record @p report goes into, the core queues no write of unknown
+  /// commit outcome, and the store holds that record as unknown or CLEARED: a PASSED then writes nothing. False
+  /// when the read fails.
+  bool passed_changes_nothing(const fd::FaultReport & report);
+
+  /// Start announce_timer_ when writes of unknown commit outcome wait in the core and it is not running.
   void arm_announce_timer();
 
   /// Handle ListFaults service request
@@ -151,9 +161,16 @@ class FaultManagerNode : public rclcpp::Node {
   void handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response);
 
-  /// Handle ClearFault service request
-  void handle_clear_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
-                          const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response);
+  /// ClearFault: runs on the writer behind the reports received before it.
+  void on_clear_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                      const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request);
+
+  /// Sends the answers the writer has ready. Executor thread only.
+  void send_answers();
+
+  /// Before rcl shuts down: stops the writer and waits until the executor has sent its answers, also
+  /// those of the resends that merge meanwhile.
+  void on_pre_shutdown();
 
   /// Handle GetSnapshots service request
   void handle_get_snapshots(const std::shared_ptr<ros2_medkit_msgs::srv::GetSnapshots::Request> & request,
@@ -222,16 +239,50 @@ class FaultManagerNode : public rclcpp::Node {
   /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
   core::FlatParams read_retention_overrides();
 
-  /// Report an own fault (severity CRITICAL, source this node) through the core. True when the core accepted it.
-  bool report_own_fault(const char * fault_code, const std::string & description);
+  /// A call of an own-fault core hook, handed from the writer thread to the executor.
+  struct HookEntry {
+    enum class Kind { kConfirmed, kConfirmCandidate, kClearCommitted };
+    Kind kind;
+    /// The record the hook named. A confirmation and a clear are handled by its code only.
+    FaultId id;
+    /// Commit time of a confirmation or a clear.
+    std::chrono::steady_clock::time_point at;
+    bool covers_retention_fault{false};
+    bool covers_storage_fault{false};
+  };
 
-  /// Report the own fault unless it is CONFIRMED. True when nothing is left to do.
-  bool ensure_own_fault(const char * fault_code, const std::string & description);
+  /// Append @p entry to the inbox and wake the executor. Core hooks only: runs under the core mutex, takes the
+  /// inbox mutex after it.
+  void post_to_inbox(HookEntry entry);
 
-  /// Clear the own fault if it is stored. True when nothing is left to do.
-  bool clear_own_fault(const char * fault_code);
+  /// Run the inbox entries in the order the core posted them, with the handlers of the own faults. Executor only.
+  void drain_inbox();
 
-  /// Run the pending report or clear of the storage fault. True when nothing is left to do.
+  /// The writes of one own fault code in the writer. Executor only.
+  struct OwnFaultWrites {
+    /// The writer holds a report or clear of the code. One at a time, so no own report merges into another.
+    bool in_flight{false};
+  };
+
+  /// Queue a report of an own fault (severity CRITICAL, source this node) in the writer and set
+  /// @p writes in flight. @p done runs on the executor with whether the report was accepted. A full
+  /// queue or a stopping writer never answers: @p writes is then not in flight and @p done is not called.
+  void submit_own_report(const char * fault_code, const std::string & description, OwnFaultWrites & writes,
+                         const std::function<void(bool)> & done);
+
+  /// Read the own fault and queue its clear in the writer when it is stored and not CLEARED. @p done
+  /// runs on the executor with whether nothing is left to do: at once for a fault not stored or CLEARED,
+  /// else with the clear's answer. A failed read calls nothing.
+  void submit_own_clear(const char * fault_code, OwnFaultWrites & writes, const std::function<void(bool)> & done);
+
+  /// Queue the startup report (degraded) or clear of ROSBAG_RETENTION_CONFIG_INVALID unless one is in flight.
+  void retention_startup_step();
+
+  /// Queue a report of ROSBAG_RETENTION_CONFIG_INVALID unless one is in flight or it is CONFIRMED.
+  void retention_reraise_step();
+
+  /// Queue the pending report or clear of the storage fault unless one is in flight. True when nothing is
+  /// left to do.
   bool storage_fault_step();
 
   /// One pass of the own-fault work. True while something stays pending.
@@ -294,10 +345,22 @@ class FaultManagerNode : public rclcpp::Node {
   /// The own fault was cleared at @p cleared_at: confirmations committed before it do not raise it again.
   void retention_config_fault_cleared(std::chrono::steady_clock::time_point cleared_at);
 
-  /// ROSBAG_STORAGE_UNAVAILABLE was cleared, directly or announced late: a report of it still pending is dropped.
+  /// ROSBAG_STORAGE_UNAVAILABLE was cleared, directly or announced late: a report of it not yet in the writer is
+  /// dropped. One in the writer came after the clear and is written after it.
   void storage_fault_cleared();
 
   void arm_retention_timer();
+
+  /// The writer answered an own write. A finished write makes send_answers run the pass after its answers while the
+  /// timer is armed, so the timer stops when nothing is pending; otherwise the timer is armed while an own-fault
+  /// action is pending.
+  void own_write_answered(bool finished);
+
+  /// retention_pass() with a storage error logged and counted as pending.
+  bool run_retention_pass();
+
+  /// One pass; cancels the retention timer when nothing is pending.
+  void retention_tick();
 
   /// One pass of the age sweep, on the retention worker: the rows go under the retention mutex,
   /// the directories after it is released. Logs `retention sweep: now=<ns> removed=<links>`, with
@@ -335,11 +398,16 @@ class FaultManagerNode : public rclcpp::Node {
   /// Parsed retention rules. Null when none are configured, when rosbag is off or when degraded. Executor only; the
   /// worker reads the snapshot RosbagRetention publishes.
   std::shared_ptr<const core::RetentionPolicy> retention_policy_;
-  bool retention_degraded_{false};  ///< The retention parameters are invalid: the rules are not used.
+  /// The retention parameters are invalid: the rules are not used. This and the own-fault members below are
+  /// executor only; the core hooks reach them through the inbox.
+  bool retention_degraded_{false};
   std::string retention_fault_description_;
   /// The report (degraded) or clear (valid or no rules) of the own fault is not done yet: set at startup and by a
   /// change that ends degrade.
   bool retention_startup_pending_{true};
+  /// Bumped by each request of the startup action: an answer to an older one leaves it pending.
+  uint64_t retention_startup_request_{0};
+  OwnFaultWrites retention_writes_;
   /// Retention keys, relative to the prefix, given at startup or changed since. Only these reach the parser.
   std::set<std::string> retention_given_;
   /// The policy state the worker applied last in full: caps, status actions and passes. Null after a job that
@@ -350,15 +418,21 @@ class FaultManagerNode : public rclcpp::Node {
   /// is registered, then only on the worker.
   std::optional<int64_t> periodic_interval_sec_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr retention_params_handle_;
-  /// Records noted under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
+  /// Records noted by on_confirm_candidate; the timer reads their status and re-reports.
   std::set<FaultId> retention_candidates_;
   /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
   bool retention_reraise_{false};
+  /// Bumped by each request of the re-raise: an answer to an older one leaves it pending.
+  uint64_t retention_reraise_request_{0};
   /// Steady-clock time of the last successful clear of the own fault, directly or with its root cause, also when
   /// that clear is announced late.
   std::chrono::steady_clock::time_point retention_cleared_at_{};
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
+  /// Leaf lock of inbox_: taken after the core mutex; nothing is called while it is held.
+  std::mutex inbox_mutex_;
+  /// Own-fault hook calls in commit order, not yet run on the executor.
+  std::vector<HookEntry> inbox_;
   /// Set by the startup check. While true, GetRosbag and ListRosbags keep the rows of missing directories.
   bool storage_unavailable_{false};
   /// Guards stored_before_check_ and storage_check_ran_; the store hook takes it on a capture thread.
@@ -392,8 +466,13 @@ class FaultManagerNode : public rclcpp::Node {
   /// read on a capture thread after it.
   std::optional<std::string> pending_store_id_;
   enum class StorageFaultAction { kNone, kReport, kClear };
-  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE the core has not accepted yet.
+  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE not answered as done yet.
   StorageFaultAction storage_fault_action_{StorageFaultAction::kNone};
+  /// Bumped by each new storage fault action: an answer to an older one leaves the action pending.
+  uint64_t storage_fault_request_{0};
+  OwnFaultWrites storage_fault_writes_;
+  /// Set by own_write_answered; send_answers runs one pass after its answers. Executor-only.
+  bool retention_pass_after_answers_{false};
   std::string storage_fault_description_;
   std::string storage_type_;
   int32_t confirmation_threshold_{-1};
@@ -422,7 +501,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// Timer for periodic cleanup of expired correlation data
   rclcpp::TimerBase::SharedPtr correlation_cleanup_timer_;
 
-  /// Decides the queued writes a read could not decide yet, once a second while there are any.
+  /// Queues a writer tick once a second while writes of unknown commit outcome wait in the core: the tick
+  /// decides them on the writer thread.
   rclcpp::TimerBase::SharedPtr announce_timer_;
 
   /// Publisher for fault events (SSE streaming via gateway)
@@ -474,6 +554,14 @@ class FaultManagerNode : public rclcpp::Node {
 
   /// Report, clear and query sequences. Declared after the sink and the hooks it calls.
   std::unique_ptr<core::FaultManagerCore> core_;
+
+  /// Sends the writer's answers on the executor thread; the writer resets it to wake it.
+  rclcpp::TimerBase::SharedPtr answer_timer_;
+
+  /// Runs every fault-state write. Declared after the core it calls and the timer that sends its answers.
+  std::unique_ptr<core::ReportWriter> writer_;
+
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_;
 };
 
 }  // namespace ros2_medkit_fault_manager
