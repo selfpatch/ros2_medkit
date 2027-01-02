@@ -47,7 +47,7 @@ case "${1:-}" in
     rm -rf /tmp/lm_dist
     python -m build --outdir /tmp/lm_dist src/lerobot-medkit
     twine check --strict /tmp/lm_dist/*
-    python -m venv /tmp/lm_plain_venv
+    python -m venv --clear /tmp/lm_plain_venv
     /tmp/lm_plain_venv/bin/pip install --no-cache-dir /tmp/lm_dist/*.whl pytest
     # The ROS-free tests: the package must import and work without rclpy.
     /tmp/lm_plain_venv/bin/python -c \
@@ -65,7 +65,7 @@ case "${1:-}" in
     wheel=${2:?usage: $0 rollout <wheel>}
     # The [lerobot] extra alone must be enough to start the rollout command, which
     # imports lerobot-rollout. The CPU index keeps the CUDA wheels of torch out.
-    python -m venv /tmp/lm_rollout_venv
+    python -m venv --clear /tmp/lm_rollout_venv
     /tmp/lm_rollout_venv/bin/pip install --no-cache-dir \
       --extra-index-url https://download.pytorch.org/whl/cpu "${wheel}[lerobot]"
     /tmp/lm_rollout_venv/bin/lerobot-medkit-config > /tmp/lm_medkit.yaml
@@ -87,7 +87,7 @@ case "${1:-}" in
     # shellcheck source=/dev/null
     source /tmp/lm_install/setup.bash
     set -u
-    python3 -m venv --system-site-packages /tmp/lm_venv
+    python3 -m venv --clear --system-site-packages /tmp/lm_venv
     # shellcheck source=/dev/null
     source /tmp/lm_venv/bin/activate
     pip install --no-cache-dir -e 'src/lerobot-medkit[test]' "${FLAKE8[@]}"
