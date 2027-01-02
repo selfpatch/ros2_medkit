@@ -25,7 +25,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   msg/InspectionResult.msg
   msg/InspectionStatus.msg
   msg/MissionState.msg
+  msg/Problem.msg
   srv/Inspect.srv
+  srv/Preflight.srv
+  srv/StartRoute.srv
   DEPENDENCIES std_msgs
 )
 

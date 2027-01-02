@@ -1,0 +1,6 @@
+# The check before a mission.
+---
+bool ready
+Problem[] problems      # empty when the robot is ready
+float64 scans_per_second
+uint32 free_disk_mb

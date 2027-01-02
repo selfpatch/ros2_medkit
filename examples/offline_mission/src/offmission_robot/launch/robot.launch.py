@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""All software of the robot: devices, position, navigation, inspection and mission."""
+"""All software of the robot: devices, position, navigation, inspection, mission and Medkit."""
 
 import os
 
@@ -77,9 +77,12 @@ def navigation(config, behavior_tree):
 def generate_launch_description():
     share = get_package_share_directory('offmission_robot')
     config = os.path.join(share, 'config')
-    base = os.path.join(share, 'launch', 'base.launch.py')
+    launch = os.path.join(share, 'launch')
     return LaunchDescription([
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(base)),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(launch, 'base.launch.py'))),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(launch, 'medkit.launch.py'))),
         *localization(os.path.join(config, 'localization.yaml')),
         *navigation(
             os.path.join(config, 'nav2.yaml'),
@@ -92,4 +95,5 @@ def generate_launch_description():
         ),
         Node(package='offmission_robot', executable='inspection'),
         Node(package='offmission_robot', executable='mission_controller'),
+        Node(package='offmission_robot', executable='commands'),
     ])

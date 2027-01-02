@@ -1,0 +1,109 @@
+# What the robot consists of. The id of an app is the name of its node, so a fault that the node
+# reports belongs to the app.
+manifest_version: "1.0"
+metadata:
+  name: solar-inspection-robot
+  version: 0.1.0
+  description: Inspection robot for solar farms
+
+config:
+  unmanifested_nodes: ignore
+
+areas:
+  - {id: base, name: Base, description: Wheels and motors}
+  - {id: sensors, name: Sensors, description: "LiDAR, cameras and position"}
+  - {id: computer, name: Computer, description: Main computer and its software}
+
+components:
+  - {id: drive, name: Drive, type: actuator, area: base, description: One motor controller for each side}
+  - {id: left_motor_controller, name: Left motor controller, type: controller, area: base, parent_component_id: drive}
+  - {id: right_motor_controller, name: Right motor controller, type: controller, area: base, parent_component_id: drive}
+  - {id: lidar, name: LiDAR, type: sensor, area: sensors, description: 10 scans per second}
+  - {id: front_camera, name: Front camera, type: sensor, area: sensors}
+  - {id: mast_camera, name: Inspection camera, type: sensor, area: sensors, description: On the mast. It has its own network cable (cam0)}
+  - {id: position_sensors, name: Position sensors, type: sensor, area: sensors, description: IMU and GNSS}
+  - {id: main_computer, name: Main computer, type: controller, area: computer}
+
+apps:
+  - id: wheels
+    name: Wheel controller
+    description: Turns the requested speed into wheel speeds
+    is_located_on: drive
+    ros_binding: {node_name: wheels, namespace: /}
+  - id: motor_status
+    name: Motor status
+    description: "Current, voltage and temperature of both motor controllers"
+    is_located_on: drive
+    ros_binding: {node_name: motor_status, namespace: /}
+  - id: device_bridge
+    name: Sensor drivers
+    description: "LiDAR, front camera, IMU and GNSS. In the example a bridge to the simulator"
+    is_located_on: main_computer
+    ros_binding: {node_name: device_bridge, namespace: /}
+  - id: inspection_camera
+    name: Inspection camera driver
+    is_located_on: mast_camera
+    ros_binding: {node_name: inspection_camera, namespace: /}
+  - id: ekf_map
+    name: Localization
+    description: "Position on the map, from the wheels, the IMU and GNSS"
+    is_located_on: main_computer
+    depends_on: [device_bridge, wheels]
+    ros_binding: {node_name: ekf_map, namespace: /}
+  - id: planner_server
+    name: Route planner
+    description: "Nav2: plans the way between two points"
+    is_located_on: main_computer
+    ros_binding: {node_name: planner_server, namespace: /}
+  - id: controller_server
+    name: Path controller
+    description: "Nav2: follows the path"
+    is_located_on: main_computer
+    ros_binding: {node_name: controller_server, namespace: /}
+  - id: bt_navigator
+    name: Navigator
+    description: "Nav2: takes the goals"
+    is_located_on: main_computer
+    depends_on: [planner_server, controller_server, ekf_map]
+    ros_binding: {node_name: bt_navigator, namespace: /}
+  - id: inspection
+    name: Inspection
+    description: Finds dirty panels in the images
+    is_located_on: main_computer
+    depends_on: [inspection_camera, device_bridge]
+    ros_binding: {node_name: inspection, namespace: /}
+  - id: mission_controller
+    name: Mission controller
+    description: "Chooses the rows, aborts a mission and drives back to the depot"
+    is_located_on: main_computer
+    depends_on: [bt_navigator, inspection]
+    ros_binding: {node_name: mission_controller, namespace: /}
+  - id: commands
+    name: Commands
+    description: "The check before a mission, its start and its stop"
+    is_located_on: main_computer
+    ros_binding: {node_name: commands, namespace: /}
+  - id: fault_manager
+    name: Fault manager
+    description: "Medkit: faults and recordings"
+    is_located_on: main_computer
+    ros_binding: {node_name: fault_manager, namespace: /}
+
+functions:
+  - id: mission
+    name: Mission
+    description: Inspects the rows and comes back to the depot
+    hosted_by: [mission_controller, commands]
+    depends_on: [driving, inspecting, recording]
+  - id: driving
+    name: Driving
+    description: Follows the route
+    hosted_by: [wheels, motor_status, device_bridge, ekf_map, planner_server, controller_server, bt_navigator]
+  - id: inspecting
+    name: Inspection
+    description: Takes the images and looks for dirty panels
+    hosted_by: [inspection, inspection_camera, device_bridge]
+  - id: recording
+    name: Recording
+    description: Keeps the faults with their values and recordings
+    hosted_by: [fault_manager]

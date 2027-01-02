@@ -1,0 +1,30 @@
+# What differs from the defaults of the fault manager. The paths are in medkit.launch.py.
+fault_manager:
+  ros__parameters:
+    # The values at the moment of a fault come from the last messages, not from the next ones.
+    snapshots.background_capture: true
+    snapshots.default_topics:
+      - /mission_controller/state
+      - /inspection/status
+      - /inspection_camera/status
+      - /cmd_vel
+      - /motor_status/gpio_states
+      - /odometry/global
+    snapshots.rosbag.topics: all
+    snapshots.rosbag.exclude_topics:
+      # 250 messages per second.
+      - /clock
+      # The inside of ros2_control, most of the data.
+      - /controller_manager/statistics/full
+      - /controller_manager/statistics/names
+      - /controller_manager/statistics/values
+      - /controller_manager/introspection_data/full
+      - /controller_manager/introspection_data/names
+      - /controller_manager/introspection_data/values
+    # The defaults end the recording one second after the fault. Then the first symptom is in it,
+    # but not the mission that gives up because of it.
+    snapshots.rosbag.duration_sec: 10.0
+    snapshots.rosbag.duration_after_sec: 10.0
+    snapshots.rosbag.max_bags_per_fault: 5
+    # The preflight asks for as much free disk space, see min_free_disk_mb in commands.py.
+    snapshots.rosbag.max_total_storage_mb: 500

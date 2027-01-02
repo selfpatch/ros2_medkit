@@ -1,0 +1,13 @@
+# What differs from the defaults in gateway_params.yaml of the gateway.
+ros2_medkit_gateway:
+  ros__parameters:
+    # The example has no login. Compose publishes the port only on this computer, and the
+    # container of the agent can reach it.
+    server.host: 0.0.0.0
+    server.allow_unauthenticated_remote: true
+    # An agent keeps streams open. The pool is max_clients + 4.
+    sse.max_clients: 6
+    server.http_thread_pool_size: 10
+    # Only what the manifest names, without the nodes that are inside of Nav2 or ros2_control.
+    discovery.mode: hybrid
+    discovery.merge_pipeline.gap_fill.allow_heuristic_apps: false

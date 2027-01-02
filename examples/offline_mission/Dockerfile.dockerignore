@@ -1,0 +1,13 @@
+# The build starts at the root of the repository. It gets the example and the packages of
+# ros2_medkit that the robot runs.
+*
+!examples/offline_mission
+!src/ros2_medkit_cmake
+!src/ros2_medkit_fault_detection
+!src/ros2_medkit_fault_manager
+!src/ros2_medkit_gateway
+!src/ros2_medkit_msgs
+!src/ros2_medkit_serialization
+examples/offline_mission/docs
+examples/offline_mission/tests
+**/__pycache__
